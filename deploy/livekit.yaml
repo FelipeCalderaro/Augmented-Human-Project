@@ -1,0 +1,19 @@
+# livekit-server for the agent's room (config: livekit.room): loopback only, no TURN (SEC-01). Keys come from
+# LIVEKIT_KEYS ("key: secret"), which ah-ui builds from the repo's .env (LIVEKIT_API_KEY, LIVEKIT_API_SECRET).
+port: 7880
+bind_addresses:
+  - 127.0.0.1
+rtc:
+  tcp_port: 7881
+  udp_port: 7882          # single multiplexed UDP port (4.4)
+  use_external_ip: false
+  node_ip: 127.0.0.1
+  enable_loopback_candidate: true
+room:
+  # The agent alone doesn't count as an occupant, so with the default (300 s) LiveKit closed the room every
+  # five minutes while the avatar window was closed, and the agent had to rejoin. The room lives as long as
+  # ah-core does (VP-04).
+  empty_timeout: 31536000
+  departure_timeout: 31536000
+logging:
+  level: info

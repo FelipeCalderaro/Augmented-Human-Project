@@ -1,0 +1,12 @@
+# Pinned sidecar and runtime versions (PKG-03). Python packages are pinned by uv.lock.
+
+livekit_server = "1.13.9"
+uv = "0.12.20"  # bundled in the installer: makes the Python environment on first run, runs uvx MCP servers
+llama_cpp = "b11476"
+llama_cpp_cuda = "13.4"
+
+cosyvoice_commit = "074ca6dc9e80a2f424f1f74b48bdd7d3fea531cc"
+cosyvoice_model = "FunAudioLLM/Fun-CosyVoice3-0.5B-2512"
+
+kokoro_model_url = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/kokoro-v1.0.onnx"
+kokoro_voices_url = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/voices-v1.0.bin"

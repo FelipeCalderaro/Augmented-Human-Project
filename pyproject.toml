@@ -1,0 +1,55 @@
+[project]
+name = "augmented-human"
+version = "0.1.0"
+description = "Augmented Human: a local, always-listening agent that takes on any persona (ah-core)"
+requires-python = "==3.12.*"
+dependencies = [
+    "aiohttp",
+    "pydantic",
+    "numpy",
+    "loguru",
+    "num2words",
+    "soundfile",
+    # TTS engines (6.12). torch comes from the CPU index only (TTS-01).
+    "kokoro-onnx",
+    "onnxruntime",
+    "pocket-tts",
+    "torch",
+    # LiveKit pinned exactly (VP-01); only src/ah/voice imports it (VP-02).
+    "livekit==1.1.20",
+    "livekit-agents==1.8.5",
+    "livekit-plugins-silero==1.8.5",
+    "livekit-api==1.2.1",
+    "gguf>=0.19.0",
+    # Nemotron streaming ASR runtime (6.5): StreamingProcessor + RNN-T decode.
+    "onnxruntime-genai>=0.17.1",
+    "mcp>=2.3.0",
+    "py-cord[voice]>=2.8.1",
+    "davey>=0.1.6",
+]
+
+[project.scripts]
+ah-core = "ah.main:main"
+ah-bench = "ah.bench.__main__:main"
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+py-cord = { git = "https://github.com/Pycord-Development/pycord", rev = "refs/pull/3159/head" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ah"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

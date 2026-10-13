@@ -1,0 +1,240 @@
+"""MCP client hub: the agent's tools from MCP servers listed in config/mcp.json (15.3, requested early).
+
+config/mcp.json uses the common `mcpServers` format, plus our own keys per server:
+  risk      read | write | outbound | destructive   default for its tools (default "read")
+  tools     {"<tool>": {"risk": ..., "enabled": false}}   per-tool overrides
+  voice     expose on the voice channel too (default false: keeps the voice prompt short, AG-11)
+  timeout_s per-call timeout (default 30)
+  disabled  skip the server
+
+Approvals (AG-18): outbound and destructive calls always need the user's yes. Until the approval flows exist
+(Phase 3), they are refused with a message the model can relay, so nothing irreversible happens silently.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+from contextlib import AsyncExitStack
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from loguru import logger
+
+from ah.config import ROOT, env_file
+
+CONFIG = ROOT / "config" / "mcp.json"
+RISKS = ("read", "write", "outbound", "destructive")
+NEEDS_APPROVAL = {"outbound", "destructive"}
+
+
+@dataclass
+class Tool:
+    server: str
+    name: str  # as the MCP server knows it
+    llm_name: str  # what the model calls it: "<server>__<tool>"
+    description: str
+    schema: dict
+    risk: str
+    voice: bool
+    timeout_s: float
+
+    def openai(self) -> dict:
+        return {"type": "function", "function": {"name": self.llm_name, "description": self.description[:1024],
+                                                 "parameters": self.schema or {"type": "object", "properties": {}}}}
+
+
+@dataclass
+class Server:
+    name: str
+    status: str = "starting"  # ok | error | disabled
+    error: str = ""
+    tools: list[Tool] = field(default_factory=list)
+    session: object = None
+    stop: asyncio.Event = field(default_factory=asyncio.Event)
+    task: asyncio.Task | None = None
+
+
+class McpHub:
+    """Each server lives in its own task. The MCP clients run anyio task groups, and a task group that fails
+    cancels the task that entered it: hosted in ah-core's main task, one dead or slow server (a refused
+    connection, a startup timeout) cancelled all of ah-core's startup. In its own task it only fails itself."""
+
+    def __init__(self, path: Path = CONFIG):
+        self.path = path
+        self.servers: dict[str, Server] = {}
+        self.tools: dict[str, Tool] = {}
+
+    def load_config(self) -> dict:
+        if not self.path.exists():
+            return {}
+        raw = json.loads(self.path.read_text("utf-8"))
+        return raw.get("mcpServers", {})
+
+    async def start(self) -> None:
+        await asyncio.gather(*(self._launch(name, spec) for name, spec in self.load_config().items()))
+        self._index()
+
+    async def _launch(self, name: str, spec: dict) -> None:
+        srv = self.servers[name] = Server(name)
+        if spec.get("disabled"):
+            srv.status = "disabled"
+            return
+        ready = asyncio.get_running_loop().create_future()
+        srv.task = asyncio.create_task(self._serve(srv, spec, ready), name=f"mcp:{name}")
+        await self._await_ready(srv, ready, float(spec.get("startup_timeout_s", 30)))
+
+    def _index(self) -> None:
+        # AG-08: a stable order keeps the tool block byte-identical between turns.
+        self.tools = {t.llm_name: t for s in sorted(self.servers.values(), key=lambda s: s.name) for t in s.tools}
+
+    async def validate(self, timeout_s: float = 5) -> list[dict]:
+        """Is each server really there? A connected one must answer a ping; one that doesn't, or that had
+        failed, is restarted. Servers are checked in parallel."""
+        specs = self.load_config()
+
+        async def check(srv: Server) -> None:
+            if srv.status == "ok":
+                try:
+                    await asyncio.wait_for(srv.session.send_ping(), timeout_s)
+                    return
+                except Exception as e:
+                    logger.warning("MCP {} didn't answer a ping: {}", srv.name, _describe(e))
+            if srv.status != "disabled" and srv.name in specs:
+                srv.stop.set()
+                if srv.task:
+                    srv.task.cancel()
+                await self._launch(srv.name, specs[srv.name])
+
+        await asyncio.gather(*(check(s) for s in list(self.servers.values())))
+        self._index()
+        return self.status()
+
+    async def _await_ready(self, srv: Server, ready: asyncio.Future, timeout_s: float) -> None:
+        try:
+            await asyncio.wait_for(asyncio.shield(ready), timeout_s)
+            srv.status = "ok"
+            logger.info("MCP {}: {} tools", srv.name, len(srv.tools))
+        except Exception as e:  # one broken server never blocks the others
+            srv.status = "error"
+            srv.error = f"no answer within {timeout_s:.0f} s" if isinstance(e, TimeoutError) else _describe(e)
+            srv.tools = []
+            if srv.task:
+                srv.task.cancel()  # cancels only its own task, where its contexts live
+            logger.warning("MCP {} failed: {}", srv.name, srv.error)
+
+    async def _serve(self, srv: Server, spec: dict, ready: asyncio.Future) -> None:
+        """Connects, reports ready, then holds the connection open until stop(); entered and exited in this task."""
+        try:
+            async with AsyncExitStack() as stack:
+                await self._connect(srv, spec, stack)
+                if not ready.done():
+                    ready.set_result(None)
+                await srv.stop.wait()
+        except BaseException as e:
+            if not ready.done():
+                ready.set_exception(e if isinstance(e, Exception) else RuntimeError("cancelled"))
+            elif not srv.stop.is_set():  # it was working and the connection died
+                srv.status, srv.error = "error", f"disconnected: {_describe(e)}"
+                logger.warning("MCP {} {}", srv.name, srv.error)
+            if isinstance(e, asyncio.CancelledError):
+                raise
+
+    async def _connect(self, srv: Server, spec: dict, stack: AsyncExitStack) -> None:
+        from mcp import ClientSession, StdioServerParameters
+
+        if "url" in spec:
+            from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+
+            http = await stack.enter_async_context(create_mcp_http_client(headers=_expand(spec.get("headers", {}))))
+            streams = await stack.enter_async_context(streamable_http_client(spec["url"], http_client=http))
+        else:
+            from mcp.client.stdio import stdio_client
+
+            params = StdioServerParameters(command=spec["command"], args=[_expand(a) for a in spec.get("args", [])],
+                                           env={**os.environ, **_expand(spec.get("env", {}))},
+                                           cwd=_expand(spec.get("cwd")) or None)
+            streams = await stack.enter_async_context(stdio_client(params))
+        session = await stack.enter_async_context(ClientSession(streams[0], streams[1]))
+        await session.initialize()
+        srv.session = session
+        listed = await session.list_tools()
+        default_risk = spec.get("risk", "read")
+        overrides = spec.get("tools", {})
+        for t in listed.tools:
+            o = overrides.get(t.name, {})
+            if o.get("enabled") is False:
+                continue
+            risk = o.get("risk", default_risk)
+            if risk not in RISKS:
+                raise ValueError(f"tool {t.name}: risk must be one of {RISKS}")
+            srv.tools.append(Tool(server=srv.name, name=t.name, llm_name=_llm_name(srv.name, t.name),
+                                  description=t.description or t.title or t.name, schema=t.input_schema or {},
+                                  risk=risk, voice=bool(spec.get("voice", False)),
+                                  timeout_s=float(spec.get("timeout_s", 30))))
+
+    def schemas(self, channel: str) -> list[dict]:
+        return [t.openai() for t in self.tools.values() if channel != "voice" or t.voice]
+
+    async def call(self, llm_name: str, args: dict) -> tuple[bool, str]:
+        """Runs a tool and returns (ok, text for the model). Never raises: failures go back to the model."""
+        tool = self.tools.get(llm_name)
+        if not tool:
+            return False, f"Unknown tool {llm_name}."
+        if tool.risk in NEEDS_APPROVAL:
+            logger.info("MCP {} refused: {} needs approval (not available yet)", llm_name, tool.risk)
+            return False, (f"Not done: {tool.name} is a {tool.risk} action and needs the user's explicit approval, "
+                           "which isn't available in this version. Tell them what you would do instead.")
+        srv = self.servers[tool.server]
+        if srv.status != "ok":
+            return False, f"Tool unavailable: the {srv.name} server is not connected ({srv.error})."
+        session = srv.session
+        try:
+            res = await asyncio.wait_for(session.call_tool(tool.name, args), timeout=tool.timeout_s)
+        except Exception as e:
+            return False, f"Tool error: {type(e).__name__}: {e}"
+        parts = []
+        for c in getattr(res, "content", None) or []:
+            parts.append(getattr(c, "text", None) or f"[{getattr(c, 'type', 'content')}]")
+        if not parts and getattr(res, "structured_content", None) is not None:
+            parts.append(json.dumps(res.structured_content, ensure_ascii=False))
+        text = "\n".join(parts) or "(no output)"
+        return not getattr(res, "is_error", False), text[:16000]
+
+    def status(self) -> list[dict]:
+        return [{"name": s.name, "status": s.status, "error": s.error,
+                 "tools": [{"name": t.name, "risk": t.risk, "voice": t.voice} for t in s.tools]}
+                for s in sorted(self.servers.values(), key=lambda s: s.name)]
+
+    async def close(self, timeout_s: float = 5) -> None:
+        """Each server task leaves its own contexts; whatever doesn't within the timeout is cancelled."""
+        tasks = [s.task for s in self.servers.values() if s.task and not s.task.done()]
+        for s in self.servers.values():
+            s.stop.set()
+        if tasks:
+            _, pending = await asyncio.wait(tasks, timeout=timeout_s)
+            for t in pending:
+                t.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+
+
+def _describe(e: BaseException) -> str:
+    """The root cause, not anyio's "unhandled errors in a TaskGroup" wrapper."""
+    while isinstance(e, BaseExceptionGroup) and e.exceptions:
+        e = e.exceptions[0]
+    return f"{type(e).__name__}: {e}"
+
+
+def _llm_name(server: str, tool: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "_", f"{server}__{tool}")[:64]
+
+
+def _expand(v):
+    """${VAR} in config values, from the environment or `.env`, so tokens never sit in mcp.json."""
+    if isinstance(v, dict):
+        return {k: _expand(x) for k, x in v.items()}
+    if isinstance(v, str):
+        env = {**env_file(), **os.environ}
+        return re.sub(r"\$\{(\w+)\}", lambda m: env.get(m[1], m[0]), os.path.expandvars(v))
+    return v

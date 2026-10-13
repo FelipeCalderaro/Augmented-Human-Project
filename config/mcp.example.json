@@ -1,0 +1,45 @@
+{
+  "_comment": [
+    "MCP servers the agent can use. Copy to config/mcp.json (git-ignored), edit, then Settings > Tools > Reload.",
+    "Standard keys: command/args/env/cwd for a local (stdio) server, url/headers for a remote (HTTP) one.",
+    "Our own keys: risk (read|write|outbound|destructive, default read) for every tool of the server;",
+    "tools.<name>.risk / tools.<name>.enabled to override one tool; voice (default false) also offers its",
+    "read tools on the voice channel; timeout_s per call (default 30); disabled to skip the server.",
+    "outbound and destructive tools are refused until approvals exist (spec AG-18).",
+    "Secrets: write ${NAME} and put NAME=... in .env; never put a token in this file."
+  ],
+  "mcpServers": {
+    "web": {
+      "command": "uvx",
+      "args": ["duckduckgo-mcp-server==0.7.0"],
+      "risk": "read",
+      "voice": true,
+      "timeout_s": 30
+    },
+    "workspace": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem@2026.8.31", "F:\\Augmented_Human_Project\\workspace"],
+      "risk": "write",
+      "tools": {
+        "read_file": { "risk": "read" },
+        "read_text_file": { "risk": "read" },
+        "read_multiple_files": { "risk": "read" },
+        "read_media_file": { "risk": "read" },
+        "list_directory": { "risk": "read" },
+        "list_directory_with_sizes": { "risk": "read" },
+        "directory_tree": { "risk": "read" },
+        "search_files": { "risk": "read" },
+        "get_file_info": { "risk": "read" },
+        "list_allowed_directories": { "risk": "read" },
+        "move_file": { "risk": "destructive" }
+      },
+      "voice": true
+    },
+    "example-remote": {
+      "url": "https://mcp.example.com/mcp",
+      "headers": { "Authorization": "Bearer ${EXAMPLE_MCP_TOKEN}" },
+      "risk": "read",
+      "disabled": true
+    }
+  }
+}

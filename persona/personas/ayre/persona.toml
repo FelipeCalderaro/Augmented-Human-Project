@@ -1,0 +1,14 @@
+# What the persona is called, and the word that addresses it.
+name = "Ayre"
+# One line shown in Settings.
+description = "Calm, perceptive companion modelled on Ayre from Armored Core VI."
+# Reference clip models\voices\<voice>.wav to clone; empty uses the stock voices below.
+voice = "ayre"
+# Pocket TTS stock voice when there is no clip or cloning is unavailable.
+pocket_stock_voice = "alba"
+# Kokoro voice per language (the always-available fallback engine).
+kokoro_voices = { "en-US" = "af_heart", "pt-BR" = "pf_dora" }
+# How speech recognition tends to mishear the name; mapped back to the name when vocative.
+name_aliases = ["air", "ayr", "aire", "eyre", "ayer", "airi", "airy", "hair", "ér"]
+# Avatar tint.
+color = "#ff4f3a"

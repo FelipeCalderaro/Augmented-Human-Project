@@ -1,0 +1,126 @@
+[general]
+user_name = ""
+language = "en-US"
+greet_on_connect = true
+greeting_cooldown_s = 120
+data_dir = "%LOCALAPPDATA%\\AugmentedHuman"
+languages = ["en-US", "pt-BR"]
+
+[persona]
+active = "ayre"
+
+[paths]
+models_root = "F:\\Augmented_Human_Project\\models"
+workspace = "F:\\Augmented_Human_Project\\workspace"
+
+[livekit]
+url = "ws://127.0.0.1:7880"
+room = "ah"
+
+[audio]
+headset_mode = false
+
+[vad]
+min_speech_duration = 0.1
+min_silence_duration = 0.096
+activation_threshold = 0.6
+prefix_padding = 0.3
+
+[turn]
+detector = "smart_turn"
+tier1_threshold = 0.85
+tier2_delay_ms = 96
+tier2_threshold = 0.5
+max_silence_ms = 1200
+resume_grace_ms = 400
+
+[asr]
+engine = "nemotron35"
+model_dir = "asr\\nemotron-3.5-0.6b-int4"
+threads = 2
+
+[speaker]
+enabled = true
+threshold = 0.62
+allow_guests = false
+
+[addressing]
+mode = "natural"
+window_s_desk = 20
+window_s_game = 8
+
+[agent]
+voice_max_steps = 4
+background_max_steps = 20
+ack_delay_ms = 300
+approval_timeout_s_voice = 20
+approval_timeout_min_telegram = 30
+game_background = "queue"
+
+[llm]
+backend = "llama"
+url = "http://127.0.0.1:8080"
+lmstudio_url = "http://127.0.0.1:1234"
+primary_model = "gemma-4-12b-it-qat-q4_0"
+lmstudio_model = "google/gemma-4-12b"
+worker_model = ""
+primary_ctx = 24576
+worker_ctx = 32768
+kv_cache = "q8_0"
+cpu_threads = 2
+poll = 0
+
+[tts]
+engine = "pocket"
+fallback_engine = "kokoro"
+threads = 2
+split_clauses = false
+cosyvoice_url = "http://127.0.0.1:8767"
+cosyvoice_model = "tts\\Fun-CosyVoice3-0.5B-2512"
+
+[speculation]
+prefill = true
+prefill_min_interval_ms = 150
+preemptive_generation = true
+preemptive_tts = true
+
+[bargein]
+min_speech_ms = 500
+min_words = 1
+duck = false
+
+[discord_voice]
+enabled = false
+allowlist = []
+max_decoded_speakers = 3
+desk_monitor = false
+
+[scheduler]
+grace_minutes = 60
+
+[games]
+exe_allowlist = []
+library_paths = ["C:\\Program Files (x86)\\Steam\\steamapps\\common"]
+vram_trigger_gb = 2
+hysteresis_s = 120
+
+[presence]
+away_after_s = 300
+
+[avatar]
+kind = "sphere"
+active = ""
+hide_in_game = true
+captions = false
+
+[privacy]
+transcript_retention_days = 30
+store_audio = false
+
+[hotkeys]
+mute = "Ctrl+Alt+KeyM"
+stop = "Ctrl+Alt+Period"
+ptt = "Ctrl+Alt+Space"
+
+[ui]
+theme = "dark"

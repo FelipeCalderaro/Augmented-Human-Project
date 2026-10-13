@@ -1,0 +1,8 @@
+# Template for new personas (Settings → Persona → New). The name and description are filled in.
+name = "New persona"
+description = ""
+voice = ""
+pocket_stock_voice = "alba"
+kokoro_voices = { "en-US" = "af_heart", "pt-BR" = "pf_dora" }
+name_aliases = []
+color = "#36c6f4"
