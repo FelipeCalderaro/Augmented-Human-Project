@@ -72,7 +72,7 @@ def test_lists_and_loads(monkeypatch):
 
 def test_missing_token_is_explained(monkeypatch):
     monkeypatch.setenv("LMSTUDIO_API_KEY", "")
-    monkeypatch.setattr("ah.models.runtime.env_file", lambda: {})
+    monkeypatch.setattr("ah.models_manager.runtime.env_file", lambda: {})
 
     async def main():
         runner, url, _ = await fake_lmstudio("tok")

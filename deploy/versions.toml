@@ -8,5 +8,12 @@ llama_cpp_cuda = "13.4"
 cosyvoice_commit = "074ca6dc9e80a2f424f1f74b48bdd7d3fea531cc"
 cosyvoice_model = "FunAudioLLM/Fun-CosyVoice3-0.5B-2512"
 
+# Fish Speech: S1-mini needs main from 2025-06 on (v1.5.1 predates it: "attention_o_bias"); this is the last
+# S1-era commit. S2-Pro runs on v2.
+fishspeech_s1_tag = "781bf1cd7a"
+fishspeech_s1_model = "fishaudio/openaudio-s1-mini"  # 3.4 GB, gated (accept on Hugging Face), CC BY-NC-SA 4.0
+fishspeech_s2_tag = "v2.0.0-beta"
+fishspeech_s2_model = "fishaudio/s2-pro"  # 10.3 GB, ~24 GB VRAM recommended: not next to the LLM on 24 GB
+
 kokoro_model_url = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/kokoro-v1.0.onnx"
 kokoro_voices_url = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1/voices-v1.0.bin"

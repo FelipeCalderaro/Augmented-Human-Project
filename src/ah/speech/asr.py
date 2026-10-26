@@ -1,4 +1,4 @@
-"""Streaming ASR engine (6.5, ASR-01).
+"""Streaming ASR engine (6.6, ASR-01).
 
 NVIDIA Nemotron 3.5 ASR Streaming 0.6B, INT4 ONNX, CPU inference
 through onnxruntime-genai's StreamingProcessor.
@@ -13,6 +13,14 @@ Audio contract:
 - Streaming input is buffered to the model's configured chunk_samples.
 - The final partial chunk is processed before StreamingProcessor.flush().
 - Each Segment owns its processor, generator, tokenizer stream and audio buffer.
+
+Language behavior:
+- Automatic language detection is enabled by default for every segment.
+- ASR language detection is independent of the assistant's response language.
+- Explicit per-segment language hints are only used when a fixed ASR language
+  has deliberately been configured.
+- Transcript-language estimation is used only as a fallback for response
+  language selection; it does not configure the ASR model.
 """
 
 from __future__ import annotations
@@ -32,7 +40,8 @@ logger = logging.getLogger(__name__)
 
 SAMPLE_RATE = 16000
 
-# Language-ID prompts from the Nemotron model's prompt dictionary.
+# Language-ID prompts for the Nemotron multilingual model.
+# These IDs must match the prompt dictionary of the loaded checkpoint.
 LANG_IDS = {
     "auto": 101,
     "en-US": 0,
@@ -41,7 +50,8 @@ LANG_IDS = {
     "es-US": 3,
     "fr-FR": 8,
     "de-DE": 9,
-    "it-IT": 15,
+    "it-IT": 10,
+    "ko-KR": 15,
     "pt-BR": 12,
     "pt-PT": 13,
 }
@@ -85,6 +95,7 @@ class NemotronASR:
             raise ValueError(f"Invalid or missing model.chunk_samples in {config_path}")
 
         # Keep the configured CPU thread limits.
+        # This configuration does not enable NVIDIA GPU inference.
         ocfg = og.Config(str(path))
         session_options = {
             "session_options": {
@@ -92,6 +103,7 @@ class NemotronASR:
                 "inter_op_num_threads": 1,
             }
         }
+
         ocfg.overlay(
             json.dumps(
                 {
@@ -107,10 +119,13 @@ class NemotronASR:
         self.model = og.Model(ocfg)
         self.tokenizer = og.Tokenizer(self.model)
 
-        self.languages = cfg.general.languages
+        self.languages = list(cfg.general.languages)
+
+        # Always use automatic ASR language detection by default.
+        # Do not inherit cfg.general.language, because it may be the
+        # assistant's preferred response language rather than the speaker's.
         self.fixed: str | None = None
         self.lang_id = LANG_IDS["auto"]
-        self.set_language(cfg.general.language)
 
         # Active persona name and common ASR mishearings.
         self.name = ""
@@ -121,17 +136,55 @@ class NemotronASR:
 
         logger.info(
             "Nemotron ASR ready: sample_rate=%d chunk_samples=%d "
-            "chunk_duration=%.3fs threads=%d",
+            "chunk_duration=%.3fs threads=%d language=auto model_path=%s",
             self.sample_rate,
             self.chunk_samples,
             self.chunk_samples / self.sample_rate,
             cfg.asr.threads,
+            path,
         )
+
+        self._log_model_metadata(model_config, path)
+
+    @staticmethod
+    def _log_model_metadata(model_config: dict, path: Path) -> None:
+        """Log useful model metadata without assuming a particular config schema."""
+        model_section = model_config.get("model", {})
+        metadata = model_config.get("model", {}).get("type")
+
+        logger.info(
+            "Nemotron model metadata: path=%s model_type=%s",
+            path,
+            metadata if metadata is not None else "unspecified",
+        )
+
+        # A directory name alone cannot establish multilingual capability.
+        # Check the checkpoint's documentation/configuration if Portuguese
+        # recognition continues to fail.
 
     def set_language(self, language: str) -> None:
         """Set a fixed recognition language, or 'auto' for automatic selection."""
-        self.fixed = language if language in LANG_IDS and language != "auto" else None
-        self.lang_id = LANG_IDS[self.fixed] if self.fixed else LANG_IDS["auto"]
+        language = (language or "auto").strip()
+
+        if language.lower() == "auto":
+            self.fixed = None
+            self.lang_id = LANG_IDS["auto"]
+            logger.info("ASR language detection set to automatic")
+            return
+
+        if language not in LANG_IDS or language == "auto":
+            logger.warning(
+                "Unsupported ASR language %r; falling back to automatic detection",
+                language,
+            )
+            self.fixed = None
+            self.lang_id = LANG_IDS["auto"]
+            return
+
+        self.fixed = language
+        self.lang_id = LANG_IDS[language]
+
+        logger.info("ASR language fixed to %s", language)
 
     def set_names(self, name: str, aliases: list[str]) -> None:
         """Configure the active persona and common misrecognitions of its name."""
@@ -139,12 +192,22 @@ class NemotronASR:
         self.aliases = aliases
 
     def start_segment(self, lang_hint: str | None = None) -> Segment:
-        """Create an independent streaming segment."""
-        lang_id = LANG_IDS.get(lang_hint or "", self.lang_id)
+        """Create an independent segment.
+
+        Automatic detection is the default. A language hint is only applied
+        when a fixed language has deliberately been configured.
+        """
+        if self.fixed is None:
+            lang_id = LANG_IDS["auto"]
+        else:
+            lang_id = self.lang_id
+
         return Segment(self, lang_id)
 
-    def transcribe(self, pcm: np.ndarray) -> Hypothesis:
-        """Transcribe a complete mono float32 waveform at 16 kHz."""
+    def transcribe(self, pcm: np.ndarray, auto: bool = False) -> Hypothesis:
+        """Transcribe a complete mono float32 waveform at 16 kHz. auto: detect the language for this utterance
+        whatever the desk's setting (Discord: friends speak anything; fixed English returned nothing for about a
+        third of Portuguese clips)."""
         audio = np.asarray(pcm, dtype=np.float32).reshape(-1)
 
         if audio.size == 0:
@@ -156,11 +219,14 @@ class NemotronASR:
         if not np.isfinite(audio).all():
             raise ValueError("ASR input contains NaN or infinite samples")
 
-        segment = self.start_segment()
+        segment = Segment(self, LANG_IDS["auto"]) if auto else self.start_segment()
         segment.push(audio)
         segment.finalize()
 
         return segment.hypothesis()
+
+
+_LANG_TAG = re.compile(r"<([a-z]{2,3}-[A-Z]{2})>")
 
 
 class Segment:
@@ -235,8 +301,7 @@ class Segment:
         parts: list[str] = []
 
         with self.asr.lock:
-            # The reference streaming loop processes the final partial chunk
-            # before calling flush().
+            # Process the final partial chunk before flushing.
             if self._pending.size:
                 inputs = self.proc.process(self._pending)
                 self._pending = np.empty(0, dtype=np.float32)
@@ -276,16 +341,20 @@ class Segment:
 
     def hypothesis(self) -> Hypothesis:
         """Return the complete transcript with persona-name normalization."""
+        # Nemotron sometimes emits its language-ID token inside the text ("... didn't you? <en-US> Come on").
+        # It isn't speech: drop it from the transcript, and use it as the language when it names one we speak.
+        tags = _LANG_TAG.findall(self.text)
         text = normalize_name(
-            self.text.strip(),
+            " ".join(_LANG_TAG.sub(" ", self.text).split()),
             self.asr.aliases,
             self.asr.name,
         )
 
-        language = self.asr.fixed or guess_language(
+        # Otherwise a heuristic estimates the language for downstream response voice selection.
+        language = self.asr.fixed or (tags[-1] if tags and tags[-1] in self.asr.languages else guess_language(
             text,
             self.asr.languages,
-        )
+        ))
 
         return Hypothesis(text=text, language=language)
 
@@ -391,10 +460,35 @@ _EN = re.compile(
 
 
 def guess_language(text: str, languages: list[str]) -> str:
-    """Heuristic language choice for English and Brazilian Portuguese."""
+    """Heuristically estimate English or Brazilian Portuguese from a transcript.
+
+    This is not acoustic language identification. Nemotron's automatic prompt
+    must be used for ASR recognition; this function is only a fallback for
+    downstream voice/language selection when the model's detected language
+    is not exposed by the current inference interface.
+    """
+    available = set(languages)
+
+    if not text.strip():
+        if "pt-BR" in available:
+            return "pt-BR"
+        if "en-US" in available:
+            return "en-US"
+        return languages[0] if languages else "en-US"
+
     pt_count = len(_PT.findall(text))
     en_count = len(_EN.findall(text))
 
-    desired = "pt-BR" if pt_count > en_count else "en-US"
+    # Favor Portuguese on a tie when it is available, because it is the
+    # primary expected language for this bot's current use case.
+    desired = "pt-BR" if pt_count >= en_count else "en-US"
 
-    return desired if desired in languages else languages[0]
+    if desired in available:
+        return desired
+
+    alternate = "en-US" if desired == "pt-BR" else "pt-BR"
+
+    if alternate in available:
+        return alternate
+
+    return languages[0] if languages else desired

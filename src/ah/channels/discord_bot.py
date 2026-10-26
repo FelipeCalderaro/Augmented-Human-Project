@@ -1,11 +1,24 @@
-"""Discord channel (6.20): the active persona as a Discord bot, run inside ah-core.
+"""Discord channel (6.21): the active persona as a Discord bot, run inside ah-core.
 
-Text: answers when @mentioned in a server (or in a DM from the owner). Audio attachments and voice messages
-are transcribed and answered. "summarize" / "resume" in a mention: a summary of the channel's recent
-messages, as text plus a voice note in the persona's voice.
+Text: answers when @mentioned in a server (or in a DM from the owner). Audio attachments
+and voice messages are transcribed and answered. "summarize" / "resume" in a mention:
+a summary of the channel's recent messages, as text plus a voice note in the persona's voice.
 
-Voice: /join and /leave. In a call it hears everyone, transcribes each turn, answers turns addressed to
-the persona, and supports same-speaker follow-ups.
+Voice: /join and /leave. In a call it hears everyone, transcribes each turn, answers turns
+addressed to the persona, and supports same-speaker follow-ups.
+
+Address detection:
+- Uses persona.name and persona.name_aliases.
+- Supports exact names, multiword aliases, and likely speech-recognition misspellings
+  near the start of an utterance.
+- Also supports natural direct requests such as "Hey, could you help me?" when the
+  persona's name was omitted or mistranscribed.
+- Fuzzy matching is deliberately constrained to reduce accidental activations.
+
+Speaker identity:
+- Uses the actual Discord username when available, rather than a decorated server nickname.
+- Removes symbols, emoji, and decorative characters from the name used in conversation.
+- Falls back to other Discord name fields when a username is unavailable.
 
 Group conversation detection:
 - Tracks speech start/end times per speaker.
@@ -13,6 +26,8 @@ Group conversation detection:
 - Suppresses unsolicited responses while people are likely talking to one another.
 - Explicitly addressing the persona overrides group-conversation suppression.
 - Follow-up sessions belong to one speaker and expire after inactivity.
+- Follow-up timing uses audio-turn timestamps, so ASR/LLM latency does not prematurely
+  expire a valid follow-up.
 
 Everything said on Discord is untrusted input: tools there are read-only (Agent.tool_schemas, DSC-06).
 """
@@ -20,6 +35,10 @@ Everything said on Discord is untrusted input: tools there are read-only (Agent.
 from __future__ import annotations
 
 import asyncio
+import collections
+import contextlib
+import logging
+import os
 import difflib
 import io
 import math
@@ -27,6 +46,7 @@ import queue
 import re
 import threading
 import time
+import unicodedata
 import warnings
 from pathlib import Path
 
@@ -37,6 +57,9 @@ from discord.sinks import Sink
 from loguru import logger
 from scipy.signal import resample_poly
 
+from ah.main import Core
+from ah.agent.core import day_key
+from ah.config import DATA
 from ah.speech.asr import guess_language
 from ah.speech.chunker import ClauseChunker, normalize
 from ah.voice.bridge_llm import TAG, TagStripper
@@ -58,27 +81,45 @@ MIN_UTTERANCE_SECONDS = 0.4
 DEFAULT_GROUP_EXCHANGE_GAP_S = 1.5
 DEFAULT_GROUP_CONVERSATION_HOLD_S = 4.0
 
-# Short greeting followed by a request/question can indicate a direct request even
-# when the ASR misses the persona's name.
+# Tolerate a small overlap when another turn begins while ASR for the previous turn
+# is still running. This is separate from the regular follow-up expiration window.
+FOLLOWUP_OVERLAP_TOLERANCE_S = 6
+FOLLOWUP_WINDOW_DEFAULT_S = 45
+
+# A greeting followed by a request/question can indicate a direct request even when
+# the ASR misses the persona's name.
 _GREETING_PREFIX = re.compile(
     r"^\s*(?:hey|hi|hello|hiya|howdy|yo|excuse\s+me)[\s,!.:;-]+",
     re.I,
 )
+
 _DIRECT_REQUEST = re.compile(
     r"\b(?:"
     r"can|could|would|will|please|tell|show|say|help|"
     r"what|how|where|why|who|when|which|"
     r"do|does|did|is|are|am|have|has|"
     r"explain|describe|give|read|repeat|summarize|"
-    r"introduce|translate|check|find|look"
+    r"introduce|translate|check|find|look|"
+    r"make|write|create|recommend|suggest|"
+    r"play|stop|join|leave|"
     r")\b",
     re.I,
 )
-_SECOND_PERSON = re.compile(r"\b(?:you|your|you're|you've|you'll)\b", re.I)
-_WORDS = re.compile(r"[a-z]+(?:'[a-z]+)?", re.I)
+
+_SECOND_PERSON = re.compile(
+    r"\b(?:you|your|you're|you've|you'll|yourself|yourselves)\b",
+    re.I,
+)
+
+_WORDS = re.compile(r"[^\W_]+(?:['’][^\W_]+)?", re.UNICODE)
+
+# Short utterances and very short persona names are inherently ambiguous. Fuzzy
+# activation therefore requires a request cue and a name-like token at the beginning.
+_MIN_FUZZY_NAME_LENGTH = 3
+_FUZZY_NAME_THRESHOLD = 0.72
 
 
-def _user_id(user) -> int | None:
+def _user_id(user: discord.User) -> int | None:
     """Return a Discord speaker ID even if py-cord gives us discord.Object."""
     value = getattr(user, "id", None)
     try:
@@ -87,17 +128,86 @@ def _user_id(user) -> int | None:
         return None
 
 
+def _clean_person_name(value: str | None) -> str:
+    """Remove decorative symbols while preserving letters, numbers, and word spacing.
+
+    Unicode-aware filtering preserves names written in non-Latin scripts. Punctuation,
+    emoji, symbols, and formatting characters are removed, then whitespace is collapsed.
+
+    Examples:
+        "♰ Volk ☩" -> "Volk"
+        "✨ Alex ✨" -> "Alex"
+        "星野 アイリ" -> "星野 アイリ"
+        "user_123" -> "user123"
+    """
+    if not value:
+        return ""
+
+    cleaned = []
+    pending_space = False
+
+    for char in str(value):
+        category = unicodedata.category(char)
+
+        if category.startswith(("L", "N")):
+            if pending_space and cleaned:
+                cleaned.append(" ")
+            cleaned.append(char)
+            pending_space = False
+        elif char.isspace():
+            pending_space = bool(cleaned)
+        else:
+            # Ignore punctuation, symbols, emoji, marks, and formatting characters.
+            # Combining marks are retained only when they follow a letter/number,
+            # which helps preserve accented names represented with decomposed Unicode.
+            # pending_space: a symbol came in between ("Sil ⚔️": the emoji's U+FE0F is a mark too, not an accent).
+            if category.startswith("M") and cleaned and not pending_space:
+                cleaned.append(char)
+            else:
+                pending_space = bool(cleaned)
+
+    return "".join(cleaned).strip()
+
+
 def _user_name(user) -> str:
-    """Resolve a display name safely; receive packets may contain discord.Object."""
-    return (
-        getattr(user, "display_name", None)
-        or getattr(user, "global_name", None)
-        or getattr(user, "name", None)
-        or f"Discord user {_user_id(user) or 'unknown'}"
+    """Resolve a clean Discord username, not a decorated server nickname.
+
+    Discord's actual username is preferred because display_name may contain roleplay
+    decorations, symbols, or emojis. Fallbacks handle receive packets containing
+    partial Discord objects that do not expose the full user record.
+    """
+    candidates = (
+        getattr(user, "name", None),
+        getattr(user, "global_name", None),
+        getattr(user, "display_name", None),
     )
 
+    for candidate in candidates:
+        cleaned = _clean_person_name(candidate)
+        if cleaned:
+            return cleaned
 
-def _persona_names(name: str, aliases: list[str]) -> list[str]:
+    uid = _user_id(user)
+    return f"Discord user {uid}" if uid is not None else "Discord user"
+
+
+def spoken_name(user) -> str:
+    """The person's name in this server as it should be said out loud: the server nickname, else their global
+    display name, else the handle. Separators become spaces, camelCase splits, trailing digits and decorations
+    go ("felipe.calderaro" -> "felipe calderaro", "BigBoss_77" -> "Big Boss", "xX_Volk_Xx" -> "Volk",
+    "⚔️ Leinad | GM" -> "Leinad GM"). The next one is used when a name leaves nothing sayable."""
+    for raw in (getattr(user, "nick", None), getattr(user, "global_name", None), getattr(user, "name", None)):
+        s = re.sub(r"[._\-]+", " ", str(raw or ""))
+        s = re.sub(r"^x+\s+|\s+x+$", "", s, flags=re.I)  # gamer xX_..._Xx wrapping, before camelCase splits it
+        s = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", s)  # camelCase
+        s = re.sub(r"\d+\b", "", _clean_person_name(s))  # numeric suffixes aren't said
+        s = " ".join(s.split())
+        if s:
+            return s
+    return "there"
+
+
+def _persona_names(name: str, aliases: list[str] | None) -> list[str]:
     """Return normalized, nonempty persona names without duplicate aliases."""
     result = []
     seen = set()
@@ -113,7 +223,7 @@ def _persona_names(name: str, aliases: list[str]) -> list[str]:
     return result
 
 
-def _exact_name_match(text: str, name: str, aliases: list[str]) -> bool:
+def _exact_name_match(text: str, name: str, aliases: list[str] | None) -> bool:
     """Match a configured name/alias as a complete word or phrase."""
     names = _persona_names(name, aliases)
     if not names:
@@ -125,85 +235,146 @@ def _exact_name_match(text: str, name: str, aliases: list[str]) -> bool:
     return bool(re.search(rf"(?<!\w)(?:{pattern})(?!\w)", text, re.I))
 
 
-def _fuzzy_name_at_start(text: str, name: str, aliases: list[str]) -> bool:
-    """Tolerate likely ASR misspellings only near the start of a direct request.
+def _strip_opening_greeting(text: str) -> str:
+    """Remove one optional greeting before attempting name matching."""
+    return _GREETING_PREFIX.sub("", text, count=1).lstrip(" ,.!?:;-")
 
-    Deliberately does not fuzzy-match arbitrary words throughout a sentence. This
-    reduces false activations from ordinary words that happen to sound like a name.
+
+def _request_like(text: str) -> bool:
+    """Return whether the utterance contains enough evidence of a direct request."""
+    if not text or not _DIRECT_REQUEST.search(text):
+        return False
+
+    # A question mark or second-person wording is useful evidence, but imperatives
+    # such as "Ayre, explain this" should also work.
+    return bool(
+        "?" in text
+        or _SECOND_PERSON.search(text)
+        or re.match(
+            r"^\s*(?:please\s+)?"
+            r"(?:tell|show|say|help|explain|describe|give|read|repeat|"
+            r"summarize|introduce|translate|check|find|look|make|write|"
+            r"create|recommend|suggest|play|stop|join|leave)\b",
+            text,
+            re.I,
+        )
+    )
+
+
+def _fuzzy_name_at_start(
+    text: str,
+    name: str,
+    aliases: list[str] | None,
+) -> bool:
+    """Tolerate likely ASR name errors at the start of a direct request.
+
+    The matcher tries the original text and a version with one greeting removed.
+    It only fuzzy-matches the opening word or phrase, never arbitrary words in the
+    middle of a sentence. A request cue must appear after the candidate name.
+
+    This works across languages without hardcoding any particular language's
+    pronunciation. Similar spellings can match a configured name when the utterance
+    contains enough evidence of direct address.
     """
     names = _persona_names(name, aliases)
     if not names:
         return False
 
-    cleaned = text.strip()
-    cleaned = _GREETING_PREFIX.sub("", cleaned, count=1).lstrip(" ,.!?:;-")
-    words = _WORDS.findall(cleaned.casefold())
+    variants = [text.strip()]
+    without_greeting = _strip_opening_greeting(text)
+    if without_greeting and without_greeting.casefold() != text.strip().casefold():
+        variants.append(without_greeting)
 
-    if not words:
-        return False
-
-    # Fuzzy matching is only useful if the utterance also resembles a request.
-    if not _DIRECT_REQUEST.search(cleaned):
-        return False
-
-    for candidate in names:
-        name_words = _WORDS.findall(candidate.casefold())
-        if not name_words:
+    for candidate_text in variants:
+        words = _WORDS.findall(candidate_text)
+        if not words:
             continue
 
-        candidate_words = words[: len(name_words)]
-        if len(candidate_words) != len(name_words):
+        remainder = candidate_text[len(words[0]) :].lstrip(" ,.!?:;-")
+        if not _request_like(remainder):
             continue
 
-        candidate_text = " ".join(candidate_words)
-        target_text = " ".join(name_words)
+        for configured_name in names:
+            name_words = _WORDS.findall(configured_name)
+            if not name_words:
+                continue
 
-        if candidate_text == target_text:
-            return True
+            candidate_words = words[: len(name_words)]
+            if len(candidate_words) != len(name_words):
+                continue
 
-        # Slightly permissive for short voice-assistant names, but constrained to
-        # the opening of a request and paired with a request cue.
-        similarity = difflib.SequenceMatcher(None, candidate_text, target_text).ratio()
+            candidate_phrase = " ".join(candidate_words).casefold()
+            target_phrase = " ".join(name_words).casefold()
 
-        if similarity >= 0.72:
-            return True
+            if candidate_phrase == target_phrase:
+                return True
 
-        # Common English ASR spellings of "Ayre" / "Aire".
-        # These are accepted only in the name position and with a request cue.
-        if (
-            len(name_words) == 1
-            and name_words[0] in {"ayre", "aire"}
-            and candidate_words[0] in {"air", "heir", "ayer", "aire", "ayre"}
-        ):
-            return True
+            if len(target_phrase.replace(" ", "")) < _MIN_FUZZY_NAME_LENGTH:
+                continue
+
+            similarity = difflib.SequenceMatcher(
+                None,
+                candidate_phrase,
+                target_phrase,
+            ).ratio()
+
+            if similarity >= _FUZZY_NAME_THRESHOLD:
+                return True
+
+            # Compare single-word names after normalizing repeated letters.
+            if (
+                len(name_words) == 1
+                and len(candidate_words) == 1
+                and len(name_words[0]) >= _MIN_FUZZY_NAME_LENGTH
+            ):
+                candidate = candidate_words[0].casefold()
+                target = name_words[0].casefold()
+
+                compact_candidate = re.sub(r"(.)\1+", r"\1", candidate)
+                compact_target = re.sub(r"(.)\1+", r"\1", target)
+
+                compact_similarity = difflib.SequenceMatcher(
+                    None,
+                    compact_candidate,
+                    compact_target,
+                ).ratio()
+
+                if compact_similarity >= _FUZZY_NAME_THRESHOLD:
+                    return True
 
     return False
 
 
-def explicitly_addressed(text: str, name: str, aliases: list[str]) -> bool:
-    """Determine whether an utterance explicitly or strongly appears directed at Ayre."""
+def explicitly_addressed(
+    text: str,
+    name: str,
+    aliases: list[str] | None,
+) -> bool:
+    """Determine whether an utterance explicitly or strongly appears directed at the persona."""
     if not text or not text.strip():
         return False
 
-    # A correctly recognized persona name anywhere in the utterance is decisive.
     if _exact_name_match(text, name, aliases):
         return True
 
-    # Tolerate common ASR errors at the beginning of a direct request.
     if _fuzzy_name_at_start(text, name, aliases):
         return True
 
-    # Also support natural address forms such as:
-    # "Hey, can you say hi to my friends?"
+    # Natural address forms where the name is omitted:
+    # "Hey, can you help me?"
     # "Hello, could you introduce yourself?"
+    # "Hi, tell me about this."
     greeting = _GREETING_PREFIX.match(text)
     if greeting:
-        remainder = text[greeting.end() :]
-        if _DIRECT_REQUEST.search(remainder) and (
+        remainder = text[greeting.end() :].strip()
+
+        if _request_like(remainder) and (
             _SECOND_PERSON.search(remainder)
             or re.match(
-                r"\s*(?:tell|show|say|help|explain|describe|give|read|"
-                r"repeat|summarize|introduce|translate|check|find|look)\b",
+                r"^\s*(?:please\s+)?"
+                r"(?:tell|show|say|help|explain|describe|give|read|repeat|"
+                r"summarize|introduce|translate|check|find|look|make|write|"
+                r"create|recommend|suggest|play|stop|join|leave)\b",
                 remainder,
                 re.I,
             )
@@ -213,7 +384,42 @@ def explicitly_addressed(text: str, name: str, aliases: list[str]) -> bool:
     return False
 
 
-def addressed(text: str, name: str, aliases: list[str], follow_up: bool) -> bool:
+# The owner telling her to leave the call, English and Portuguese ("leave the call", "you can go", "sai da call").
+LEAVE = re.compile(r"\b(?:leave|exit|quit|disconnect|drop|get out of|hang up)\b[^.?!]{0,25}\b(?:call|channel|discord|voice)\b"
+                   r"|\b(?:you can (?:go|leave)|log off|go offline|disconnect)\s*[.!]?\s*$"
+                   r"|\b(?:sai(?:a|r)?|desconecta|deixa|larga)\b[^.?!]{0,20}\b(?:call|canal|chamada|discord|voz)\b"
+                   r"|\bpode (?:sair|ir)\b", re.I)
+LEAVE_LINES = {"en": "Leaving the call. See you later."}
+
+
+# Second person or a question, English and Portuguese: what a reply to her sounds like.
+_TO_YOU = re.compile(r"\b(?:you|your|you're|yourself|você|voce|vc|tu|te|teu|tua|seu|sua|contigo|consegue|sabe)\b",
+                     re.I)
+_QUESTION = re.compile(r"^\W*(?:(?:and|e)\s+)?(?:what|how|why|when|where|who|which|can|could|do|does|did|is|are|"
+                       r"will|would|o\s+que|qual|quais|como|quando|onde|quem|por\s*que|pode|consegue|tem)\b|\?\s*$",
+                       re.I)
+
+
+def answers_me(text: str, others: list[str], since_spoke: float, turns_since: int, window: float) -> bool:
+    """Someone in the call answering her without her name: "Que bom, e o que você pode fazer?" right after she
+    spoke. Adjacency is the evidence (who spoke last, how recently), as in addressee-recognition work: started
+    within `window` s of her reply, one of the first two turns since, with a you/question cue, and not calling
+    someone else in the call by name. # ponytail: rules, no model; an LLM judge (DiscussLLM-style) if it misfires."""
+    if since_spoke < 0 or since_spoke > window or turns_since > 1:
+        return False
+    from ah.voice.addressing import vocative
+
+    if any(vocative(text, o, []) for o in others):
+        return False  # "Ana, você viu isso?" is to Ana
+    return bool(_TO_YOU.search(text) or _QUESTION.search(text))
+
+
+def addressed(
+    text: str,
+    name: str,
+    aliases: list[str] | None,
+    follow_up: bool,
+) -> bool:
     """Compatibility helper: explicit address or a valid same-speaker follow-up."""
     return follow_up or explicitly_addressed(text, name, aliases)
 
@@ -242,6 +448,30 @@ def to_asr(audio: np.ndarray, sr: int) -> np.ndarray:
         x = resample_poly(x, 16000 // g, sr // g)
 
     return np.asarray(x, dtype=np.float32)
+
+
+class _DaveDrops(logging.Filter):
+    """Counts py-cord's "DAVE: Decryption failed" (it drops those frames and fills them with near-silence),
+    which it only logs at DEBUG. Attached at DEBUG with the records swallowed, so nothing floods the logs."""
+
+    def __init__(self):
+        super().__init__()
+        self.n = 0
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if "DAVE: Decryption failed" in str(record.msg):  # the raw template: no per-packet formatting
+            self.n += 1
+        return False
+
+    def take(self) -> int:
+        n, self.n = self.n, 0
+        return n
+
+
+DAVE_DROPS = _DaveDrops()
+_reader_log = logging.getLogger("discord.voice.receive.reader")
+_reader_log.setLevel(logging.DEBUG)
+_reader_log.addFilter(DAVE_DROPS)
 
 
 class CallSink(Sink):
@@ -320,7 +550,7 @@ class QueueSource(discord.AudioSource):
 
 
 class DiscordBot:
-    def __init__(self, core, token: str):
+    def __init__(self, core: Core, token: str):
         self.core, self.token = core, token
 
         intents = discord.Intents.default()
@@ -330,14 +560,19 @@ class DiscordBot:
         self.vc: discord.VoiceClient | None = None
         self._voice_lock = asyncio.Lock()
         self.status = "starting"
+        self.calling = ""  # call_owner: what to say when the owner picks up (joins the channel)
 
         # speaker ID -> [user/member/object, PCM chunks, last-packet time, start time]
         self.speech: dict[int, list] = {}
         self.lock = threading.Lock()
         self.reply_lock = asyncio.Lock()
 
-        # A follow-up session is scoped to one speaker.
+        # A follow-up session is scoped to one speaker. Its timestamp is the audio
+        # turn's monotonic end time, not the time ASR or TTS happened to finish.
         self.follow: tuple[int, float] = (0, 0.0)
+        self._greeted: dict[int, float] = {}  # user id -> when she last said hello to them in a call
+        self._spoke_at, self._turns_since_spoke = -1e9, 0  # when her last reply ended; human turns since
+        self._barged = False  # set by barge-in (_turns) while she speaks; _speak stops and closes the reply
 
         # Last detected end time per speaker. Used to identify fast exchanges even
         # when a speaker's previous audio buffer has already been finalized.
@@ -347,6 +582,7 @@ class DiscordBot:
         # not sent to the persona unless explicitly addressed.
         self._group_conversation_until = 0.0
 
+        self.inbox: collections.deque[dict] = collections.deque(maxlen=200)  # discord_inbox (catch-up)
         self._register()
 
     @property
@@ -417,6 +653,7 @@ class DiscordBot:
         @bot.event
         async def on_ready():
             self.status = "ready"
+            await self.apply_persona(self.core.persona)
             logger.info("Discord: logged in as {}", bot.user)
 
         @bot.slash_command(
@@ -462,6 +699,17 @@ class DiscordBot:
                     await self.leave()
                 return
 
+            if self.calling and str(member.id) == self.cfg.owner_id and after.channel == vc.channel \
+                    and before.channel != vc.channel:  # they picked up: why it called, instead of a hello
+                reason, self.calling = self.calling, ""
+                self._greeted[member.id] = time.monotonic()
+                asyncio.create_task(self._say_now(reason))
+                return
+
+            if self.newcomer(member, before, after):
+                asyncio.create_task(self._greet_newcomer(member))
+                return
+
             if before.channel != vc.channel:
                 return
 
@@ -484,6 +732,7 @@ class DiscordBot:
         async def on_message(m: discord.Message):
             if m.author.bot:
                 return
+            self._note_inbox(m)
 
             if m.guild is None:
                 if str(m.author.id) != str(self.cfg.owner_id):
@@ -501,9 +750,228 @@ class DiscordBot:
                     logger.exception("Discord message {}", m.id)
                     await m.reply(SORRY)
 
+    def in_call(self) -> bool:
+        return bool(self.vc and self.vc.is_connected())
+
+    async def say_in_call(self, text: str) -> None:
+        """notify while the bot is in a call with the owner: said there, never over anyone (_speak waits)."""
+        async def one():
+            yield text
+
+        async with self.reply_lock:
+            if self.in_call():
+                await self._speak(one(), self._lang(text))
+
+    async def call_owner(self, reason: str, wait_s: float = 180) -> str:
+        """Jarvis reaching out by voice: bots can't ring a Discord user, so it joins a voice channel, DMs the user a
+        link to it ("calling you"), and says `reason` the moment they join; gone after `wait_s` unanswered."""
+        if self.status != "ready" or not self.cfg.owner_id:
+            return "Discord isn't connected, or discord.owner_id isn't set."
+        channel = self.owner_call()
+        if channel:  # already in a call: just go there and say it
+            await asyncio.shield(self.join(channel))
+            await self._say_now(reason)
+            return f"Joined {channel.name}, where they are, and said it."
+        channel = self._call_channel()
+        if not channel:
+            return "No voice channel I can join in a server we share (set discord.call_channel)."
+        await asyncio.shield(self.join(channel))
+        self.calling = reason
+        name = self.core.persona.name
+        await self.dm_owner(f"📞 {name} is calling you: {reason}\nJoin: {channel.jump_url}")
+        note = f"📞 {name} is calling you on Discord: {reason}\n{channel.jump_url}"
+        ub = getattr(self.core, "userbot", None)
+        if not (ub and await ub.send_owner(note)) and self.core.telegram and self.core.telegram.ready():
+            await self.core.telegram.send_owner(note)
+        logger.info("Discord: calling the owner in {} ({})", channel.name, reason[:80])
+
+        async def give_up():
+            await asyncio.sleep(wait_s)
+            if self.calling == reason:  # never answered
+                self.calling = ""
+                logger.info("Discord: the call wasn't answered; leaving {}", channel.name)
+                if self.vc and not self.owner_call():
+                    await self.leave()
+        asyncio.create_task(give_up())
+        return f"Calling them: waiting in {channel.name} on {channel.guild.name}, and sent them the link."
+
+    def _call_channel(self):
+        """discord.call_channel, else the first voice channel it may join in a server the owner is in."""
+        if self.cfg.call_channel:
+            ch = self.bot.get_channel(int(self.cfg.call_channel)) if self.cfg.call_channel.isdigit() else None
+            if ch:
+                return ch
+        owner = int(self.cfg.owner_id)
+        for g in self.bot.guilds:
+            if g.get_member(owner) is None:
+                continue
+            for ch in g.voice_channels:
+                if ch.permissions_for(g.me).connect:
+                    return ch
+        return None
+
+    async def _say_now(self, text: str) -> None:
+        from ah.voice.session import _default_language
+
+        async def one():
+            yield text
+        async with self.reply_lock:
+            if self.vc and self.vc.is_connected():
+                await self._speak(one(), _default_language(self.core.cfg))
+
+    async def dm_owner(self, text: str) -> bool:
+        """notify when the owner is away and Telegram isn't set up: a Discord DM."""
+        if not self.cfg.owner_id or self.status != "ready":
+            return False
+        user = await self.bot.fetch_user(int(self.cfg.owner_id))
+        for i in range(0, len(text), 1990):
+            await user.send(text[i:i + 1990])
+        return True
+
+    async def apply_persona(self, persona) -> None:
+        """The bot's server nickname follows the active persona. The global username can't: Discord allows about
+        two username changes an hour. Needs the Change Nickname permission (granted to @everyone by default).
+        So does its picture, from data/personas/<id>/avatar.png (or .jpg): per server where Discord allows it
+        (Modify Current Member), else the bot's global avatar. Sent only when the image changes."""
+        for g in self.bot.guilds:
+            if g.me and g.me.nick != persona.name:
+                try:
+                    await g.me.edit(nick=persona.name)
+                except discord.HTTPException as e:
+                    logger.warning("Discord: can't set my nickname in {}: {}", g.name, e)
+        await self._apply_avatar(persona)
+
+    async def _apply_avatar(self, persona) -> None:
+        import base64
+        import hashlib
+
+        from ah.persona import avatar_of
+
+        img = avatar_of(persona.id)
+        if not img:
+            return
+        data = img.read_bytes()
+        stamp = DATA / "discord_avatar"  # the last image sent: avatars are rate-limited (a few changes an hour)
+        digest = hashlib.sha256(data).hexdigest()
+        if stamp.exists() and stamp.read_text() == digest:
+            return
+        uri = f"data:image/{'png' if img.suffix == '.png' else 'jpeg'};base64,{base64.b64encode(data).decode()}"
+        try:
+            for g in self.bot.guilds:
+                await self.bot.http.request(discord.http.Route("PATCH", "/guilds/{guild_id}/members/@me",
+                                                               guild_id=g.id), json={"avatar": uri})
+        except discord.HTTPException as e:
+            logger.info("Discord: per-server avatar refused ({}); setting the global one", e)
+            try:
+                await self.bot.user.edit(avatar=data)
+            except discord.HTTPException as e2:
+                logger.warning("Discord: can't change my avatar now ({}); retried at the next persona switch", e2)
+                return
+        stamp.write_text(digest)
+        logger.info("Discord: avatar is now {}", img.name)
+
+    def _note_inbox(self, m: discord.Message) -> None:
+        """discord-catchup skill: messages that mention the owner or the bot, and DMs from the owner, kept in
+        memory (not on disk) for the discord_inbox tool. # ponytail: since ah-core started, last 200."""
+        owner = str(self.cfg.owner_id or "")
+        mentions_owner = owner and any(str(u.id) == owner for u in m.mentions)
+        if m.guild is None or mentions_owner or (self.bot.user and self.bot.user in m.mentions):
+            where = f"{m.guild.name} #{getattr(m.channel, 'name', '?')}" if m.guild else "DM"
+            self.inbox.append({"ts": m.created_at.timestamp(), "where": where, "from": _user_name(m.author),
+                               "text": m.clean_content[:500], "link": m.jump_url})
+
+    def inbox_tool(self):
+        """The discord_inbox tool (read, owner channels)."""
+        from pydantic import BaseModel, Field
+
+        from ah.agent.tools import Tool
+
+        class Since(BaseModel):
+            hours: float = Field(24, description="How far back")
+
+        async def inbox(hours: float) -> str:
+            cutoff = time.time() - hours * 3600
+            items = [i for i in self.inbox if i["ts"] >= cutoff]
+            return "\n".join(f"[{time.strftime('%a %H:%M', time.localtime(i['ts']))}] {i['where']} · {i['from']}: "
+                             f"{i['text']}" for i in items) or "Nothing mentioned you or me in that time."
+
+        return Tool("discord_inbox", "Recent Discord messages that mention the user or you, and DMs.", inbox, Since)
+
+    async def find_member(self, query: str):
+        """Someone on a shared server by name, as the user would say it ("ana", "Big Boss"): people in voice
+        channels first, then members already known, then Discord's by-name member search. None if no good match."""
+        q = " ".join(query.lower().split())
+        seen = {}
+        for g in self.bot.guilds:
+            for vc in g.voice_channels:
+                seen.update({m.id: m for m in vc.members if not m.bot})
+            seen.update({m.id: m for m in g.members if not m.bot})
+        def score(m):
+            names = {spoken_name(m).lower(), str(m.name).lower(), str(getattr(m, "global_name", "") or "").lower(),
+                     str(getattr(m, "display_name", "") or "").lower()}
+            return max(difflib.SequenceMatcher(None, q, n).ratio() + (0.3 if q and q in n else 0) for n in names if n)
+        best = max(seen.values(), key=score, default=None)
+        if best and score(best) >= 0.75:
+            return best
+        for g in self.bot.guilds:  # not cached: ask Discord (a name prefix needs no privileged intent)
+            try:
+                found = [m for m in await g.query_members(query=query.split()[0], limit=5) if not m.bot]
+            except (discord.HTTPException, discord.ClientException, asyncio.TimeoutError):
+                continue
+            if found:
+                return max(found, key=score)
+        return None
+
+    def message_tool(self):
+        """discord_message: the user asks her (from Telegram, the desk, chat) to greet or tell someone something
+        on Discord, out loud in their voice call or as a DM. Outbound: it speaks for the user, so it asks first."""
+        from typing import Literal
+
+        from pydantic import BaseModel, Field
+
+        from ah.agent.tools import Tool
+
+        class Msg(BaseModel):
+            to: str = Field(description="Who, as the user named them")
+            text: str = Field(description="Exactly what to say or send, in your own voice, complete on its own")
+            how: Literal["voice", "message"] = Field(description="voice: say it in the Discord voice call they're "
+                                                                 "in; message: send them a direct message")
+
+        async def send(to: str, text: str, how: str) -> tuple[bool, str]:
+            if self.status != "ready":
+                return False, "Discord isn't connected."
+            m = await self.find_member(to)
+            if not m:
+                return False, f"I can't find anyone called {to!r} on the servers I'm in."
+            who = spoken_name(m)
+            if how == "message":
+                try:
+                    await m.send(text[:1990])
+                except discord.HTTPException as e:
+                    return False, f"Couldn't message {who}: {e.text or e} (they may not accept DMs from me)."
+                return True, f"Sent {who} a direct message."
+            voice = getattr(m, "voice", None)
+            if not (voice and voice.channel):
+                return False, f"{who} isn't in a voice call. Send it as a message instead?"
+            if not (self.in_call() and self.vc.channel == voice.channel):
+                await asyncio.shield(self.join(voice.channel))
+            await self.say_in_call(text)
+            return True, f"Said it out loud to {who} in {voice.channel.name}."
+
+        return Tool("discord_message", "Greet or tell someone something on Discord for the user: out loud in the "
+                    "voice call they're in (joining it if needed), or as a direct message.", send, Msg,
+                    risk="outbound", timeout_s=90, summary=lambda a: f"{'say' if a.get('how') == 'voice' else 'send'} to "
+                    f"{a.get('to')} on Discord: \"{a.get('text')}\"")
+
+    def roster(self) -> list[str]:
+        """Who is in the call with her, by spoken name (owner marked), bots left out."""
+        if not self.in_call():
+            return []
+        return [self.who(m, spoken=True) for m in self.vc.channel.members if not m.bot]
+
     def who(self, user, spoken: bool = False) -> str:
-        """Label the speaker for the model; mention the owner when appropriate."""
-        name = _user_name(user)
+        """Label the speaker for the model by their handle, made speakable (she says it back)."""
+        name = spoken_name(user)
         uid = _user_id(user)
 
         if uid is None or str(uid) != str(self.cfg.owner_id):
@@ -533,7 +1001,7 @@ class DiscordBot:
                 return False, "Not in a Discord call."
 
             await self.leave()
-            return True, "Left the Discord call; back at the desk mic."
+            return True, "Left the Discord voice call; back at the desk mic."
 
         def schema(name: str, desc: str) -> dict:
             return {
@@ -602,7 +1070,7 @@ class DiscordBot:
         if summary:
             history = [x async for x in m.channel.history(limit=50, before=m)]
             log = "\n".join(
-                f"{x.author.display_name}: {x.clean_content}"
+                f"{self.who(x.author)}: {x.clean_content}"
                 for x in reversed(history)
                 if x.clean_content
             )
@@ -613,7 +1081,7 @@ class DiscordBot:
 
         reply = (
             await self._ask(
-                f"discord:{m.channel.id}",
+                day_key(f"discord:{m.channel.id}"),  # AG-13: rolls over daily at 04:00
                 user_text,
                 "discord",
             )
@@ -639,13 +1107,21 @@ class DiscordBot:
     async def _ask(self, session: str, text: str, channel: str) -> str:
         out = []
 
-        async for ev in self.core.agent.run(session, text, channel):
-            if ev.type == "text_delta":
-                out.append(ev.text)
-            elif ev.type == "error":
-                return SORRY
+        async with contextlib.aclosing(self.core.agent.run(session, text, channel)) as events:
+            async for ev in events:
+                if ev.type == "text_delta":
+                    out.append(ev.text)
+                elif ev.type == "error":
+                    return SORRY
 
-        return TAG.sub("", "".join(out)).strip()
+        return self.without_name(TAG.sub("", "".join(out)).strip())
+
+    def without_name(self, text: str) -> str:
+        """Drops a leading "Ayre:" / "**Ayre:**" label: user lines reach the model as "Name: text" and it copies
+        the format for its own reply."""
+        p = self.core.persona
+        names = "|".join(re.escape(n) for n in (p.name, *p.name_aliases) if n)
+        return re.sub(rf"^\W{{0,3}}(?:{names})\W{{0,3}}\s*:\**\s*", "", text, count=1, flags=re.I) if names else text
 
     async def transcribe_file(self, data: bytes) -> str:
         if not self.core.voice:
@@ -665,22 +1141,15 @@ class DiscordBot:
             return "(nothing audible)"
 
         try:
-            hyp = await asyncio.to_thread(
-                self.core.voice.asr.transcribe,
-                audio_16k,
-            )
+            hyp = await asyncio.to_thread(self.core.voice.asr.transcribe, audio_16k, True)  # any language
             return getattr(hyp, "text", None) or "(nothing audible)"
         except Exception:
             logger.exception("Discord audio attachment ASR failed")
             return "(couldn't transcribe the audio)"
 
     def _lang(self, text: str) -> str:
-        general = self.core.cfg.general
-        return (
-            general.language
-            if general.language != "auto"
-            else guess_language(text, general.languages)
-        )
+        """Call replies and voice notes speak the output language only (general.reply_language)."""
+        return self.core.cfg.general.reply_language
 
     async def voice_note(self, text: str) -> io.BytesIO:
         """Synthesize the reply in the persona's voice as Ogg Opus."""
@@ -690,7 +1159,7 @@ class DiscordBot:
         audio = []
 
         sentences = [
-            *chunker.push(re.sub(r"[*_`#>~|]", "", text)),
+            *chunker.push(re.sub(r"[\*_\`#>~|]", "", text)),
             *chunker.flush(),
         ]
 
@@ -828,22 +1297,20 @@ class DiscordBot:
                     )
                     return
 
-                # A newly speaking user starts a new speech interval.
-                # Compare it with other currently buffered speakers and recent turns.
+                # A newly speaking user starts a new speech interval. Compare it
+                # with other active buffers and recently finalized speaker turns.
                 rapid_exchange = False
                 exchange_gap = self.group_exchange_gap_s
-                silence_gap = max(
-                    0.0,
-                    float(self.cfg.end_of_speech_ms) / 1000.0,
-                )
+                try:
+                    silence_gap = max(0.0, float(self.cfg.end_of_speech_ms) / 1000.0)
+                except (TypeError, ValueError):
+                    silence_gap = 0.0
 
                 for other_uid, other in self.speech.items():
                     if other_uid == uid:
                         continue
 
                     other_last = other[2]
-                    # The other user's buffer may still be open because turn-finalization
-                    # waits for the configured end-of-speech silence.
                     if 0.0 <= now - other_last <= exchange_gap + silence_gap:
                         rapid_exchange = True
                         break
@@ -874,14 +1341,14 @@ class DiscordBot:
                     now < self._group_conversation_until,
                 )
             else:
-                # Prefer a resolved Member/User over a placeholder discord.Object.
+                # Prefer a resolved Discord user object over a placeholder object.
                 old_user = entry[0]
                 old_has_name = bool(
-                    getattr(old_user, "display_name", None)
-                    or getattr(old_user, "name", None)
+                    getattr(old_user, "name", None)
+                    or getattr(old_user, "display_name", None)
                 )
                 new_has_name = bool(
-                    getattr(user, "display_name", None) or getattr(user, "name", None)
+                    getattr(user, "name", None) or getattr(user, "display_name", None)
                 )
                 if new_has_name and not old_has_name:
                     entry[0] = user
@@ -894,12 +1361,31 @@ class DiscordBot:
             now = time.monotonic()
             return any(now - entry[2] < 0.3 for entry in self.speech.values())
 
+    def barge_in_by(self, now: float) -> str | None:
+        """While she speaks: the person she's answering, or her owner, talking over her for at least
+        bargein.min_speech_ms and still going. Others in the call don't stop her; neither does a short "mm"."""
+        need = self.core.cfg.bargein.min_speech_ms / 1000
+        allowed = {str(self.cfg.owner_id), str(self.follow[0])}
+        with self.lock:
+            for uid, (user, _, start, last) in self.speech.items():
+                if str(uid) in allowed and last - start >= need and now - last < 0.3:
+                    return _user_name(user)
+        return None
+
     async def _turns(self, vc) -> None:
         """Finalize independent speaker buffers after end-of-speech silence."""
         while self.vc is vc and vc.is_connected():
             await asyncio.sleep(0.1)
+            if vc.is_playing() and not self._barged and (who := self.barge_in_by(time.monotonic())):
+                logger.info("Discord barge-in: {} talked over the reply; stopped speaking", who)
+                self._barged = True  # _speak stops feeding audio and closes the reply
+                vc.stop()
 
-            gap = self.cfg.end_of_speech_ms / 1000
+            try:
+                gap = max(0.0, float(self.cfg.end_of_speech_ms) / 1000.0)
+            except (TypeError, ValueError):
+                gap = 0.5
+
             now = time.monotonic()
 
             with self.lock:
@@ -913,8 +1399,13 @@ class DiscordBot:
                         self._last_speaker_end[uid] = ended_at
 
                         # Avoid keeping an unbounded record of old speakers.
+                        try:
+                            followup_window = max(0.0, float(self.cfg.followup_s))
+                        except (TypeError, ValueError):
+                            followup_window = 20.0
+
                         cutoff = now - max(
-                            self.cfg.followup_s * 2,
+                            followup_window * 2,
                             self.group_conversation_hold_s * 3,
                             15.0,
                         )
@@ -947,12 +1438,13 @@ class DiscordBot:
 
                 logger.info(
                     "Discord speech ended: user={} chunks={} bytes={} "
-                    "duration≈{:.2f}s group_conversation={}",
+                    "duration≈{:.2f}s group_conversation={} dave_dropped={}",
                     _user_name(user),
                     len(chunks),
                     len(raw),
                     len(raw) / (VOICE_SAMPLE_RATE * VOICE_BYTES_PER_FRAME),
                     group_at_finalize,
+                    DAVE_DROPS.take(),  # frames py-cord couldn't decrypt since the last turn (silence in their place)
                 )
 
                 asyncio.create_task(
@@ -1035,22 +1527,15 @@ class DiscordBot:
                 )
                 return
 
-            try:
-                Path("debug_audio").mkdir(parents=True, exist_ok=True)
-                sf.write(
-                    "debug_audio/discord_received.wav",
-                    pcm,
-                    VOICE_SAMPLE_RATE,
-                    subtype="PCM_16",
-                )
-                logger.info(
-                    "Saved diagnostic WAV: path=debug_audio/discord_received.wav "
-                    "frames={} channels=2 sample_rate={}",
-                    len(pcm),
-                    VOICE_SAMPLE_RATE,
-                )
-            except Exception:
-                logger.exception("Failed to save Discord diagnostic WAV")
+            # Everyone in the call is recorded here, friends included: only with privacy.store_audio on (12.2),
+            # and never into the repository.
+            if self.core.cfg.privacy.store_audio:
+                try:
+                    out = Path(os.path.expandvars(self.core.cfg.general.data_dir)) / "debug_audio"
+                    out.mkdir(parents=True, exist_ok=True)
+                    sf.write(out / "discord_received.wav", pcm, VOICE_SAMPLE_RATE, subtype="PCM_16")
+                except Exception:
+                    logger.exception("Failed to save Discord diagnostic WAV")
 
             audio_16k = to_asr(pcm, VOICE_SAMPLE_RATE)
             asr_rms = (
@@ -1079,15 +1564,12 @@ class DiscordBot:
                 len(audio_16k) / 16000,
             )
 
-            hyp = await asyncio.to_thread(
-                self.core.voice.asr.transcribe,
-                audio_16k,
-            )
+            hyp = await asyncio.to_thread(self.core.voice.asr.transcribe, audio_16k, True)  # any language
 
             transcript = (getattr(hyp, "text", None) or "").strip()
             language = getattr(hyp, "language", None) or self.core.cfg.general.language
 
-            logger.info(
+            logger.debug(  # ADDR-04: what people say is not kept unless debugging
                 "Discord ASR result: user={} language={} text={!r}",
                 _user_name(user),
                 language,
@@ -1104,41 +1586,87 @@ class DiscordBot:
             persona = self.core.persona
             now = time.monotonic()
 
-            explicit = explicitly_addressed(
-                transcript,
-                persona.name,
-                persona.name_aliases,
+            # Use the active agent's persona data, including all configured aliases.
+            agent_persona = getattr(self.core.agent, "persona", None)
+            aliases = getattr(agent_persona, "name_aliases", None)
+            persona_name = getattr(agent_persona, "name", None) or getattr(
+                persona, "name", "Ayre"
             )
+            if aliases is None:
+                aliases = getattr(persona, "name_aliases", None) or []
+
+            # The same name matching as the desk: the name anywhere it reads as address, or the first word when
+            # it sounds like the name ("Eyra, …", "Ira, …") however the accent or the recognizer bends it.
+            from ah.voice import addressing as addr
+
+            explicit = addr.vocative(transcript, persona_name, aliases) or addr.loose_address(
+                transcript, persona_name, aliases)
+
+            # Use audio timestamps rather than ASR completion time. A slow ASR call
+            # should not make a natural follow-up appear too late.
+            turn_started_at = started_at if started_at is not None else now
+            turn_ended_at = ended_at if ended_at is not None else now
+
+            try:
+                followup_window = max(0.0, float(self.cfg.followup_s))
+            except (TypeError, ValueError):
+                followup_window = FOLLOWUP_WINDOW_DEFAULT_S
 
             with self.lock:
+                previous_uid, previous_timestamp = self.follow
+                elapsed_since_previous_turn = turn_started_at - previous_timestamp
+                logger.info(
+                    "Follow up detection. previous_uid={}, current_uid={}, previous_timestamp={} "
+                    "elapsed_since_previous_turn={} followup_window={}",
+                    previous_uid,
+                    uid,
+                    previous_timestamp,
+                    elapsed_since_previous_turn,
+                    followup_window,
+                )
                 follow = (
                     uid is not None
-                    and self.follow[0] == uid
-                    and now - self.follow[1] < self.cfg.followup_s
+                    and previous_uid == uid
+                    and elapsed_since_previous_turn < followup_window
+                    and elapsed_since_previous_turn >= -FOLLOWUP_OVERLAP_TOLERANCE_S
                 )
-                group_active = group_at_finalize or now < self._group_conversation_until
 
-            # Group-chat suppression has priority over implicit follow-up.
-            # Explicitly addressing Ayre always overrides it.
-            if group_active and not explicit:
+                group_active = group_at_finalize or now < self._group_conversation_until
+                # "When to reply: Always" covers the owner here too, like a standing follow-up.
+                if str(uid) == str(self.cfg.owner_id) and self.core.cfg.addressing.mode == "always":
+                    follow = True
+                others = [n for m in (self.vc.channel.members if self.in_call() else [])
+                          if not m.bot and _user_id(m) != uid for n in {spoken_name(m), spoken_name(m).split()[0]}]
+                reply_to_me = not explicit and answers_me(transcript, others, turn_started_at - self._spoke_at,
+                                                          self._turns_since_spoke, self.cfg.reply_window_s)
+                self._turns_since_spoke += 1
+
+            # Group-chat suppression has priority over implicit follow-up, but not over an answer to her own last
+            # reply. Explicitly addressing the persona always overrides it.
+            if reply_to_me:
+                logger.info("Discord speech answers the persona's last reply: user={}", _user_name(user))
+            elif group_active and not explicit:
                 logger.info(
                     "Discord speech ignored: user={} reason=group_conversation "
                     "explicit={} follow_up={} persona={!r}",
                     _user_name(user),
                     explicit,
                     follow,
-                    persona.name,
+                    persona_name,
                 )
                 return
 
-            if not explicit and not follow:
+            if not explicit and not follow and not reply_to_me:
                 logger.info(
                     "Discord speech ignored: user={} reason=not_addressed "
-                    "persona={!r} follow_up={} group_conversation={}",
+                    "persona={!r} follow_up={} group_conversation={} "
+                    "elapsed_since_previous_turn={:.2f}s followup_window={:.2f}s",
                     _user_name(user),
-                    persona.name,
+                    persona_name,
                     follow,
                     group_active,
+                    elapsed_since_previous_turn,
+                    followup_window,
                 )
                 return
 
@@ -1151,10 +1679,20 @@ class DiscordBot:
                 group_active,
             )
 
-            # Refresh immediately after accepting the turn. Waiting for the LLM/TTS
-            # to finish must not consume the user's follow-up window.
+            # Refresh immediately after accepting the turn. Use the turn's audio
+            # end time, not ASR completion time, so model latency does not extend or
+            # consume the follow-up window unpredictably.
             if uid is not None:
-                self.follow = (uid, time.monotonic())
+                with self.lock:
+                    self.follow = (uid, turn_ended_at)
+
+            # "BT, leave the call" from her owner: the call's channel has no desk tools (guests are untrusted),
+            # so this one is understood here, before the model.
+            if str(uid) == str(self.cfg.owner_id) and LEAVE.search(transcript):
+                logger.info("Discord: the owner asked me to leave")
+                await self.say_in_call(LEAVE_LINES.get(self._lang("")[:2], "See you later."))
+                await self.leave()
+                return
 
             async with self.reply_lock:
                 if self.vc and self.vc.is_connected():
@@ -1163,9 +1701,6 @@ class DiscordBot:
                         transcript,
                         language,
                     )
-
-                    if uid is not None:
-                        self.follow = (uid, time.monotonic())
 
         except Exception:
             logger.exception(
@@ -1179,22 +1714,33 @@ class DiscordBot:
         if vc is None or not vc.is_connected():
             return
 
-        session = f"discord-voice:{vc.channel.id}"
+        session = day_key(f"discord-voice:{vc.channel.id}")  # AG-13
 
         async def pieces():
-            strip = TagStripper(lambda e: None)
+            from ah.speech.tts_engine import set_emotion
 
-            async for ev in self.core.agent.run(
-                session,
-                f"{name}: {text}",
-                "discord_voice",
-            ):
-                if ev.type == "text_delta":
-                    yield strip.push(ev.text)
-                elif ev.type == "error":
-                    yield strip.flush() + SORRY
+            strip = TagStripper(set_emotion)  # the reply's [[emotion]] shapes her voice where the engine can
+            first = True
 
-            yield strip.flush()
+            # aclosing: a cancelled reply must close the run, or it keeps the session lock (agent/core.py)
+            # Who is in the call travels with each turn: people come and go, and the system prompt stays cached.
+            here = ", ".join(self.roster())
+            turn = f"(In the call: {here}.)\n{name}: {text}" if here else f"{name}: {text}"
+            async with contextlib.aclosing(self.core.agent.run(session, turn, "discord_voice")) as events:
+                head = ""  # the first ~24 characters wait, so a "Ayre:" label can be dropped before it's spoken
+                async for ev in events:
+                    if ev.type == "text_delta":
+                        piece = strip.push(ev.text)
+                        if first:
+                            head += piece
+                            if len(head) < 24:
+                                continue
+                            first, piece = False, self.without_name(head)
+                        yield piece
+                    elif ev.type == "error":
+                        yield strip.flush() + SORRY
+
+            yield (self.without_name(head) if first else "") + strip.flush()
 
         await self._speak(pieces(), lang)
 
@@ -1203,10 +1749,10 @@ class DiscordBot:
         from ah.voice.session import _default_language, make_greeting
 
         cfg = self.core.cfg
-        people = (
-            ", ".join(m.display_name for m in channel.members if not m.bot)
-            or "nobody yet"
-        )
+        humans = [m for m in channel.members if not m.bot]
+        for m in humans:  # greeted here, so a quick reconnect doesn't get a second hello
+            self.greet_due(m.id)
+        people = ", ".join(spoken_name(m) for m in humans) or "nobody yet"
 
         text = await make_greeting(
             self.core.agent,
@@ -1227,10 +1773,51 @@ class DiscordBot:
             if self.vc and self.vc.is_connected():
                 await self._speak(one(), _default_language(cfg))
 
-    async def _speak(self, pieces, lang: str) -> None:
-        """Stream synthesized speech to Discord, sentence by sentence."""
+    GREET_AGAIN_S = 600  # a dropped connection rejoining within 10 min isn't greeted twice
+
+    def newcomer(self, member, before, after) -> bool:
+        """A person (not a bot) moved into the call she's in, greetings are on, and not greeted just now.
+        Mute/deafen updates keep the same channel and don't count."""
+        ch = self.vc.channel if self.in_call() else None
+        return bool(ch and after.channel == ch and before.channel != ch and not member.bot
+                    and self.core.cfg.discord.greet_newcomers and self.greet_due(member.id))
+
+    def greet_due(self, uid: int, now: float | None = None) -> bool:
+        now = now or time.monotonic()
+        if now - self._greeted.get(uid, -1e9) < self.GREET_AGAIN_S:
+            return False
+        self._greeted[uid] = now
+        return True
+
+    async def _greet_newcomer(self, member) -> None:
+        """Someone joined the call she's in: a short hello by their spoken handle, never over anyone."""
+        from ah.voice.session import _default_language, make_greeting
+
+        await asyncio.sleep(1.5)  # their audio connects; a quick hop in and out is ignored
+        vc = self.vc
+        if not (vc and vc.is_connected() and member in vc.channel.members):
+            return
+        cfg, who = self.core.cfg, spoken_name(member)
+        text = await make_greeting(
+            self.core.agent, cfg, cfg.discord.newcomer_greeting,
+            f"{who} just joined the Discord voice call #{vc.channel.name} you're in. Greet them by that name.",
+            ["Hi {who}.", "Hey {who}, welcome."], who=who, channel=vc.channel.name)
+        logger.info("Discord: {} joined {}; greeting", who, vc.channel.name)
+
+        async def one():
+            yield text
+
+        async with self.reply_lock:
+            if self.vc and self.vc.is_connected():
+                await self._speak(one(), _default_language(cfg))
+
+    async def _speak(self, pieces, lang: str = "") -> None:
+        """Stream synthesized speech to Discord, sentence by sentence. Always in the output language
+        (general.reply_language), whatever language the person spoke: a voice cloned in English reading
+        English through the Portuguese model came out with a Portuguese accent."""
         from livekit import rtc
 
+        lang = self._lang("")
         vc = self.vc
         if vc is None or not vc.is_connected():
             return
@@ -1239,14 +1826,14 @@ class DiscordBot:
             logger.warning("Discord speech output skipped: voice is disabled")
             return
 
-        engine = self.core.voice.engines.engine_for(lang)
+        engine = self.core.voice.engines.engine_for(lang, live=True)  # a call is waiting on the first audio
         resampler = rtc.AudioResampler(
             engine.sample_rate,
             VOICE_SAMPLE_RATE,
             num_channels=1,
         )
         src = QueueSource()
-        chunker = ClauseChunker.sentences()
+        chunker = ClauseChunker.live(self.core.cfg.tts.first_clause)
 
         def put(frames) -> None:
             for frame in frames:
@@ -1256,6 +1843,8 @@ class DiscordBot:
 
         async def speak(sentence: str) -> None:
             async for chunk in engine.stream(normalize(sentence, lang), lang):
+                if self._barged:
+                    return
                 samples = (np.clip(np.asarray(chunk), -1.0, 1.0) * 32767).astype("<i2")
 
                 put(resampler.push(bytearray(samples.tobytes())))
@@ -1266,27 +1855,35 @@ class DiscordBot:
                             break
                         await asyncio.sleep(0.1)
 
-                    if not vc.is_playing() and vc.is_connected():
+                    if not vc.is_playing() and vc.is_connected() and not self._barged:
                         vc.play(src)
 
+        self._barged = False
         try:
             async for piece in pieces:
                 for sentence in chunker.push(piece):
+                    if self._barged:
+                        break
                     await speak(sentence)
+                if self._barged:
+                    break
 
-            for sentence in chunker.flush():
-                await speak(sentence)
-
-            put(resampler.flush())
-
-            if not vc.is_playing() and vc.is_connected():
-                vc.play(src)
+            if not self._barged:
+                for sentence in chunker.flush():
+                    await speak(sentence)
+                put(resampler.flush())
+                if not vc.is_playing() and vc.is_connected():
+                    vc.play(src)
 
         except Exception:
             logger.exception("Discord TTS playback failed")
             raise
         finally:
             src.end()
+            if hasattr(pieces, "aclose"):
+                await pieces.aclose()  # barged in: the reply's run ends now and releases its session
 
-        while vc.is_connected() and vc.is_playing():
+        while vc.is_connected() and vc.is_playing() and not self._barged:
             await asyncio.sleep(0.1)
+        with self.lock:  # answers_me: replies are judged from the moment she stopped talking
+            self._spoke_at, self._turns_since_spoke = time.monotonic(), 0

@@ -113,6 +113,12 @@ def write_presets(cfg: Config, models: list[dict]) -> Path:
                   "parallel = 2", "kv-unified = true", "flash-attn = on",
                   f"cache-type-k = {cfg.llm.kv_cache}", f"cache-type-v = {cfg.llm.kv_cache}",
                   "jinja = true", "cache-reuse = 256",
+                  # System RAM: LM Studio's 32 context checkpoints per slot and llama.cpp's 8 GB host prompt
+                  # cache held 21 GB of a 24 GB PC (2026-10-23: paging, ah-core restarts). Bounded here.
+                  "ctx-checkpoints = 4", "cache-ram = 2048",
+                  # The weights live on the GPU: memory-mapping the file kept 6.6 GB of it in RAM for nothing; read
+                  # once instead, 1.3 GB, same 6 s load (measured 2026-10-25, Gemma 12B QAT).
+                  "load-mode = none",
                   f"threads = {cfg.llm.cpu_threads}", f"threads-batch = {cfg.llm.cpu_threads}",
                   f"poll = {cfg.llm.poll}", ""]
     PRESETS.parent.mkdir(parents=True, exist_ok=True)

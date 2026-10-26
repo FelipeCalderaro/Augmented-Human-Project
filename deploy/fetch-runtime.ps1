@@ -29,6 +29,22 @@ if (-not (Test-Path $uv)) {
     Copy-Item (Join-Path $tmp "uv\uvx.exe") (Join-Path $bin "uvx-x86_64-pc-windows-msvc.exe")
 }
 
+# Smart Turn (6.6, BSD-2) and the WeSpeaker speaker-embedding model (6.4), checked against pinned hashes.
+$models = @(
+    @{ url = "https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/main/smart-turn-v3.2-cpu.onnx"
+       dest = "models\turn\smart-turn-v3.2-cpu.onnx"; sha = "2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f" },
+    @{ url = "https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM/resolve/main/voxceleb_resnet34_LM.onnx"
+       dest = "models\speaker\voxceleb_resnet34_LM.onnx"; sha = "7bb2f06e9df17cdf1ef14ee8a15ab08ed28e8d0ef5054ee135741560df2ec068" }
+)
+foreach ($m in $models) {
+    $dest = Join-Path $root $m.dest
+    if (Test-Path $dest) { continue }
+    New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
+    Invoke-WebRequest $m.url -OutFile "$dest.part"
+    if ((Get-FileHash "$dest.part" -Algorithm SHA256).Hash -ne $m.sha) { Remove-Item "$dest.part"; throw "hash mismatch: $($m.url)" }
+    Move-Item "$dest.part" $dest
+}
+
 $llama = Join-Path $root "runtime\llama"
 if (-not (Test-Path (Join-Path $llama "llama-server.exe"))) {
     $b = $v.llama_cpp; $cu = $v.llama_cpp_cuda

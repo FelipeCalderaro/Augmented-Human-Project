@@ -22,6 +22,12 @@ from ah.config import DATA, ROOT, toml_value, write_atomic
 BUNDLED = ROOT / "persona" / "personas"
 TEMPLATE = "_template"
 PERSONAS = DATA / "personas"
+AVATAR_EXTS = ("png", "jpg", "jpeg")
+
+
+def avatar_of(pid: str) -> Path | None:
+    """The persona's picture (data/personas/<id>/avatar.png or .jpg): Discord and Telegram profiles use it."""
+    return next((p for p in (PERSONAS / pid / f"avatar.{e}" for e in AVATAR_EXTS) if p.exists()), None)
 FIELDS_DOC = {
     "name": "What the persona is called, and the word that addresses it.",
     "description": "One line shown in Settings.",
@@ -30,6 +36,11 @@ FIELDS_DOC = {
     "kokoro_voices": "Kokoro voice per language (the always-available fallback engine).",
     "name_aliases": "How speech recognition tends to mishear the name; mapped back to the name when vocative.",
     "color": "Avatar tint.",
+    "voice_style": ("Manner of speech for engines with emotion control (IndexTTS-2): a baseline mix of happy, angry, "
+                    "sad, afraid, disgusted, melancholic, surprised, calm (0-1), and intensity (0-1). Each reply's "
+                    "emotion is blended over it."),
+    "pronunciations": ("How to say words the voice gets wrong, as {\"written\" = \"said\"}: whole words, any case "
+                       "(\"C.C.\" = \"See See\"). Added to the shared list in Settings -> Speech."),
 }
 
 
@@ -42,6 +53,8 @@ class Persona(BaseModel):
     kokoro_voices: dict[str, str] = Field(default_factory=lambda: {"en-US": "af_heart", "pt-BR": "pf_dora"})
     name_aliases: list[str] = Field(default_factory=list)
     color: str = "#ff4f3a"
+    voice_style: dict[str, float] = Field(default_factory=dict)
+    pronunciations: dict[str, str] = Field(default_factory=dict)
     soul: str = ""  # SOUL.md, kept beside persona.toml
 
     def toml(self) -> str:

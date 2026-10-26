@@ -33,7 +33,7 @@
         "list_allowed_directories": { "risk": "read" },
         "move_file": { "risk": "destructive" }
       },
-      "voice": true
+      "voice": false
     },
     "example-remote": {
       "url": "https://mcp.example.com/mcp",

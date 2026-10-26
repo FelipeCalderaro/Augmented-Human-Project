@@ -20,7 +20,10 @@ class General(BaseModel):
     user_name: str = ""  # how personas address the user; empty reads as "the user"
     # en-US / pt-BR: recognize, reply and speak in that language only (more accurate recognition).
     # auto: detect each utterance's language and answer in it (D-2).
-    language: str = "en-US"
+    language: str = "en-US"  # what YOU speak (speech recognition)
+    # Every output, written or spoken, on every channel. A voice only ever speaks this language: a cloned voice
+    # fed another language comes out garbled. English only for now.
+    reply_language: str = "en-US"
     greet_on_connect: bool = True  # the persona welcomes the user back when the avatar window connects
     greeting_cooldown_s: int = 120  # ...at most this often, so window reloads and reconnects don't repeat it
     # Alternatives separated by |, one picked at random; {name} and {user} are filled in.
@@ -59,6 +62,14 @@ class Turn(BaseModel):
     tier2_threshold: float = 0.5
     max_silence_ms: int = 1200
     resume_grace_ms: int = 400
+    # ElevenLabs' turn eagerness. normal: the two values above. eager: answers at the first likely end of turn
+    # (threshold 0.35, waits at most 800 ms). patient: lets you pause to think (0.65, 2000 ms).
+    eagerness: str = "normal"
+
+    def timing(self) -> tuple[float, int]:
+        """(end-of-turn threshold, longest silence before the turn ends anyway in ms) for this eagerness."""
+        return {"eager": (0.35, 800), "patient": (0.65, 2000)}.get(self.eagerness,
+                                                                    (self.tier2_threshold, self.max_silence_ms))
 
 
 class Asr(BaseModel):
@@ -74,15 +85,27 @@ class Speaker(BaseModel):
 
 
 class Addressing(BaseModel):
+    # natural: her name (spelled roughly is fine), an open conversation window, push-to-talk or the avatar focused
+    # · always: every turn from you · wake_word: outside a window the turn must start with wake_phrase
+    # · ptt: push-to-talk only · muted: never (6.7)
     mode: str = "natural"
+    wake_phrase: str = "hey {name}"  # CAP-08, matched on the transcript's first words
     window_s_desk: int = 20
     window_s_game: int = 8
 
 
 class Agent(BaseModel):
+    # Output cap per model step. Without one, a model stuck in a loop (or in hidden reasoning, or a runaway tool
+    # call, none of which reaches the voice) streamed 6,000+ tokens for 87 s until LM Studio was stopped.
+    voice_max_tokens: int = 400  # about 300 spoken words
+    max_tokens: int = 2048  # text, Telegram, background tasks
     voice_max_steps: int = 4
     background_max_steps: int = 20
     ack_delay_ms: int = 300
+    # Nothing to say yet this long after the turn ended: a short "Hmm." so the silence doesn't read as not heard.
+    # 0 turns it off. Not 700: the first words usually come at ~700 ms, so it fired on nearly every turn and
+    # read as a verbal tic ("Let me see. Acknowledged.", 2026-10-24); only a genuinely slow reply needs one.
+    filler_ms: int = 1500
     approval_timeout_s_voice: int = 20
     approval_timeout_min_telegram: int = 30
     game_background: str = "queue"
@@ -94,6 +117,10 @@ class Llm(BaseModel):
     lmstudio_url: str = "http://127.0.0.1:1234"  # LM Studio's default port; token: LMSTUDIO_API_KEY in .env
     primary_model: str = "gemma-4-12b-it-qat-q4_0"  # llama backend: preset id from models\llm
     lmstudio_model: str = "google/gemma-4-12b"  # lmstudio backend: LM Studio model key
+    # lmstudio backend, spoken replies only: a smaller model answers sooner (empty: lmstudio_model), and a tiny
+    # draft model of the same family speeds generation by speculative decoding (empty: off).
+    voice_model: str = ""
+    draft_model: str = ""
     worker_model: str = ""
     primary_ctx: int = 24576
     worker_ctx: int = 32768
@@ -106,14 +133,46 @@ class Llm(BaseModel):
 
 class Tts(BaseModel):
     """Engines are a system choice (speed, hardware); which voice they speak in belongs to the persona."""
-    engine: str = "pocket"  # pocket | kokoro | cosyvoice
+    engine: str = "pocket"  # pocket | kokoro | cosyvoice | fishspeech | chatterbox | indextts2 | qwen3 | ming
+    # Live conversation (desk voice, Discord calls) needs first audio in ~150 ms: the GPU cloning engines take
+    # 1-20 s. `engine` then speaks voice notes and Settings → Speak, where waiting is fine. Empty: `engine`.
+    live_engine: str = "pocket"
+    # A GPU `engine` other than the live one loads on first use and is freed after this many idle minutes (it
+    # holds GBs of RAM and VRAM for voice notes and Speak). 0: keep it loaded from the start.
+    idle_unload_min: int = 10
     fallback_engine: str = "kokoro"  # TTS-13: always loadable, no cloning
     threads: int = 2
     # false: speak whole sentences (natural intonation). true: start on the first clause (CHK-01, ~0.2-0.4 s
     # sooner on long sentences) at the price of a sentence-final fall at each comma with Pocket TTS.
     split_clauses: bool = False
+    # Only the reply's first sentence may start at a comma (6+ words in): first audio sooner, one comma's worth
+    # of the intonation cost above instead of every one.
+    first_clause: bool = True
+    normalize: bool = True  # even out loudness: cloned voices are as loud as their clip was recorded
+    target_level: float = 0.08  # speech RMS it aims for (about -22 dBFS); raise for louder, lower for softer
+    save_audio: bool = False  # every sentence she says as a WAV + its text in <data_dir>\tts\<date>\
+    # Pronunciation dictionary (ElevenLabs' alias rules): {"written" = "said"}, whole words, any case, for every
+    # persona and engine; a persona's own pronunciations are added on top.
+    pronunciations: dict[str, str] = {}
     cosyvoice_url: str = "http://127.0.0.1:8767"
     cosyvoice_model: str = "tts\\Fun-CosyVoice3-0.5B-2512"  # relative to models_root
+    # Fish Speech (deploy\setup-fishspeech.ps1): its own API server as a GPU sidecar. S1-mini (3.4 GB) fits next to
+    # the LLM on a 24 GB card; S2-Pro (10 GB of weights, ~24 GB recommended) doesn't.
+    fishspeech_url: str = "http://127.0.0.1:8769"
+    fishspeech_model: str = "tts\\fish-speech\\openaudio-s1-mini"  # relative to models_root
+    fishspeech_sample_rate: int = 44100  # both S1 and S2 codecs
+    # torch.compile (needs triton-windows, installed by the setup script): ~6 tokens/s eager is 4x slower than
+    # speech; compiled is faster than real time. Costs a minute or two more at startup.
+    fishspeech_compile: bool = True
+
+
+class S2s(BaseModel):
+    """Testbed: a speech-to-speech model (MiniCPM-o 4.5, deploy\\setup-s2s.ps1) answers desk-voice turns itself,
+    in the persona's cloned voice; anything needing a tool or a fact is handed to the agent (frontend/backend)."""
+    enabled: bool = False
+    url: str = "http://127.0.0.1:8775"
+    model: str = "s2s\\MiniCPM-o-4_5"  # relative to models_root
+    quant: str = "nf4"  # nf4: ~8-10 GB VRAM, fits next to the LLM | bf16: ~19 GB, full precision
 
 
 class Speculation(BaseModel):
@@ -136,17 +195,67 @@ class Discord(BaseModel):
     # Ids are strings: Discord snowflakes are past JavaScript's exact-integer range, Settings would round them.
     enabled: bool = True
     owner_id: str = ""  # your Discord user id: the persona knows you anywhere, /join finds your call, DMs are yours
+    call_channel: str = ""  # voice channel id it calls you in (call_user); empty: the first one it can join
     guild_ids: list[str] = []  # servers to answer in (and to register /join, /leave in at once); empty = all
     voice_allowlist: list[str] = []  # who may address the persona in a call (DSC-05); empty = everyone
     greet_on_join: bool = True  # says hi when it joins a voice call
     # Alternatives separated by |, one picked at random; {name}, {user}, {channel} are filled in.
     # Empty: the persona says it in its own words.
     join_greeting: str = ""
+    greet_newcomers: bool = True  # someone joins the call she's in: she greets them by name
+    # Alternatives separated by |; {who} (their handle, made speakable), {name}, {channel}. Empty: her own words.
+    newcomer_greeting: str = ""
     presence: bool = True  # Rich Presence on your own Discord profile while ah-core runs
     presence_image: str = "ayre_1"  # an Art Assets key of the bot's application: ayre_1, ayre_ibis, reddress
     followup_s: float = 6.0  # DSC-04: right after she spoke, the same person can go on without her name
+    # Anyone answering her last reply ("Que bom, e o que você pode fazer?") within this long counts as talking to
+    # her, when it sounds like a reply (you/você, a question) and doesn't name someone else.
+    reply_window_s: float = 8.0
     end_of_speech_ms: int = 600  # Discord sends no audio during silence: this long without packets ends a turn
     max_speakers: int = 3  # DSC-07: decoded at once
+
+
+class Telegram(BaseModel):
+    """6.17. The bot starts when TELEGRAM_BOT_TOKEN is in .env (BotFather → /newbot)."""
+    enabled: bool = True
+    owner_id: str = ""  # your Telegram user id; the bot tells you yours when you first message it
+    userbot: bool = True  # the agent's own account (channels/userbot.py), when TELEGRAM_API_ID is in .env
+    userbot_handle: str = "AugmentedHumanProject"
+
+
+class Calendar(BaseModel):
+    """6.18. Google: one Cloud Console OAuth client, any number of Google accounts signed in through it (their
+    refresh tokens in .env as GOOGLE_ACCOUNTS); used for Calendar and Gmail. Microsoft: one account
+    (CALENDAR_REFRESH_TOKEN). All from Settings → Integrations."""
+    provider: str = ""  # google | microsoft; empty = no calendar
+    client_id: str = ""  # your OAuth "desktop app" client (Google Cloud) or app registration (Microsoft Entra)
+    calendar_id: str = "primary"  # Google only: where new events go
+    read_all: bool = True  # Google: read every calendar you show (shared ones, the one Samsung Calendar syncs to)
+    tenant: str = "common"  # Microsoft only
+
+
+class Anilist(BaseModel):
+    """Settings → Integrations → Connect AniList (agent/anilist_auth.py). The secret and the token live in .env."""
+    client_id: str = ""  # your client on anilist.co/settings/developer, redirect http://127.0.0.1:8774/anilist/callback
+
+
+class Companion(BaseModel):
+    """She starts conversations herself: a check-in, a thought, something she remembers. Only at the desk, never
+    over anyone, in quiet hours, while muted or gaming."""
+    enabled: bool = True
+    idle_minutes: int = 25  # nothing said for at least this long
+    min_gap_minutes: int = 90  # between two openers
+    quiet_hours: str = "23-08"  # local hours she stays quiet, start-end
+    chance: float = 0.25  # per check (every 5 min) once the above allow it: not clockwork
+
+
+class Harness(BaseModel):
+    """Nightly self-tuning (agent/harness.py): she studies the day's replies that missed and proposes rule changes
+    you approve."""
+    enabled: bool = True
+    hour: int = 3  # local hour the nightly tune runs (skipped while gaming or talking)
+    candidates: int = 2  # alternative rule edits probed per channel
+    max_traces: int = 6  # missed replies replayed per channel
 
 
 class Scheduler(BaseModel):
@@ -158,22 +267,90 @@ class Games(BaseModel):
     library_paths: list[str] = ["C:\\Program Files (x86)\\Steam\\steamapps\\common"]
     vram_trigger_gb: float = 2
     hysteresis_s: int = 120
+    think_while_gaming: bool = False  # Telegram/chat replies skip the model's thinking while a game shares the GPU
 
 
 class Presence(BaseModel):
     away_after_s: int = 300
 
 
+class Phone(BaseModel):
+    """Where your phone says you are (agent/phone.py): Telegram locations, or POST /phone from Home Assistant,
+    iOS Shortcuts, Tasker."""
+    home: str = ""  # "lat,lon"; or send your location to the bot and say "this is home"
+    work: str = ""
+    radius_m: int = 200  # a location this close to home/work counts as there
+    stale_minutes: int = 180  # older reports count as "unknown"
+
+
+class Senses(BaseModel):
+    """What the agent may notice on this PC (agent/context.py), on top of presence, games, phone and watch."""
+    apps: bool = True  # the program in front (its name, never the window title)
+    media: bool = True  # what Spotify is playing
+    weather: bool = True  # forecast where the phone is (Open-Meteo: the location, rounded to ~1 km, leaves the PC)
+    travel: bool = True  # drive time to the next event's place (OpenStreetMap: its place and yours leave the PC)
+    email: bool = True  # unread important Gmail, sender + subject (asked for when you connect the Google calendar)
+    anime: bool = True  # new episodes of what you watch (AniList)
+    pc_health: bool = True  # disk space, GPU temperature, finished downloads
+    money: bool = True  # balances, spending, card bills (Open Finance via Pluggy; [money])
+    steam: bool = True  # friends online, wishlist on sale (STEAM_API_KEY in .env; steam.steam_id)
+
+
+class Money(BaseModel):
+    """Your bank accounts through Open Finance (agent/money.py, free Meu Pluggy plan). PLUGGY_CLIENT_ID and
+    PLUGGY_CLIENT_SECRET go in .env; the Item ID of each connected bank here (the personal plan can't list them)."""
+    item_ids: list[str] = []
+    big_purchase: float = 500.0  # a purchase this big (R$) is worth a mention
+
+
+class Steam(BaseModel):
+    """Friends online and wishlist sales (agent/steam.py). STEAM_API_KEY goes in .env."""
+    steam_id: str = ""  # your SteamID64 (17 digits, steamid.io finds it)
+    country: str = "br"  # store region for prices
+    min_discount: int = 30  # a wishlist sale at least this deep is worth a mention
+
+
+class Autonomy(BaseModel):
+    """The initiative loop (agent/initiative.py): when something changes, the agent decides whether it's worth
+    telling you. `pause` from any channel stops it (and auto-approvals) until resumed."""
+    enabled: bool = True
+    check_every_min: int = 5  # also on every change it notices
+    cooldown_min: int = 45  # at least this long between two things it brings up on its own
+    daily_max: int = 8
+    trust_after: int = 5  # approvals of the same tool before it offers "always"; 0: never offers
+    call_if_unanswered_min: int = 5  # an urgent message unanswered this long while away: it calls; 0: never calls
+
+
+class Claude(BaseModel):
+    """A stronger model on demand: Claude Code headless (`claude -p`), only with an explicit yes each time. Log in
+    once with `claude setup-token` and paste the token in Settings → Integrations (CLAUDE_CODE_OAUTH_TOKEN)."""
+    enabled: bool = True
+    path: str = "claude"  # the Claude Code CLI: on PATH, or its full path
+    model: str = "opus"  # an alias (opus, sonnet) or a full model id; "" for the CLI's default
+    timeout_min: int = 10
+
+
+class Hub(BaseModel):
+    """The always-on endpoints a phone reaches from anywhere (Docs/JARVIS.md §5): for now the PC, through a
+    Cloudflare Tunnel to this port; later a VPS."""
+    public_port: int = 0  # 127.0.0.1:<port> with /phone and /webhook/* only, for the tunnel; 0: off
+    public_url: str = ""  # the tunnel's address (https://...), for services that call back: Pluggy's webhook
+
+
 class Avatar(BaseModel):
-    kind: str = "sphere"
-    active: str = ""
+    kind: str = "sphere"  # sphere (the orb) | vrm (6.21 v2)
+    active: str = ""  # vrm: a file in models\avatars; empty = the first one there
     hide_in_game: bool = True
     captions: bool = False
+    # Orb look per state (Settings → Appearance → Orb states): {state: {animation, speed, color, opacity}};
+    # missing states and keys keep their defaults. color "" = the persona's.
+    orb: dict[str, dict] = {}
 
 
 class Privacy(BaseModel):
     transcript_retention_days: int = 30
     store_audio: bool = False
+    event_retention_days: int = 90  # the activity log (agent/context.py): PC, game, place, sleep changes
 
 
 class PersonaSel(BaseModel):
@@ -206,11 +383,24 @@ class Config(BaseModel):
     llm: Llm = Llm()
     tts: Tts = Tts()
     speculation: Speculation = Speculation()
+    s2s: S2s = S2s()
+    hub: Hub = Hub()
+    senses: Senses = Senses()
+    autonomy: Autonomy = Autonomy()
+    money: Money = Money()
+    steam: Steam = Steam()
+    claude: Claude = Claude()
     bargein: Bargein = Bargein()
     discord: Discord = Discord()
+    telegram: Telegram = Telegram()
+    calendar: Calendar = Calendar()
+    companion: Companion = Companion()
+    anilist: Anilist = Anilist()
     scheduler: Scheduler = Scheduler()
+    harness: Harness = Harness()
     games: Games = Games()
     presence: Presence = Presence()
+    phone: Phone = Phone()
     avatar: Avatar = Avatar()
     privacy: Privacy = Privacy()
     hotkeys: Hotkeys = Hotkeys()
@@ -222,7 +412,7 @@ class Config(BaseModel):
 
 
 ENV_PATH = ROOT / ".env"
-SECRET_KEYS = ("AH_API_TOKEN", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET")
+SECRET_KEYS = ("AH_API_TOKEN", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET", "WEBHOOK_TOKEN")
 
 
 def env_file(path: Path = ENV_PATH) -> dict[str, str]:
@@ -245,7 +435,7 @@ def load_secrets(path: Path = ENV_PATH) -> dict[str, str]:
     file = env_file(path)
     out ={k: os.environ.get(k) or file.get(k, "") for k in SECRET_KEYS}
     new = {"AH_API_TOKEN": secrets.token_urlsafe(32), "LIVEKIT_API_KEY": "ah" + secrets.token_hex(6),
-           "LIVEKIT_API_SECRET": secrets.token_urlsafe(32)}
+           "LIVEKIT_API_SECRET": secrets.token_urlsafe(32), "WEBHOOK_TOKEN": secrets.token_urlsafe(24)}
     missing = {k: new[k] for k in SECRET_KEYS if not out[k]}
     if missing:
         with open(path, "a", encoding="utf-8") as f:
@@ -254,6 +444,18 @@ def load_secrets(path: Path = ENV_PATH) -> dict[str, str]:
             f.writelines(f"{k}={v}\n" for k, v in missing.items())
         out.update(missing)
     return out
+
+
+def secret(key: str) -> str:
+    return os.environ.get(key) or env_file().get(key, "")
+
+
+def set_secret(key: str, value: str, path: Path = ENV_PATH) -> None:
+    """Replace or add KEY=value in `.env` (git-ignored, SEC-03)."""
+    lines = path.read_text("utf-8").splitlines() if path.exists() else []
+    lines = [l for l in lines if l.partition("=")[0].strip() != key] + [f"{key}={value}"]
+    write_atomic(path, "\n".join(lines) + "\n")
+    os.environ[key] = value
 
 
 def toml_value(v) -> str:

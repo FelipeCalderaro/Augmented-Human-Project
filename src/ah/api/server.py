@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hmac
 import json
 import os
+import re
 import time
 from collections import deque
 from pathlib import Path
@@ -15,6 +17,7 @@ from loguru import logger
 
 from ah import config
 from ah import persona as persona_store
+from ah.agent import anilist_auth, phone
 from ah.models_manager import manager
 
 ROUTES = web.RouteTableDef()
@@ -28,7 +31,19 @@ class Events:
 
     def publish(self, kind: str, **data) -> None:
         for q in self.queues:
-            q.put_nowait({"type": kind, "ts": time.time(), **data})
+            with contextlib.suppress(asyncio.QueueFull):  # a stalled viewer misses events, never grows memory
+                q.put_nowait({"type": kind, "ts": time.time(), **data})
+
+
+def _basic_password(auth: str) -> str:
+    """HTTP Basic auth's password (OwnTracks can only send user + password): the webhook token, any user name."""
+    import base64
+    import binascii
+
+    try:
+        return base64.b64decode(auth.removeprefix("Basic ")).decode("utf-8").partition(":")[2]
+    except (binascii.Error, UnicodeDecodeError):
+        return ""
 
 
 @web.middleware
@@ -36,10 +51,15 @@ async def cors_and_auth(request: web.Request, handler):
     if request.method == "OPTIONS":
         resp = web.Response()
     else:
-        token = request.app["token"]
-        got = request.headers.get("Authorization", "").removeprefix(
-            "Bearer "
+        # Webhooks carry their own token (WEBHOOK_TOKEN): senders never get the API token that controls everything.
+        hook = request.path.startswith("/webhook/") or request.path == "/phone"
+        token = config.secret("WEBHOOK_TOKEN") if hook else request.app["token"]
+        auth = request.headers.get("Authorization", "")
+        got = (request.headers.get("X-Webhook-Token", "") if hook else "") or (
+            _basic_password(auth) if hook and auth.startswith("Basic ") else auth.removeprefix("Bearer ")
         ) or request.query.get("token", "")
+        if not token:  # webhooks stay closed until a token exists
+            got, token = "x", "y"
         if not hmac.compare_digest(got.encode(), token.encode()):
             resp = web.json_response({"error": "unauthorized"}, status=401)
         else:
@@ -54,6 +74,7 @@ async def cors_and_auth(request: web.Request, handler):
     if not resp.prepared:
         resp.headers["Access-Control-Allow-Origin"] = request.headers.get("Origin", "*")
         resp.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
+        resp.headers["Access-Control-Expose-Headers"] = "X-Saved-To"  # Settings → Speak shows where it saved
         resp.headers["Access-Control-Allow-Methods"] = (
             "GET, POST, PUT, PATCH, DELETE, OPTIONS"
         )
@@ -72,8 +93,21 @@ async def health(request: web.Request):
             "language": core.cfg.general.language,
             "llm": core.llm_status,
             "tts": core.voice.engines.describe() if core.voice else None,
+            # The speech-to-speech testbed: absent when off; its state and who answered the latest turn.
+            "s2s": ({"status": s.status, "last": s.last} if (s := getattr(core.voice, "s2s", None)) else None),
+            "issues": core.agent.issues(),  # runs that went wrong in the last 24 h, by kind
             "persona": {"id": core.persona.id, "name": core.persona.name, "color": core.persona.color},
             "discord": core.discord.info() if core.discord else None,
+            "telegram": core.telegram.info() if core.telegram else None,
+            "userbot": core.userbot.info() if getattr(core, "userbot", None) else None,
+            "secrets": {k: bool(config.secret(k)) for k in SECRET_KEYS},  # set or not, never the values
+            "senses": getattr(core, "sense_status", {}),  # money, friends, wishlist...: last result or error
+            "calendar": {"provider": core.cfg.calendar.provider, "connected": core.calendar.connected(),
+                         "client_id": core.cfg.calendar.client_id, "accounts": core.calendar.accounts(),
+                         "redirect": calendar_redirect(),
+                         "secret_set": bool(config.secret("GOOGLE_CLIENT_SECRET"))},
+            "phone": phone.state(core.cfg),
+            "anilist": anilist_auth.status(core.cfg),
         }
     )
 
@@ -117,7 +151,7 @@ async def events(request: web.Request):
         }
     )
     await resp.prepare(request)
-    q: asyncio.Queue = asyncio.Queue()
+    q: asyncio.Queue = asyncio.Queue(maxsize=500)
     bus: Events = request.app["events"]
     bus.queues.add(q)
     try:
@@ -217,7 +251,11 @@ async def mcp_status(request: web.Request):
     core = request.app["core"]
     from ah.agent.mcp_hub import CONFIG
 
-    return web.json_response({"config": str(CONFIG), "exists": CONFIG.exists(),
+    # The agent's own tools too (desk, phone, calls, calendar, jobs, Discord...): they're half of what it can do.
+    builtin = [{"name": t.name, "description": t.description, "area": t.fn.__module__.rsplit(".", 1)[-1],
+                "risk": t.risk if isinstance(t.risk, str) else "depends", "channels": sorted(t.channels)}
+               for t in core.agent.tools.values()]
+    return web.json_response({"config": str(CONFIG), "exists": CONFIG.exists(), "builtin": builtin,
                               "servers": core.hub.status() if core.hub else []})
 
 
@@ -235,6 +273,436 @@ async def mcp_validate(request: web.Request):
     servers = await core.hub.validate()
     core.events.publish("mcp", servers=servers)
     return web.json_response({"servers": servers})
+
+
+@ROUTES.get("/api/approvals")
+async def approvals(request: web.Request):
+    """Pending approvals (AG-19), so the UI can show Yes/No for any of them."""
+    return web.json_response([{"id": a.id, "summary": a.summary, "risk": a.risk, "tool": a.tool, "channel": a.channel}
+                              for a in request.app["core"].agent.approvals.values() if not a.future.done()])
+
+
+@ROUTES.post("/api/approvals/{id}")
+async def approve(request: web.Request):
+    """The UI's Yes/No. Bearer-token protected like every route: only the local user's UI can answer."""
+    yes = bool((await request.json()).get("yes"))
+    if not request.app["core"].agent.resolve(request.match_info["id"], yes):
+        raise web.HTTPNotFound(reason="no pending approval with that id (already decided or expired)")
+    return web.json_response({"ok": True})
+
+
+@ROUTES.post("/api/calendar/connect")
+async def calendar_connect(request: web.Request):
+    """CAL-01: opens the provider's sign-in in the default browser; the token arrives on a loopback port."""
+    core = request.app["core"]
+    try:
+        url = await core.calendar.connect()
+    except ValueError as e:
+        raise web.HTTPBadRequest(reason=str(e))
+    core._calendar_tools()
+    return web.json_response({"url": url})
+
+
+def calendar_redirect() -> str:
+    from ah.agent.calendar import REDIRECT
+
+    return REDIRECT
+
+
+@ROUTES.delete("/api/calendar/accounts/{account}")
+async def calendar_disconnect(request: web.Request):
+    """Removes one connected account (its refresh token leaves .env); the others stay."""
+    core, account = request.app["core"], request.match_info["account"]
+    if account not in core.calendar.accounts():
+        raise web.HTTPNotFound(reason="no such connected account")
+    core.calendar.disconnect(account)
+    return web.json_response({"accounts": core.calendar.accounts()})
+
+
+@ROUTES.get("/api/money/items")
+async def money_items(request: web.Request):
+    """The banks in use, and the ones Pluggy announced (its webhook) that aren't yet, all named by Pluggy."""
+    return web.json_response(await money_state(request.app["core"]))
+
+
+async def money_state(core) -> dict:
+    from ah.agent import money
+
+    using = core.cfg.money.item_ids
+    return {"using": await money.items(using), "found": await money.items([i for i in money.found() if i not in using]),
+            "public_url": core.cfg.hub.public_url}
+
+
+@ROUTES.post("/api/money/watch")
+async def money_watch(request: web.Request):
+    """"Find my banks": registers the Pluggy webhook to the tunnel (hub.public_url)."""
+    from ah.agent import money
+
+    core = request.app["core"]
+    if not core.cfg.hub.public_url.startswith("https://"):
+        raise web.HTTPBadRequest(reason="set the tunnel's address first (https://…, Options → Public endpoint)")
+    try:
+        status = await money.watch(core.cfg.hub.public_url, config.secret("WEBHOOK_TOKEN"))
+    except Exception as e:
+        raise web.HTTPBadRequest(reason=str(e)[:300])
+    return web.json_response({"status": status, **await money_state(core)})
+
+
+@ROUTES.post("/api/money/items")
+async def money_item_add(request: web.Request):
+    """Adds a bank by Item ID once Pluggy confirms it exists and these keys can read it."""
+    from ah.agent import money
+
+    core = request.app["core"]
+    item = str((await request.json()).get("id", "")).strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", item):
+        raise web.HTTPBadRequest(reason="an Item ID looks like 8-4-4-4-12 hex digits (a UUID)")
+    found = (await money.items([item]))[0]
+    if found.get("error"):
+        raise web.HTTPBadRequest(reason=f"Pluggy: {found['error']}")
+    if item not in core.cfg.money.item_ids:
+        m = core.cfg.money.model_copy(update={"item_ids": [*core.cfg.money.item_ids, item]})
+        core.cfg = core.cfg.model_copy(update={"money": m})
+        config.save(core.cfg)
+        core.apply_settings()
+        logger.info("money: added {} ({})", found["name"], item[:8])
+    return web.json_response(await money_state(core))
+
+
+@ROUTES.delete("/api/money/items/{item}")
+async def money_item_remove(request: web.Request):
+    core, item = request.app["core"], request.match_info["item"]
+    m = core.cfg.money.model_copy(update={"item_ids": [i for i in core.cfg.money.item_ids if i != item]})
+    core.cfg = core.cfg.model_copy(update={"money": m})
+    config.save(core.cfg)
+    core.apply_settings()
+    return web.json_response(await money_state(core))
+
+
+LOG_TAIL_START = 64 * 1024  # a first read shows the last 64 KB; later reads only what's new
+
+
+@ROUTES.get("/api/logs")
+async def logs(request: web.Request):
+    """Settings → Logs: the log files, and one of them from `offset` on (0 = its tail). The UI polls with the
+    offset it got back, so each call returns only new lines. A file that shrank (rotated) restarts from its tail."""
+    d = Path(os.path.expandvars(request.app["core"].cfg.general.data_dir)) / "logs"
+    files = sorted((p for p in d.glob("*.log") if p.is_file()), key=lambda p: -p.stat().st_mtime) if d.exists() else []
+    name = request.query.get("file") or (files[0].name if files else "")
+    f = d / name
+    if not name or f.parent != d or f.suffix != ".log" or not f.is_file():  # only files in the logs folder
+        return web.json_response({"files": [p.name for p in files], "file": "", "text": "", "offset": 0})
+    size = f.stat().st_size
+    try:
+        offset = int(request.query.get("offset", 0))
+    except ValueError:
+        offset = 0
+    if offset <= 0 or offset > size:
+        offset = max(0, size - LOG_TAIL_START)
+    with open(f, "rb") as fh:
+        fh.seek(offset)
+        data = fh.read(min(size - offset, 2 * 1024 * 1024))
+    return web.json_response({"files": [p.name for p in files], "file": name, "offset": offset + len(data),
+                              "text": data.decode("utf-8", "replace")})
+
+
+@ROUTES.post("/api/speak")
+async def speak(request: web.Request):
+    """Settings → Speak: the text in the active persona's voice, saved as a WAV in <data_dir>\\tts\\generated
+    and returned for playback. Same engine, leveller and manner of speech as her replies."""
+    from ah.speech import notes, tts_engine
+
+    core = request.app["core"]
+    body = await request.json()
+    text = str(body.get("text", "")).strip()
+    if not text or len(text) > 5000:
+        raise web.HTTPBadRequest(reason="write some text (up to 5000 characters)")
+    if not core.voice:
+        raise web.HTTPConflict(reason="voice is off in ah-core")
+    tts_engine.set_emotion(str(body.get("emotion", "neutral")))
+    try:
+        wav = (await notes.synthesize(core, text, wav=True)).getvalue()
+    finally:
+        tts_engine.set_emotion("neutral")
+    headers = {"X-Saved-To": save_speech(core, text, wav)} if body.get("save", True) else {}
+    return web.Response(body=wav, content_type="audio/wav", headers=headers)
+
+
+@ROUTES.post("/api/speak/save")
+async def speak_save(request: web.Request):
+    """Settings → Speak → Save: keep a generation that was made with saving off (the WAV comes back as is)."""
+    wav = await request.read()
+    if wav[:4] != b"RIFF" or wav[8:12] != b"WAVE":
+        raise web.HTTPBadRequest(reason="not a WAV")
+    return web.json_response({"saved": save_speech(request.app["core"], request.query.get("text", ""), wav)})
+
+
+def save_speech(core, text: str, wav: bytes) -> str:
+    d = Path(os.path.expandvars(core.cfg.general.data_dir)) / "tts" / "generated"
+    d.mkdir(parents=True, exist_ok=True)
+    slug = "-".join(re.findall(r"[a-z0-9]+", text.lower())[:6])[:48] or "speech"
+    path = d / f"{time.strftime('%Y%m%d-%H%M%S')}-{core.persona.id}-{slug}.wav"
+    path.write_bytes(wav)
+    return str(path)
+
+
+@ROUTES.post("/api/anilist/connect")
+async def anilist_connect(request: web.Request):
+    """Opens AniList's consent page in the browser; the token arrives on 127.0.0.1:8774 (anilist_auth)."""
+    try:
+        return web.json_response({"url": await anilist_auth.connect(request.app["core"])})
+    except ValueError as e:
+        raise web.HTTPBadRequest(reason=str(e))
+
+
+# Keys and secrets the integrations need, typed in Settings → Integrations: into .env, never config or logs.
+# The value says what takes effect without a restart.
+SECRET_KEYS = {"TELEGRAM_BOT_TOKEN": "restart", "TELEGRAM_API_ID": "now", "TELEGRAM_API_HASH": "now",
+               "DISCORD_BOT_TOKEN": "restart", "GOOGLE_CLIENT_SECRET": "now", "ANILIST_CLIENT_SECRET": "now",
+               "PLUGGY_CLIENT_ID": "now", "PLUGGY_CLIENT_SECRET": "now", "STEAM_API_KEY": "now",
+               "CLAUDE_CODE_OAUTH_TOKEN": "now"}
+
+
+@ROUTES.put("/api/secret")
+async def secret_put(request: web.Request):
+    body = await request.json()
+    key, value = str(body.get("key", "")), str(body.get("value", "")).strip()
+    if key not in SECRET_KEYS:
+        raise web.HTTPBadRequest(reason=f"{key or 'that'} isn't a key Settings can set")
+    if not value or len(value) > 300 or any(c.isspace() for c in value):
+        raise web.HTTPBadRequest(reason="paste the value only: no spaces, at most 300 characters")
+    if key == "TELEGRAM_API_ID" and not value.isdigit():
+        raise web.HTTPBadRequest(reason="the api_id is a number (my.telegram.org → API development tools)")
+    config.set_secret(key, value)
+    logger.info("Settings: {} saved to .env{}", key, " (takes effect after a restart)" if SECRET_KEYS[key] == "restart" else "")
+    core = request.app["core"]
+    if key.startswith("TELEGRAM_API"):
+        core.start_userbot()
+    return web.json_response({"ok": True, "restart": SECRET_KEYS[key] == "restart"})
+
+
+@ROUTES.get("/api/flow")
+async def flow_recent(request: web.Request):
+    """Settings → Flow on opening: the last flows (then live ones come from /api/events) and each node's state."""
+    from ah import flow
+
+    return web.json_response({"recent": list(flow.RECENT),
+                              "senses": getattr(request.app["core"], "sense_status", {})})
+
+
+JOB_FIELDS = ("prompt", "kind", "at", "every_minutes", "time", "days", "day", "until", "enabled")
+
+
+@ROUTES.get("/api/jobs")
+async def jobs_list(request: web.Request):
+    """Settings → Schedule: every scheduled job, on or off, the agent's and the user's."""
+    return web.json_response(request.app["core"].jobs.all_jobs())
+
+
+@ROUTES.post("/api/jobs")
+async def jobs_create(request: web.Request):
+    body = await request.json()
+    if not str(body.get("prompt", "")).strip():
+        raise web.HTTPBadRequest(reason="say what it should do when it's due")
+    ok, out = await request.app["core"].jobs.schedule(
+        str(body["prompt"]).strip()[:2000], **{k: body.get(k) for k in JOB_FIELDS[1:-1]})
+    if not ok:
+        raise web.HTTPBadRequest(reason=out)
+    return web.json_response(request.app["core"].jobs.all_jobs())
+
+
+@ROUTES.patch("/api/jobs/{id}")
+async def jobs_update(request: web.Request):
+    body = await request.json()
+    if err := request.app["core"].jobs.update_job(request.match_info["id"], {k: body[k] for k in JOB_FIELDS if k in body}):
+        raise web.HTTPBadRequest(reason=err)
+    return web.json_response(request.app["core"].jobs.all_jobs())
+
+
+@ROUTES.delete("/api/jobs/{id}")
+async def jobs_delete(request: web.Request):
+    if not request.app["core"].jobs.delete_job(request.match_info["id"]):
+        raise web.HTTPNotFound(reason="no such job")
+    return web.json_response(request.app["core"].jobs.all_jobs())
+
+
+@ROUTES.get("/api/awareness")
+async def awareness(request: web.Request):
+    """What the agent observed in 24 h, what initiative did with it, and why (Settings → Awareness)."""
+    from ah.agent import context
+
+    return web.json_response(context.awareness(request.app["core"]))  # the db connection stays on this thread
+
+
+@ROUTES.post("/api/userbot/code")
+async def userbot_code(request: web.Request):
+    """Step 1 of the Telegram account's login: Telegram sends a code to the account's own app or SMS."""
+    ub = request.app["core"].userbot
+    phone = str((await request.json()).get("phone", "")).replace(" ", "")
+    if not ub:
+        raise web.HTTPConflict(reason="save TELEGRAM_API_ID and TELEGRAM_API_HASH first")
+    if not re.fullmatch(r"\+\d{8,15}", phone):
+        raise web.HTTPBadRequest(reason="the account's number with country code, like +5591999999999")
+    try:
+        return web.json_response({"status": await ub.send_code(phone)})
+    except Exception as e:
+        raise web.HTTPBadRequest(reason=f"Telegram: {e}")
+
+
+@ROUTES.post("/api/userbot/login")
+async def userbot_login(request: web.Request):
+    """Step 2: the code Telegram sent, and the two-step verification password if the account has one."""
+    ub = request.app["core"].userbot
+    body = await request.json()
+    if not ub:
+        raise web.HTTPConflict(reason="save TELEGRAM_API_ID and TELEGRAM_API_HASH first")
+    try:
+        return web.json_response({"status": await ub.sign_in(str(body.get("code", "")).strip(),
+                                                             str(body.get("password", "")))})
+    except Exception as e:
+        raise web.HTTPBadRequest(reason=f"Telegram: {e}")
+
+
+@ROUTES.post("/api/anilist/disconnect")
+async def anilist_disconnect(request: web.Request):
+    core = request.app["core"]
+    config.set_secret("ANILIST_TOKEN", "")
+    await core.reload_mcp()
+    return web.json_response(anilist_auth.status(core.cfg))
+
+
+@ROUTES.get("/api/enroll")
+async def enroll_status(request: web.Request):
+    voice = request.app["core"].voice
+    return web.json_response(voice.enrollment() if voice else {"active": False, "enrolled": False})
+
+
+@ROUTES.post("/api/enroll")
+async def enroll_start(request: web.Request):
+    """SPK-01: the next ten speech segments at the desk mic become the voiceprint."""
+    voice = request.app["core"].voice
+    if not voice:
+        raise web.HTTPConflict(reason="voice session not running")
+    try:
+        return web.json_response(voice.start_enrollment())
+    except RuntimeError as e:
+        raise web.HTTPConflict(reason=str(e))
+
+
+@ROUTES.post("/api/echo-test")
+async def echo_test(request: web.Request):
+    """AEC-01 (approximate): a chirp through the persona's voice, measured at the desk mic."""
+    voice = request.app["core"].voice
+    if not voice:
+        raise web.HTTPConflict(reason="voice session not running")
+    try:
+        return web.json_response(await voice.echo_test())
+    except RuntimeError as e:
+        raise web.HTTPConflict(reason=str(e))
+
+
+@ROUTES.post("/webhook/{source}")
+async def webhook(request: web.Request):
+    """An event from another program (Home Assistant, n8n, a script, a CI job...): the persona decides whether
+    you need to know and tells you wherever you are (notify). Answers 202 at once; the work runs in the background."""
+    core = request.app["core"]
+    source = request.match_info["source"][:64]
+    body = (await request.read())[:32_000].decode("utf-8", "replace")
+    if source == "pluggy":  # bank sync events: they only reveal Item IDs, nothing for the agent to read
+        from ah.agent import money
+
+        with contextlib.suppress(ValueError):
+            money.on_webhook(json.loads(body))
+        return web.json_response({"ok": True})
+    tid = await core.jobs.webhook(source, body)
+    return web.json_response({"accepted": tid}, status=202)
+
+
+@ROUTES.get("/api/harness")
+async def harness_state(request: web.Request):
+    """6.23: pending rule proposals, lessons, and the last tune."""
+    from ah.agent import harness
+
+    stamp = harness.DIR / "last_run"
+    core = request.app["core"]
+    n = core.agent.db.execute("SELECT COUNT(*), SUM(flags != '') FROM traces WHERE ts > ?", (time.time() - 86400,)).fetchone()
+    return web.json_response({
+        "proposals": harness.pending(), "running": bool(core.tuning and not core.tuning.done()),
+        "lessons": harness.LESSONS.read_text("utf-8") if harness.LESSONS.exists() else "",
+        "last_run": stamp.read_text() if stamp.exists() else "", "traces_24h": n[0] or 0, "missed_24h": n[1] or 0})
+
+
+@ROUTES.post("/api/harness/run")
+async def harness_run(request: web.Request):
+    from ah.agent import harness
+
+    core = request.app["core"]
+    if not (core.tuning and not core.tuning.done()):
+        core.tuning = asyncio.create_task(harness.nightly(core))
+    return web.json_response({"running": True}, status=202)
+
+
+@ROUTES.post("/api/harness/{pid}")
+async def harness_decide(request: web.Request):
+    from ah.agent import harness
+
+    body = await request.json()
+    tool = next(t for t in harness.tools(request.app["core"]) if t.name == "harness_decide")
+    ok, msg = await tool.fn(request.match_info["pid"], bool(body.get("accept")))
+    if not ok:
+        raise web.HTTPNotFound(reason=msg)
+    return web.json_response({"message": msg})
+
+
+@ROUTES.post("/phone")
+async def phone_report(request: web.Request):
+    """The phone's state: our own {place, lat, lon, battery, charging, activity, wifi, heart_rate, steps, sleeping}
+    (Home Assistant, Tasker), or the apps' formats as they are: OwnTracks, HC Webhook (phone.from_apps). Same token
+    as webhooks; OwnTracks sends it as the Basic-auth password."""
+    body = await request.read()
+    if len(body) > 2_000_000:  # HC Webhook batches up to 48 h of 1-minute heart-rate buckets
+        raise web.HTTPRequestEntityTooLarge(max_size=2_000_000, actual_size=len(body))
+    try:
+        raw = json.loads(body or b"{}")
+    except ValueError:
+        raise web.HTTPBadRequest(reason="body must be JSON")
+    if not isinstance(raw, dict):
+        raise web.HTTPBadRequest(reason="body must be a JSON object")
+    core = request.app["core"]
+    # Which app sent what, never the values (location, health): enough to see a connector working or not.
+    app = "owntracks" if "_type" in raw else "hc-webhook" if "app_version" in raw else request.query.get("source", "http")
+    logger.info("phone: {} report: {}", app, ", ".join(
+        f"{k}[{len(v)}]" if isinstance(v, list) else k for k, v in raw.items() if k not in ("timestamp", "app_version",
+                                                                                              "timezone", "lat", "lon")))
+    phone.update(core.cfg, raw, app)
+    from ah import flow
+
+    flow.emit("sense:phone", "context", f"{app}: {', '.join(k for k in raw if k not in ('lat', 'lon', 'timestamp'))[:120]}")
+    if "_type" in raw:  # OwnTracks expects a JSON array back (other users' locations: none)
+        return web.json_response([])
+    return web.json_response(phone.state(core.cfg))
+
+
+@ROUTES.get("/api/avatars")
+async def avatars(request: web.Request):
+    """VRM models in models/avatars (6.21 v2)."""
+    d = request.app["core"].cfg.models_root / "avatars"
+    return web.json_response(sorted(p.name for p in d.glob("*.vrm")) if d.exists() else [])
+
+
+@ROUTES.get("/api/avatars/{name}")
+async def avatar_file(request: web.Request):
+    d = (request.app["core"].cfg.models_root / "avatars").resolve()
+    p = (d / request.match_info["name"]).resolve()
+    if p.parent != d or p.suffix.lower() != ".vrm" or not p.exists():  # no path tricks, only .vrm files there
+        raise web.HTTPNotFound(reason="no such avatar")
+    return web.FileResponse(p)
+
+
+@ROUTES.get("/api/jobs")
+async def jobs(request: web.Request):
+    core = request.app["core"]
+    return web.json_response({"jobs": await core.jobs.list_jobs(), "tasks": await core.jobs.tasks_status()})
 
 
 @ROUTES.post("/api/control")
@@ -258,16 +726,19 @@ async def chat(request: web.Request):
         }
     )
     await resp.prepare(request)
-    async for ev in core.agent.run("desktop-text", text, "text"):
-        await resp.write(
-            f"data: {json.dumps({'type': ev.type, 'text': ev.text, **ev.data})}\n\n".encode()
-        )
+    # aclosing: a closed browser tab cancels this handler; the run must not keep the session lock.
+    async with contextlib.aclosing(core.agent.run("desktop-text", text, "text")) as events:
+        async for ev in events:
+            await resp.write(
+                f"data: {json.dumps({'type': ev.type, 'text': ev.text, **ev.data})}\n\n".encode()
+            )
     return resp
 
 
 # --- personas and voices --------------------------------------------------------------------------
 
-PERSONA_EDITABLE = ("name", "description", "voice", "pocket_stock_voice", "kokoro_voices", "name_aliases", "color", "soul")
+PERSONA_EDITABLE = ("name", "description", "voice", "pocket_stock_voice", "kokoro_voices", "name_aliases", "color", "soul",
+                    "voice_style")
 
 
 @ROUTES.get("/api/personas")
@@ -316,6 +787,36 @@ async def persona_save(request: web.Request):
     return web.json_response(updated.model_dump())
 
 
+@ROUTES.put("/api/personas/{pid}/avatar")
+async def persona_avatar_put(request: web.Request):
+    """Body: a PNG or JPEG. The persona's picture on Discord and on its Telegram account."""
+    core, pid = request.app["core"], request.match_info["pid"]
+    try:
+        p = persona_store.load(pid)
+    except (FileNotFoundError, ValueError) as e:
+        raise web.HTTPNotFound(reason=str(e))
+    data = await request.read()
+    ext = "png" if data[:8] == b"\x89PNG\r\n\x1a\n" else "jpg" if data[:3] == b"\xff\xd8\xff" else ""
+    if not ext:
+        raise web.HTTPBadRequest(reason="a PNG or JPEG image")
+    if len(data) > 8 * 2**20:
+        raise web.HTTPBadRequest(reason="at most 8 MB (Discord's limit for avatars)")
+    for old in (persona_store.PERSONAS / p.id).glob("avatar.*"):
+        old.unlink()
+    (persona_store.PERSONAS / p.id / f"avatar.{ext}").write_bytes(data)
+    logger.info("persona {}: new picture ({} KB {})", p.id, len(data) // 1024, ext.upper())
+    if pid == core.persona.id:
+        core.push_profile(p)
+    return web.json_response({"ok": True})
+
+
+@ROUTES.get("/api/personas/{pid}/avatar")
+async def persona_avatar_get(request: web.Request):
+    if not (img := persona_store.avatar_of(persona_store.slug(request.match_info["pid"]))):
+        raise web.HTTPNotFound(reason="no picture")
+    return web.FileResponse(img)
+
+
 @ROUTES.post("/api/personas/{pid}/activate")
 async def persona_activate(request: web.Request):
     try:
@@ -342,12 +843,14 @@ async def voices_list(request: web.Request):
     """Reference clips in models/voices and the stock voices each engine offers."""
     import soundfile as sf
 
+    from ah.speech import tts_engine
+
     core = request.app["core"]
     d = core.cfg.models_root / "voices"
     clips = []
     for wav in sorted(d.glob("*.wav")) if d.exists() else []:
-        if wav.name.endswith(".ref.wav"):
-            continue
+        if wav.name.endswith(".ref.wav") or wav.stem.rpartition(".")[2] in tts_engine.TAG_EMOTIONS:
+            continue  # cut-down copies and per-emotion clips (<voice>.<emotion>.wav) aren't voices of their own
         try:
             seconds = round(sf.info(str(wav)).duration, 1)
         except RuntimeError:
@@ -394,4 +897,14 @@ def make_app(core, token: str) -> web.Application:
     app = web.Application(middlewares=[cors_and_auth], client_max_size=64 * 2**20)  # voice clip uploads
     app["core"], app["token"], app["events"] = core, token, core.events
     app.add_routes(ROUTES)
+    return app
+
+
+def make_public_app(core) -> web.Application:
+    """What a tunnel may expose (hub.public_port, Docs/JARVIS.md §5): /phone and /webhook/<source> only, with the
+    webhook token. Nothing else exists on this port, so a tunnel misrouted to it still can't reach the API."""
+    app = web.Application(middlewares=[cors_and_auth], client_max_size=4 * 2**20)
+    app["core"], app["token"], app["events"] = core, "", core.events  # "": the full API's token never works here
+    app.router.add_post("/phone", phone_report)
+    app.router.add_post("/webhook/{source}", webhook)
     return app

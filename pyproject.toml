@@ -26,6 +26,8 @@ dependencies = [
     "mcp>=2.3.0",
     "py-cord[voice]>=2.8.1",
     "davey>=0.1.6",
+    "telethon>=1.45.0",
+    "py-tgcalls>=3.0.0",
 ]
 
 [project.scripts]

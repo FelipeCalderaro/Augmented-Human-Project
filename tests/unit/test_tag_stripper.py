@@ -8,6 +8,8 @@ from ah.voice.bridge_llm import TagStripper
     (["[", "[wa", "rm]", "] Hel", "lo."], "Hello.", ["warm"]),
     (["Hi. [[sad]] Oh."], "Hi. Oh.", ["sad"]),
     (["[[bogus]] Hi"], "Hi", []),
+    (["[[warm] I am here."], "I am here.", ["warm"]),  # half-closed, as Gemma writes it
+    (["[[warm]", "] I am here."], "I am here.", ["warm"]),  # second bracket in a later delta
     (["a [b] c"], "a [b] c", []),
     (["ends with ["], "ends with [", []),
 ])

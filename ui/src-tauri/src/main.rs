@@ -39,6 +39,7 @@ struct Proc {
     child: Option<Child>,
     failures: Vec<Instant>,
     given_up: bool,
+    misses: u32, // consecutive failed health checks
 }
 
 struct Supervisor {
@@ -155,8 +156,8 @@ fn register_hotkeys(app: &AppHandle, wanted: &HashMap<String, String>) -> HashMa
 /// Active hotkey -> action table, read by the global-shortcut handler.
 struct Hotkeys(Mutex<Vec<(Shortcut, String)>>);
 
-/// AH_ROOT; else the installed layout (`app\` beside the exe, from the installer's resources); else the
-/// repo two levels above this crate (dev).
+/// AH_ROOT; else the installed layout (`app\` beside the exe: its own .venv, .env, config and data, set up by the
+/// installer); else the repo two levels above this crate (dev).
 fn project_root() -> PathBuf {
     if let Ok(r) = std::env::var("AH_ROOT") {
         return r.into();
@@ -167,6 +168,35 @@ fn project_root() -> PathBuf {
         return app;
     }
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..").canonicalize().unwrap()
+}
+
+const TASK: &str = "Augmented Human";
+
+/// Start with Windows is a Task Scheduler logon task (deploy\autostart.ps1), not a Run-key entry: it starts 30 s
+/// after sign-in and restarts a crashed ah-ui. A dev build never registers itself (it needs the Vite server).
+#[tauri::command]
+fn autostart_get() -> bool {
+    Command::new("schtasks").args(["/Query", "/TN", TASK]).creation_flags(CREATE_NO_WINDOW)
+        .output().map(|o| o.status.success()).unwrap_or(false)
+}
+
+#[tauri::command]
+async fn autostart_set(sup: tauri::State<'_, Arc<Supervisor>>, on: bool) -> Result<bool, String> {
+    if cfg!(debug_assertions) {
+        return Err("Start with Windows is set from the installed app, not a dev build.".into());
+    }
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(sup.root.join("deploy").join("autostart.ps1"))
+        .arg("-Exe").arg(std::env::current_exe().map_err(|e| e.to_string())?)
+        .args(["-State", if on { "on" } else { "off" }])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(autostart_get())
 }
 
 /// A sidecar shipped beside the exe (installer), else whatever is on PATH (dev).
@@ -234,6 +264,16 @@ impl Supervisor {
         }
     }
 
+    /// One timestamped line in logs\supervisor.log: why something was restarted is otherwise lost.
+    fn note(&self, msg: &str) {
+        use std::io::Write;
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(self.logs.join("supervisor.log")) {
+            let _ = writeln!(f, "{secs} {msg}");
+        }
+        eprintln!("{msg}");
+    }
+
     fn wait_healthy(&self, name: &str, timeout: Duration) -> bool {
         let t0 = Instant::now();
         while t0.elapsed() < timeout {
@@ -267,24 +307,38 @@ impl Supervisor {
     /// A service that is already up and answering with our secrets (e.g. ah-core started by hand in a
     /// terminal) is adopted rather than fought over its port; if it goes away, the supervisor starts its own.
     fn start_all(&self) {
+        self.note(&format!("start: ah-ui {} from {}", env!("CARGO_PKG_VERSION"), self.root.display()));
         self.bootstrap();
         for name in ["livekit-server", "ah-core"] {
             let up = self.healthy(name);
             if up && name == "livekit-server" {
                 // Its keys can't be checked from here; a stray one makes every room join fail with 401.
                 *self.status.lock().unwrap() = "Augmented Human: port 7880 is held by another livekit-server; close it".into();
-                eprintln!("livekit-server already running on 7880 (stale from an earlier run?); ours can't start");
+                self.note("livekit-server already running on 7880 (stale from an earlier run?); ours can't start");
             }
             // ah-core's health check carries our token, so answering means it shares our .env: adopt it.
             let child = if up && name == "ah-core" {
-                eprintln!("ah-core already running with our token; adopting it");
+                self.note("ah-core already running with our token; adopting it");
                 None
             } else {
-                self.spawn(name).map_err(|e| eprintln!("spawn {name}: {e}")).ok()
+                match self.spawn(name) {
+                    Ok(c) => {
+                        self.note(&format!("{name}: started (pid {})", c.id()));
+                        Some(c)
+                    }
+                    Err(e) => {
+                        self.note(&format!("{name}: could not start: {e}"));
+                        None // the watch loop retries with backoff
+                    }
+                }
             };
-            self.procs.lock().unwrap().push(Proc { name, child, failures: vec![], given_up: false });
-            if !self.wait_healthy(name, Duration::from_secs(20)) {
-                eprintln!("{name} not healthy yet; the supervisor will keep trying");
+            self.procs.lock().unwrap().push(Proc { name, child, failures: vec![], given_up: false, misses: 0 });
+            let t0 = Instant::now();
+            // ah-core answers /health within seconds; the model and voices then load behind it.
+            if self.wait_healthy(name, Duration::from_secs(60)) {
+                self.note(&format!("{name}: healthy after {:.1} s", t0.elapsed().as_secs_f32()));
+            } else {
+                self.note(&format!("{name}: not healthy after 60 s; the supervisor keeps trying"));
             }
         }
     }
@@ -301,11 +355,31 @@ impl Supervisor {
                     continue;
                 }
                 if self.healthy(name) {
+                    if let Some(p) = self.procs.lock().unwrap().iter_mut().find(|p| p.name == name) {
+                        p.misses = 0;
+                    }
                     continue; // ours or adopted, either way it answers
+                }
+                // A process that is still running but slow to answer (a busy event loop, a model load) gets
+                // nine checks (~1 min) before it is killed: one slow /health used to restart ah-core, which
+                // then greeted Felipe again as if it had just booted. Three (~20 s) still restarted it whenever
+                // the PC ran out of memory and paged (2026-10-23: commit 52 of 55 GB): a starved process isn't
+                // hung, and a restart that reloads every model only adds to the pressure.
+                let (exited, misses) = {
+                    let mut procs = self.procs.lock().unwrap();
+                    let p = procs.iter_mut().find(|p| p.name == name).unwrap();
+                    p.misses += 1;
+                    let exited = p.child.as_mut().map_or(true, |c| !matches!(c.try_wait(), Ok(None)));
+                    (exited, p.misses)
+                };
+                self.note(&format!("{name}: health check failed ({misses} in a row, exited: {exited})"));
+                if !exited && misses < 9 {
+                    continue;
                 }
                 let attempt = {
                     let mut procs = self.procs.lock().unwrap();
                     let p = procs.iter_mut().find(|p| p.name == name).unwrap();
+                    p.misses = 0;
                     p.failures.retain(|t| t.elapsed() < Duration::from_secs(600));
                     p.failures.push(Instant::now());
                     if p.failures.len() >= 5 {
@@ -319,6 +393,7 @@ impl Supervisor {
                     p.failures.len() - 1
                 };
                 problems.push(format!("{name}: restarting"));
+                self.note(&format!("{name}: restarting (attempt {})", attempt + 1));
                 thread::sleep(Duration::from_secs(BACKOFF_S[attempt.min(BACKOFF_S.len() - 1)]));
                 let child = self.spawn(name).ok();
                 let mut procs = self.procs.lock().unwrap();
@@ -353,6 +428,16 @@ impl Supervisor {
             }
         }
     }
+}
+
+/// Settings → Speak → Show in folder: Explorer with the saved WAV selected. Only existing .wav files.
+#[tauri::command]
+fn reveal(path: String) -> Result<(), String> {
+    let p = PathBuf::from(&path);
+    if !p.is_file() || p.extension().map_or(true, |e| !e.eq_ignore_ascii_case("wav")) {
+        return Err("not a saved WAV".into());
+    }
+    Command::new("explorer").arg(format!("/select,{}", p.display())).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -393,6 +478,25 @@ fn shell_event(app: &AppHandle, action: &str, down: Option<bool>) {
     let _ = app.emit_to("avatar", "shell", serde_json::json!({ "action": action, "down": down }));
 }
 
+/// Tray → Show avatar: a bare show() did nothing when the avatar was minimized, behind other windows, on a
+/// screen that's off, or closed with Alt+F4. Bring it back from any of those, on top.
+fn show_avatar(app: &AppHandle) {
+    let w = match app.get_webview_window("avatar") {
+        Some(w) => w,
+        None => match app.config().app.windows.iter().find(|c| c.label == "avatar")
+            .and_then(|c| WebviewWindowBuilder::from_config(app, c).ok()?.build().ok()) {
+            Some(w) => w,
+            None => return,
+        },
+    };
+    if !matches!(w.current_monitor(), Ok(Some(_))) {
+        let _ = w.center(); // saved position is on a monitor that's gone or off
+    }
+    let _ = w.unminimize();
+    let _ = w.show();
+    let _ = w.set_focus();
+}
+
 fn open_settings(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("settings") {
         let _ = w.show();
@@ -421,12 +525,7 @@ fn main() {
     });
 
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            if let Some(w) = app.get_webview_window("avatar") {
-                let _ = w.show();
-            }
-        }))
-        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| show_avatar(app)))
         // AVT-01: the avatar window remembers where Felipe dragged it, and its size.
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(
@@ -446,7 +545,7 @@ fn main() {
         )
         .manage(sup.clone())
         .manage(Hotkeys(Mutex::new(vec![])))
-        .invoke_handler(tauri::generate_handler![core_info, apply_hotkeys])
+        .invoke_handler(tauri::generate_handler![core_info, apply_hotkeys, autostart_get, autostart_set, reveal])
         .setup({
             let sup = sup.clone();
             move |app| {
@@ -466,7 +565,9 @@ fn main() {
                 &MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?,
             ])?;
             let sup_menu = sup.clone();
-            TrayIconBuilder::with_id("main")
+            // Right after sign-in the notification area may not be ready; a missing tray icon must not stop the
+            // supervisor below from starting ah-core.
+            let tray = TrayIconBuilder::with_id("main")
                 .icon(app.default_window_icon().unwrap().clone())
                 .tooltip("Augmented Human: starting")
                 .menu(&menu)
@@ -474,11 +575,7 @@ fn main() {
                     "mute" => shell_event(app, "mute_toggle", None),
                     "stop" => shell_event(app, "stop", None),
                     "new" => shell_event(app, "new_conversation", None),
-                    "avatar" => {
-                        if let Some(w) = app.get_webview_window("avatar") {
-                            let _ = w.show();
-                        }
-                    }
+                    "avatar" => show_avatar(app),
                     "settings" => open_settings(app),
                     "logs" => {
                         let _ = Command::new("explorer").arg(&sup_menu.logs).spawn();
@@ -487,7 +584,10 @@ fn main() {
                     "quit" => app.exit(0),
                     _ => {}
                 })
-                .build(app)?;
+                .build(app);
+            if let Err(e) = tray {
+                sup.note(&format!("tray icon: {e}"));
+            }
 
             let sup_bg = sup.clone();
             thread::spawn(move || {
@@ -500,9 +600,10 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error while building ah-ui");
 
-    app.run(move |_, ev| {
-        if let RunEvent::Exit = ev {
-            sup.stop_all();
-        }
+    app.run(move |_, ev| match ev {
+        // Closing the last window (Alt+F4 on the avatar) leaves the tray running; only Quit exits (code is set).
+        RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
+        RunEvent::Exit => sup.stop_all(),
+        _ => {}
     });
 }

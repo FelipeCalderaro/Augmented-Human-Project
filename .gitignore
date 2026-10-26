@@ -16,3 +16,5 @@ ui/src-tauri/target/
 ui/src-tauri/gen/
 ui/src-tauri/binaries/*.exe
 config/mcp.json
+debug_audio/
+deploy/import-from.txt

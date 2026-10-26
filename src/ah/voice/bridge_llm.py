@@ -7,11 +7,17 @@ at the position they occurred (6.11, CHK-05).
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import random
 import re
+import time
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
 
 from livekit.agents import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions, llm
+from loguru import logger
 
 from ah.agent.core import Agent
 
@@ -25,7 +31,30 @@ EMOTIONS = {
     "serious",
     "sad",
 }
-TAG = re.compile(r"\[\[\s*([a-z]+)\s*\]\]")
+TAG = re.compile(r"\[\[\s*([a-z]+)\s*\]\]?")  # Gemma sometimes closes with one bracket: "[[warm] Hi"
+
+
+ACKS = {  # ACK-01: said when a tool is slow and nothing has been said yet in this turn
+    "calendar": {"en": "Checking your calendar.", "pt": "Vou ver sua agenda."},
+    "web": {"en": "One moment, looking that up.", "pt": "Um momento, vou procurar."},
+    "": {"en": "One moment.", "pt": "Um momento."},
+}
+EMPTY = {"en": "Sorry, I lost that. Could you say it again?", "pt": "Desculpa, me perdi. Pode repetir?"}
+# Said when a committed turn has no reply text after agent.filler_ms: silence past ~1 s reads as not heard.
+FILLERS = {"en": ["Hmm.", "Right.", "Let me see."], "pt": ["Hmm.", "Certo.", "Deixa eu ver."]}
+CALENDAR_TOOLS ={"list_events", "get_event", "find_free_slots", "create_event", "update_event", "delete_event"}
+
+
+@dataclass
+class Hold:
+    """Yielded instead of text when the run waits for a spoken yes/no (BR-05)."""
+    approval: dict
+
+
+@dataclass
+class PhoneAsk:
+    """The user is away: the approval goes to Telegram instead (APR-06)."""
+    approval: dict
 
 
 class AgentBridgeLLM(llm.LLM):
@@ -34,13 +63,106 @@ class AgentBridgeLLM(llm.LLM):
         agent: Agent,
         session_id: str = "desktop-voice",
         on_emotion: Callable[[str], None] | None = None,
+        voice=None,
     ):
         super().__init__()
         self.agent = agent
         self.session_id = session_id
+        self.voice = voice  # VoiceSession: addressing, commit gate, approvals, language
         self.on_emotion = on_emotion or (lambda name: None)
         self.on_tool: Callable[[str, dict], None] = lambda kind, data: None
         self.pending_note = ""  # BR-02: what the user heard before they cut in
+        self.tools_used: list[str] = []
+
+    def _lang(self) -> str:
+        return (getattr(self.voice, "lang", "en") or "en").split("-")[0]
+
+    async def pieces(self, text: str, rid: str) -> AsyncIterator[str | Hold]:
+        """The run's speakable text: tags stripped (6.11), tool events to the avatar (BR-04), an
+        acknowledgement for a slow tool (ACK-01/02), and approvals spoken or sent to the phone (BR-05, APR-06)."""
+        strip = TagStripper(self.on_emotion)
+        self.tools_used = []  # for the turn log
+        gate = self.voice.gate() if self.voice else None
+        events = self.agent.run(self.session_id, text, "voice", run_id=rid, gate=gate).__aiter__()
+        said, acked = False, False
+        nxt: asyncio.Future | None = None
+        try:
+            cfg = self.agent.cfg.agent
+            while True:
+                nxt = asyncio.ensure_future(events.__anext__())
+                waiting = time.monotonic()
+                while True:  # nothing said yet: a filler once the turn is committed, an ACK when a tool is slow
+                    quiet = self.voice and not said and not acked
+                    done, _ = await asyncio.wait({nxt}, timeout=0.05 if quiet else None)
+                    if done:
+                        break
+                    now, v = time.monotonic(), self.voice
+                    if v.working and now - waiting >= cfg.ack_delay_ms / 1000:
+                        tool = v.last_tool
+                        family = "calendar" if tool in CALENDAR_TOOLS else "web" if tool.startswith("web__") else ""
+                        line = ACKS[family].get(self._lang(), ACKS[family]["en"])
+                    elif (cfg.filler_ms and v.committed.is_set() and v.t_commit  # this turn, not a stale one
+                          and now - v.t_commit >= cfg.filler_ms / 1000):
+                        line = random.choice(FILLERS.get(self._lang(), FILLERS["en"]))
+                    else:
+                        continue
+                    acked = said = True
+                    yield line + " "
+                try:
+                    ev = nxt.result()
+                except StopAsyncIteration:
+                    if not said:  # a run that ends with nothing to say sounded like being ignored
+                        yield EMPTY.get(self._lang(), EMPTY["en"])
+                    return
+                for out in self._handle(ev, strip):
+                    if isinstance(out, PhoneAsk):
+                        await self.voice.phone_ask(out.approval)
+                    elif isinstance(out, Hold):
+                        yield out
+                    elif out:
+                        said = said or bool(out.strip())
+                        yield out
+        finally:  # LiveKit cancelled the reply (barge-in, rejected preemption): stop the run too (AG-03)
+            if nxt is not None and not nxt.done():
+                nxt.cancel()
+                with contextlib.suppress(BaseException):
+                    await nxt
+            # Close the run even when it is paused between two events: an abandoned agent.run() generator
+            # keeps the session lock, and the next turn waited on it forever.
+            with contextlib.suppress(BaseException):
+                await events.aclose()
+
+    def _handle(self, ev, strip: "TagStripper") -> list:
+        """One agent event → what to say (strings), a Hold for a spoken yes/no, or a PhoneAsk."""
+        if ev.type == "text_delta":
+            return [strip.push(ev.text)]
+        if ev.type in ("tool_started", "tool_completed"):
+            self.on_tool(ev.type, ev.data)
+            if ev.type == "tool_completed":
+                self.tools_used.append(f"{ev.data['tool']} ({'ok' if ev.data['ok'] else 'failed'}, {ev.data['ms']} ms)")
+            return []
+        if ev.type == "approval_request":
+            pt = self._lang() == "pt"
+            if self.voice and self.voice.away() and self.voice.phone_ask:  # APR-06
+                return [PhoneAsk(ev.data), strip.flush(),
+                        "Mandei essa pergunta pro seu celular." if pt else "I've sent that question to your phone."]
+            ask = ("Sim, não, ou sempre?" if pt else "Yes, no, or always?") if ev.data.get("can_trust") else \
+                ("Sim ou não?" if pt else "Yes or no?")
+            return [strip.flush(), f" {ev.data['summary']}. {ask}", Hold(ev.data)]
+        if ev.type == "done":
+            self.pending_note = ""
+            return [strip.flush()]
+        return [strip.flush() or "Sorry, something went wrong on my side."]
+
+    def continuation(self, inner: AsyncIterator[str | Hold]) -> AsyncIterator[str]:
+        """The rest of a run after an approval, as plain text for session.say(); another approval holds again."""
+        async def gen():
+            async for item in inner:
+                if isinstance(item, Hold):
+                    self.voice.hold_approval(item.approval, self.continuation(inner))
+                    return
+                yield item
+        return gen()
 
     @property
     def model(self) -> str:
@@ -77,27 +199,41 @@ class _BridgeStream(llm.LLMStream):
         text = (user.text_content or "").strip() if user else ""
         if not text:
             return
+        voice = bridge.voice
+        if voice and not voice.would_address(text):
+            # SPEC-07: a preemptive run for speech that doesn't look addressed (the TV, a guest) waits for
+            # on_turn to accept the turn before spending GPU on it. A rejected turn leaves it parked until LiveKit
+            # supersedes it; if a later turn is accepted first, that commit isn't for this text: do nothing.
+            await voice.committed.wait()
+            if voice.committed_text.strip().lower() != text.strip().lower():
+                return
         if bridge.pending_note:
             text = f"({bridge.pending_note})\n{text}"
         rid = uuid.uuid4().hex
-        strip = TagStripper(bridge.on_emotion)
-        async for ev in bridge.agent.run(bridge.session_id, text, "voice", run_id=rid):
-            if ev.type == "text_delta":
-                out = strip.push(ev.text)
-            elif ev.type in ("tool_started", "tool_completed"):
-                bridge.on_tool(ev.type, ev.data)  # BR-04: the avatar shows what she's doing
-                out = ""
-            elif ev.type == "done":
-                bridge.pending_note = ""
-                out = strip.flush()
-            else:
-                out = strip.flush() or "Sorry, something went wrong on my side."
-            if out:
-                self._event_ch.send_nowait(
-                    llm.ChatChunk(
-                        id=rid, delta=llm.ChoiceDelta(role="assistant", content=out)
-                    )
-                )
+        t0, first_ms, said = time.perf_counter(), None, []
+        kind = "committed" if voice and voice.committed.is_set() else "preemptive"
+        logger.debug("reply {}: start ({})", rid[:6], kind)
+        inner = bridge.pieces(text, rid)
+        try:
+            async for item in inner:
+                if isinstance(item, Hold):
+                    # The question has been said; end this reply so the answer reaches on_turn, and resume the
+                    # run from there (LiveKit drops user turns while an uninterruptible reply is still open).
+                    logger.info("reply {}: asked for approval: {}", rid[:6], item.approval["summary"])
+                    voice.hold_approval(item.approval, bridge.continuation(inner))
+                    return
+                if item.strip():
+                    if first_ms is None:
+                        first_ms = (time.perf_counter() - t0) * 1000
+                    said.append(item)
+                    self._event_ch.send_nowait(
+                        llm.ChatChunk(id=rid, delta=llm.ChoiceDelta(role="assistant", content=item)))
+        except asyncio.CancelledError:
+            logger.info("reply {}: cancelled after {:.0f} ms ({})", rid[:6], (time.perf_counter() - t0) * 1000, kind)
+            raise
+        logger.info("reply {}: first text {} ms, done {:.0f} ms{}: \"{}\"", rid[:6],
+                    "-" if first_ms is None else f"{first_ms:.0f}", (time.perf_counter() - t0) * 1000,
+                    f", tools {', '.join(bridge.tools_used)}" if bridge.tools_used else "", "".join(said).strip())
 
 
 class TagStripper:
@@ -112,8 +248,8 @@ class TagStripper:
         out = []
         while True:
             m = TAG.search(self.buf)
-            if not m:
-                break
+            if not m or (m.end() == len(self.buf) and not m[0].endswith("]]")):
+                break  # "[[warm]" at the end: the next delta may bring the second "]"
             out.append(self.buf[: m.start()])
             if m[1] in EMOTIONS:
                 self.on_emotion(m[1])  # unknown tags are dropped silently (6.11)
@@ -131,4 +267,11 @@ class TagStripper:
 
     def flush(self) -> str:
         out, self.buf = self.buf, ""
-        return out
+
+        def drop(m) -> str:  # a tag held at the very end of the reply
+            if m[1] in EMOTIONS:
+                self.on_emotion(m[1])
+            return ""
+
+        text, n = TAG.subn(drop, out)
+        return text.lstrip(" ") if n else out

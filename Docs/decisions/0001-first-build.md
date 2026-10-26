@@ -49,6 +49,106 @@ Date: 2026-10-07. Status: accepted for now; revisit in the refinement pass.
 7. **UI in the Inkwright design system** (claude.ai/artifact/HwknCFVuLstpR86xUh6UJA): its tokens, both themes
    (`[ui] theme`), bundled Archivo and IBM Plex Mono, and its components ported to `ui/src/ds.tsx`.
 
+## 2026-10-21: output language, webhooks, companion, Laya
+
+- **English-only output**: `general.reply_language` (en-US) is every output on every channel. The prompt says so,
+  and every voice line, phrase, greeting and voice note is synthesized in it. Only that language's Pocket model is
+  loaded. `general.language` is now only what the user speaks (recognition). The reason: an English reply sent to
+  the Portuguese voice came out garbled, and a cloned voice speaks one language well.
+- **Webhooks**: `POST /webhook/<source>` with its own `WEBHOOK_TOKEN`. It runs on an untrusted `webhook` channel
+  (read-only tools, no memory) that answers SKIP or a message, and the message is delivered by `notify`. Verified:
+  a failed deploy was judged worth telling and a routine uptime ping was skipped; both tokens were checked.
+- **notify routing**: Discord call (when the bot is in one), then the desk (at the PC), then Telegram, then a
+  Discord DM.
+- **Scheduled checks**: the existing scheduler covers "every day at 3 pm". Verified live: the model called
+  `schedule(kind=daily, time=15:00)`, and the job is listed.
+- **Companion**: openers at the desk when idle, with gaps, quiet hours and a random chance. The opener is added to
+  the voice history so the reply continues it.
+- **Laya (rejected)**: tested zero-shot as "was this said to the assistant?" on 60 utterances without the name
+  (30 to the assistant, 30 not, English and Portuguese).
+  - Accuracy was 52–57%: the yes-scores overlapped almost completely (0.20 vs 0.08 on average).
+  - It cost about 300 ms on CPU and 600–800 MB per checkpoint.
+  - Not wired in, and the package was removed. Fine-tuning on labelled turns would be the way to try again.
+
+## 2026-10-19: CAP-01 to CAP-09 (all but model management)
+
+**Agent (CAP-02, CAP-04)**
+- *Tool registry and approvals* (`agent/tools.py`, `agent/core.py`):
+  - Every built-in tool declares pydantic arguments, a risk (it can depend on the arguments) and channels.
+  - MCP and built-in tools go through one approval step. Outbound and destructive calls pause the run with an
+    `approval_request`, and denial is the default (timeout or unclear answer).
+  - The hub no longer refuses those calls; the agent asks instead.
+  - Discord channels stay read-only (DSC-06). Voice is no longer read-only: tools with side effects wait for the
+    committed turn instead (SPEC-05, the `gate`).
+- *AG-05 action-claim check*: a reply that claims an action no tool performed gets one correction round. This also
+  catches the "I will join your Discord channel now" pattern.
+- *Memory tools*: secret patterns are rejected.
+- *Skills*: `SKILL.md` front matter is parsed as `key: value` lines, because strict YAML rejects colons in
+  descriptions. The seven skills from 8.5 are included.
+- *Compaction*: the summary becomes block [6].
+  - Voice compacts past about 2.5k history tokens, not 60% of the context. Measured: llama-server's router took
+    about 3 s before the first token at 14.7k prompt tokens.
+  - There is no sliding window: dropping the oldest message each turn invalidated the whole cache.
+- *Background tasks, scheduler, retention*: daily rollover is done by date-keyed sessions. `memory-tidy` is
+  seeded weekly.
+
+**Desk and phone (6.16, CAP-05)**
+- Presence uses `GetLastInputInfo` plus the owner's last voice.
+- `notify` speaks at the PC, else sends to Telegram, else queues.
+- Telegram is our own Bot API client: owner-only, voice notes in and out, Yes/No approval buttons. Voice
+  approvals go there when the user is away (APR-06).
+
+**Calendar (CAP-06)**
+- Google and Microsoft Graph adapters, with PKCE and a loopback redirect, and no SDKs.
+- *Deviation*: the refresh token goes to `.env`, not Credential Manager (same as deviation 2).
+- `find_free_slots` computes free time from the event list, so the free/busy scope isn't needed.
+
+**Voice (CAP-01, CAP-08, CAP-09)**
+- *Smart Turn v3.2*: plugged in as LiveKit's streaming turn detector, not manual mode. LiveKit keeps endpointing
+  and preemptive generation (TURN-06), and requires the session VAD's min silence to be at least 0.25 s, so the
+  STT keeps its own 96 ms VAD. The Whisper log-mel features are written in numpy and checked by behaviour: real
+  speech scores about 0.01 mid-sentence and above 0.96 at sentence ends.
+- *Speaker check*: Kaldi fbank in numpy plus WeSpeaker ResNet34-LM, with enrollment through the desk mic.
+  - Measured: same voice 0.84–0.88, a different voice of the same gender 0.57, opposite gender about 0.
+  - Short commands score low (0.49 on 0.8 s, 0.67 on 1.5 s), so "owner" starts at the threshold, "other" sits
+    0.25 below it, and uncertain segments are re-checked on the whole segment (SPK-02).
+- *Addressing gate*: `on_user_turn_completed` raises StopResponse for turns not meant for the persona (ADDR-04).
+  - *Wake word*: matched on the transcript, not with openWakeWord (CAP-08 deviation; no model to train).
+  - The preemptive reply for an unaddressed-looking turn waits for the gate (SPEC-07).
+- *Barge-in*: LiveKit's automatic interruptions are off. LiveKit interrupts the current speech *before* calling
+  `on_user_turn_completed`, so its own barge-in would let the TV cut the persona off. Our controller interrupts on
+  sustained owner speech (after the verdict, when enrolled), never on backchannels, and at once on a stop word.
+- *Spoken approvals*: LiveKit drops user turns while an uninterruptible reply is open. So the reply asking the
+  question ends, and the run resumes as a new `say()` after the answer, with our own 20 s timeout.
+- *Phrase cache*: "Yes?" and the approval prompts, kept on disk.
+- *ACK*: injected into the reply text instead of being pre-rendered (ACK-03 not met).
+- *Echo test*: plays a chirp through the persona's track and measures the desk mic. It's an approximation of
+  AEC-01; the true ERLE needs the signal before cancellation.
+
+**Bugs found on the way**
+- *A closed run kept its session lock*: an abandoned `agent.run()` generator, paused between events, held the
+  lock, and the next turn waited forever. All consumers now close it (`aclosing`).
+- *LM Studio prefill*: LM Studio doesn't abort cancelled requests, so a prefill per interim transcript queued
+  behind each other and stalled replies. No prefill on LM Studio.
+- *Stalls*: the LLM client now has a read timeout (15 s on voice) instead of aiohttp's 5 minutes.
+- *Watchdog*: the supervisor killed ah-core after a single slow `/health` check. It now waits for three misses or
+  an exited process, and logs every miss and restart to `supervisor.log`. ah-core also writes its own `core.log`.
+- *Greeting*: the cooldown is stored on disk, so a restart doesn't greet again.
+- *Autostart*: only the installed build registers itself; it had registered `target\debug`.
+
+**Avatar (CAP-03)**
+- The VRM renderer (`ui/src/vrm.ts`, three 0.186.1 + @pixiv/three-vrm 3.5.5) implements AVT-03. Rendering was
+  checked with `models\avatars\Ayre_r.vrm`.
+- The 2D mesh R&D track (Phase 7) is not started.
+
+**Measured** (isolated test stack, own llama-server, a second ah-core and the live app on the same PC):
+- `ah-bench loop`: median 1.52 s end of speech to first audio. Both named turns and the in-window turns were
+  answered, and a line without the name after the window closed was not.
+- Turn commit about 100 ms after the final transcript.
+
+**Not verified live**: Telegram and calendar (they need your token and OAuth app), barge-in with real speakers,
+and a spoken approval through LiveKit (covered by unit tests through the bridge).
+
 ## 2026-10-13: Discord, web tools, MCP validation
 
 - **Discord** (`ah/channels/discord_bot.py`, py-cord 2.8.1 + davey for DAVE E2EE) runs inside ah-core when

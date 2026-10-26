@@ -7,8 +7,8 @@ config/mcp.json uses the common `mcpServers` format, plus our own keys per serve
   timeout_s per-call timeout (default 30)
   disabled  skip the server
 
-Approvals (AG-18): outbound and destructive calls always need the user's yes. Until the approval flows exist
-(Phase 3), they are refused with a message the model can relay, so nothing irreversible happens silently.
+Approvals (AG-18): outbound and destructive calls always need the user's yes; the agent asks before calling
+(agent/core.py), so the hub only runs what it's given.
 """
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ import asyncio
 import json
 import os
 import re
+import sys
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,8 +26,14 @@ from loguru import logger
 from ah.config import ROOT, env_file
 
 CONFIG = ROOT / "config" / "mcp.json"
+# Our own servers, run with ah-core's Python: no config needed, read-only, offered on voice too.
+BUILTIN = {
+    "anilist": {"command": sys.executable, "args": ["-X", "utf8", "-m", "ah.mcp_servers.anilist"],
+                "env": {"ANILIST_TOKEN": "${ANILIST_TOKEN}"},  # from .env; the account tools need it
+                "risk": "read", "voice": True, "timeout_s": 20,
+                "tools": {"anilist_update": {"risk": "write"}}},  # changes the user's own list
+}
 RISKS = ("read", "write", "outbound", "destructive")
-NEEDS_APPROVAL = {"outbound", "destructive"}
 
 
 @dataclass
@@ -67,10 +74,10 @@ class McpHub:
         self.tools: dict[str, Tool] = {}
 
     def load_config(self) -> dict:
-        if not self.path.exists():
-            return {}
-        raw = json.loads(self.path.read_text("utf-8"))
-        return raw.get("mcpServers", {})
+        """config/mcp.json, on top of the built-in servers (an entry with the same name overrides one, e.g.
+        "anilist": {"disabled": true})."""
+        raw = json.loads(self.path.read_text("utf-8")) if self.path.exists() else {}
+        return {**BUILTIN, **raw.get("mcpServers", {})}
 
     async def start(self) -> None:
         await asyncio.gather(*(self._launch(name, spec) for name, spec in self.load_config().items()))
@@ -182,11 +189,7 @@ class McpHub:
         tool = self.tools.get(llm_name)
         if not tool:
             return False, f"Unknown tool {llm_name}."
-        if tool.risk in NEEDS_APPROVAL:
-            logger.info("MCP {} refused: {} needs approval (not available yet)", llm_name, tool.risk)
-            return False, (f"Not done: {tool.name} is a {tool.risk} action and needs the user's explicit approval, "
-                           "which isn't available in this version. Tell them what you would do instead.")
-        srv = self.servers[tool.server]
+        srv = self.servers[tool.server]  # approvals for outbound/destructive happen in the agent (AG-18) first
         if srv.status != "ok":
             return False, f"Tool unavailable: the {srv.name} server is not connected ({srv.error})."
         session = srv.session

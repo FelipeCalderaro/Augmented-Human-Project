@@ -1,0 +1,21 @@
+# Cloudflare Tunnel for the hub endpoints (Docs/JARVIS.md §5): the phone apps reach ah-core over HTTPS while it
+# stays bound to 127.0.0.1. The tunnel points at ah-core's hub port (hub.public_port = 4621), where only /phone and
+# /webhook/<name> exist; the full API (8766: settings, tools, personas) is never routed.
+#
+# Locally managed tunnel:  cloudflared tunnel create ah  ->  copy this to %USERPROFILE%\.cloudflared\config.yml,
+#   fill in the tunnel id and credentials file, then: cloudflared tunnel route dns ah ahp.calderaro.dev
+#   and run it as a service: cloudflared service install
+# Dashboard-managed tunnel (Zero Trust -> Networks -> Tunnels -> Public hostname): ahp.calderaro.dev,
+#   Service HTTP 127.0.0.1:4621; optionally Path ^/(phone|webhook/[A-Za-z0-9_-]+)$ as a second filter.
+#
+# Every request still needs WEBHOOK_TOKEN (Authorization: Bearer ..., X-Webhook-Token, or the Basic-auth password
+# for OwnTracks). Optional hardening: a Cloudflare rate-limiting rule on the hostname.
+
+tunnel: <TUNNEL-ID>
+credentials-file: C:\Users\<you>\.cloudflared\<TUNNEL-ID>.json
+
+ingress:
+  - hostname: ahp.calderaro.dev
+    path: ^/(phone|webhook/[A-Za-z0-9_-]+)$  # a second filter: the hub port has nothing else anyway
+    service: http://127.0.0.1:4621
+  - service: http_status:404

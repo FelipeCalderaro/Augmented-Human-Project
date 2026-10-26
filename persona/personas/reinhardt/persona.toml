@@ -1,0 +1,16 @@
+# What the persona is called, and the word that addresses it.
+name = "Reinhard"
+# One line shown in Settings.
+description = "Brilliant, ambitious strategist, modelled on Reinhard von Lohengramm from Legend of the Galactic Heroes: Die Neue These."
+# Reference clip models\voices\<voice>.wav to clone; empty uses the stock voices below.
+voice = ""
+# Pocket TTS stock voice when there is no clip or cloning is unavailable.
+pocket_stock_voice = "charles"
+# Kokoro voice per language (the always-available fallback engine).
+kokoro_voices = { "en-US" = "am_michael", "pt-BR" = "pm_alex" }
+# How speech recognition tends to mishear the name; mapped back to the name when vocative.
+name_aliases = ["reinhardt", "reinhart", "rhinehart", "rinehart", "reinhardt von lohengramm", "lohengramm", "lohengram", "line hard", "rhine hard", "rain hard", "reinard", "your excellency"]
+# Avatar tint.
+color = "#d4a537"
+# Manner of speech for engines with emotion control (IndexTTS-2): a baseline mix of happy, angry, sad, afraid, disgusted, melancholic, surprised, calm (0-1), and intensity (0-1). Each reply's emotion is blended over it.
+voice_style = { calm = 0.55, happy = 0.1, angry = 0.05, melancholic = 0.05, intensity = 0.6 }

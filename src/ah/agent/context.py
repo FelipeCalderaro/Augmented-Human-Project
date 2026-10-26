@@ -1,0 +1,589 @@
+"""Situational awareness (Jarvis step 1): an event log of what the user is doing, and a "Now" block built from
+it for every trusted prompt.
+
+Signals are sampled every 30 s and logged only when they change (events table in agent.db): at the PC (active /
+idle / away), the game, the phone's place and activity, and sleep from a watch (via POST /phone). The Now block
+says what is true now and since when ("playing Titanfall 2 for 40 min"), so replies and openers fit the moment
+without being told. It goes with the latest user message only, never into the cached system prompt (AG-08), and
+never to channels other people can read (Discord, webhooks): it carries the user's location.
+
+The log feeds what comes next: routines learned from it (prediction), and the VPS node's copy.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import sqlite3
+import time
+
+from loguru import logger
+
+SAMPLE_S = 30
+ACTIVE_S = 120  # input this recent: actively using the PC
+
+
+def last(db, kind: str) -> tuple[float, str] | None:
+    row = db.execute("SELECT ts, value FROM events WHERE kind=? ORDER BY id DESC LIMIT 1", (kind,)).fetchone()
+    return (row[0], row[1]) if row else None
+
+
+def record(db, kind: str, value: str, now: float | None = None, **data) -> bool:
+    """Logs `kind` = `value` if it changed; True when it did."""
+    prev = last(db, kind)
+    if prev and prev[1] == value:
+        return False
+    db.execute("INSERT INTO events(ts, kind, value, data) VALUES (?,?,?,?)",
+               (now or time.time(), kind, value, json.dumps(data) if data else None))
+    return True
+
+
+def sample(core) -> dict[str, str]:
+    """The current value of every signal, from what ah-core already knows."""
+    from ah.agent import desk, phone
+
+    p = desk.presence(core)
+    pc = "away" if not p["at_pc"] else "active" if p["last_input_s"] < ACTIVE_S else "idle"
+    ph = phone.state(core.cfg)
+    out = {"pc": pc, "game": p["game"] or "none", "place": ph.get("place", "unknown"),
+           "activity": ph.get("activity", "unknown") if not ph.get("stale", True) else "unknown"}
+    if "sleeping" in ph:  # present only while fresh (phone.state)
+        out["sleep"] = "asleep" if ph["sleeping"] else "awake"
+    senses = core.cfg.senses
+    if senses.apps and pc != "away" and out["game"] == "none":  # the program, never its window title
+        out["app"] = desk.app_name(desk.foreground_exe()) or "none"
+    if senses.media:
+        out["media"] = desk.now_playing() or "none"
+    d = getattr(core, "discord", None)
+    out["call"] = f"#{d.vc.channel.name}" if d and d.in_call() else "none"
+    return out
+
+
+def _for(db, kind: str, now: float, before: str = " ", after: str = "") -> str:
+    """How long the current value has held ("for 40 min"), or "" before the first event."""
+    prev = last(db, kind)
+    if not prev:
+        return ""
+    m = round((now - prev[0]) / 60)
+    return before + ("just now" if m < 1 else f"for {m} min" if m < 90 else f"for {m / 60:.1f} h") + after
+
+
+# --- step 2: routines -----------------------------------------------------------------------------------------
+# What usually happens next, from the log itself: the value each signal had at the same hour on the same weekday
+# over the last weeks, or at the same hour on each recent day. ponytail: plain frequencies, no model; a sequence
+# model when these miss obvious habits.
+WEEKS, DAYS = 6, 14
+MIN_SEEN, MIN_SHARE = 3, 0.6  # at least 3 observations, and the same value 60% of the time
+HORIZON_H = (1, 2, 3)
+SAYS = {"pc": {"away": "away from the PC", "active": "at the PC", "idle": "at the PC"},
+        "sleep": {"asleep": "asleep", "awake": "awake"}}
+
+
+def value_at(db, kind: str, t: float) -> str | None:
+    row = db.execute("SELECT value FROM events WHERE kind=? AND ts<=? ORDER BY ts DESC LIMIT 1", (kind, t)).fetchone()
+    return row[0] if row else None
+
+
+def predict(db, kind: str, t: float) -> tuple[str, str, int, int] | None:
+    """(value, "Thursdays" | "most days", times, seen) when `kind` at time `t` is a habit, else None."""
+    first = db.execute("SELECT MIN(ts) FROM events WHERE kind=?", (kind,)).fetchone()[0]
+    if first is None:
+        return None
+    for label, step, n in ((time.strftime("%As", time.localtime(t)), 7 * 86400, WEEKS), ("most days", 86400, DAYS)):
+        seen = [v for i in range(1, n + 1) if (ti := t - i * step) >= first and (v := value_at(db, kind, ti))]
+        if len(seen) >= MIN_SEEN:
+            top = max(set(seen), key=seen.count)
+            if seen.count(top) / len(seen) >= MIN_SHARE:
+                return top, label, seen.count(top), len(seen)
+    return None
+
+
+def say(kind: str, value: str) -> str:
+    if kind == "place":
+        return f"phone at {value}"
+    if kind == "game":
+        return "not gaming" if value == "none" else f"playing {value}"
+    return SAYS.get(kind, {}).get(value, value)
+
+
+def likely_next(db, current: dict[str, str], now: float) -> list[str]:
+    """Upcoming changes from habits: "phone at gym around 19:00 (Thursdays, 4/5)". Only what differs from now,
+    once per signal, nearest first."""
+    out, done = [], set()
+    for h in HORIZON_H:
+        t = now + h * 3600
+        for kind, cur in current.items():
+            if kind in done or kind in ("activity", "media", "app"):  # these flip too often to predict by the hour
+                continue
+            p = predict(db, kind, t)
+            if p and p[0] != cur and say(kind, p[0]) != say(kind, cur):
+                done.add(kind)
+                out.append(f"{say(kind, p[0])} around {time.strftime('%H:00', time.localtime(t))} "
+                           f"({p[1]}, {p[2]}/{p[3]})")
+    return out
+
+
+def upcoming(events: list[dict], now: float, limit: int = 3) -> list[str]:
+    """The next calendar events (refreshed by watch): "Volleyball at 19:00 (in 2.5 h)", "Dentist tomorrow 10:00"."""
+    from datetime import datetime
+
+    out = []
+    for e in events:
+        try:
+            start = datetime.fromisoformat(str(e.get("start", ""))).astimezone().timestamp()
+        except ValueError:
+            continue
+        if start < now - 600:  # started more than 10 min ago
+            continue
+        hours = (start - now) / 3600
+        day = time.strftime("%Y-%m-%d", time.localtime(start))
+        when = (time.strftime("at %H:%M", time.localtime(start)) if day == time.strftime("%Y-%m-%d", time.localtime(now))
+                else time.strftime("tomorrow %H:%M", time.localtime(start)))
+        soon = f" (in {round(hours * 60)} min)" if hours < 1.5 else f" (in {hours:.1f} h)" if hours < 12 else ""
+        out.append(f"{e.get('title', 'event')} {when}{soon}")
+        if len(out) == limit:
+            break
+    return out
+
+
+def last_talk(db, now: float) -> str:
+    """When the user last spoke to the agent anywhere they own (voice, text, Telegram): "3 h ago"."""
+    row = db.execute("SELECT MAX(m.ts) FROM messages m JOIN sessions s ON s.id = m.session_id WHERE m.role='user' "
+                     "AND s.channel IN ('voice','text','telegram')").fetchone()
+    if not row or not row[0]:
+        return ""
+    m = (now - row[0]) / 60
+    return "just now" if m < 2 else f"{round(m)} min ago" if m < 90 else f"{m / 60:.1f} h ago" if m < 48 * 60 else \
+        f"{round(m / 1440)} days ago"
+
+
+def _workout(w: dict | None, now: float) -> str:
+    """ "last workout: running, 45 min, 7.2 km, ended 18:05" (today) or "... ended yesterday 18:05"; older: ""."""
+    if not isinstance(w, dict) or not w.get("end"):
+        return ""
+    day = w["end"][:10]
+    when = ("" if day == time.strftime("%Y-%m-%d", time.localtime(now)) else
+            "yesterday " if day == time.strftime("%Y-%m-%d", time.localtime(now - 86400)) else None)
+    if when is None:
+        return ""
+    km = f", {w['km']} km" if w.get("km") else ""
+    return f"last workout: {w['type']}, {w['min']} min{km}, ended {when}{w['end'][11:]}"
+
+
+def now_block(core, now: float | None = None) -> str:
+    """What is going on right now, in a few plain lines for the model."""
+    from ah.agent import memory, phone
+
+    now = now or time.time()
+    db, s = core.agent.db, sample(core)
+    user = core.cfg.general.user_name or "The user"
+    lines = [f"It is {time.strftime('%A %H:%M', time.localtime(now))}."]
+    # The model got "on Friday" wrong (scheduled it for Tuesday): the next days' dates, so it doesn't count.
+    lines.append("Next days: " + ", ".join(time.strftime("%a %Y-%m-%d", time.localtime(now + d * 86400))
+                                            for d in range(1, 8)) + ".")
+    at = {"active": "at the PC, using it", "idle": "at the PC, not typing", "away": "away from the PC"}[s["pc"]]
+    lines.append(f"{user} is {at}{_for(db, 'pc', now, ' (', ')')}.")
+    if s["game"] != "none":
+        lines.append(f"Playing {s['game']}{_for(db, 'game', now)}.")
+    if s.get("app", "none") != "none":
+        lines.append(f"In {s['app']}{_for(db, 'app', now)}.")
+    if s.get("media", "none") != "none":
+        lines.append(f"Listening to {s['media']} on Spotify.")
+    if s.get("call", "none") != "none":
+        d = core.discord
+        lines.append(f"In a Discord call in {s['call']} with {', '.join(d.roster()) or 'nobody else'}"
+                     f"{_for(db, 'call', now)}.")
+    if agenda := upcoming(getattr(core, "agenda", []), now):
+        lines.append("Calendar: " + "; ".join(agenda) + ".")
+    w = getattr(core, "weather", None)
+    if w and now - w["ts"] < 3 * 3600:
+        lines.append(f"Weather: {w['summary']}" + (f"; heads-up: {'; '.join(w['alerts'])}" if w["alerts"] else "") + ".")
+    if talked := last_talk(db, now):
+        lines.append(f"Last talked with you {talked}.")
+    ph = phone.state(core.cfg)
+    if s["place"] != "unknown":
+        bits = [f"phone at {s['place']}{_for(db, 'place', now)}"]
+        if s["activity"] not in ("unknown", "still"):
+            bits.append(s["activity"])
+        if "battery" in ph:
+            bits.append(f"battery {ph['battery']}%{' charging' if ph.get('charging') else ''}")
+        lines.append("; ".join(bits).capitalize() + ".")
+    woke_today = str(ph.get("woke", "")).startswith(time.strftime("%Y-%m-%d", time.localtime(now)))
+    health = [f"heart rate {ph['heart_rate']}" if "heart_rate" in ph else "",
+              f"{ph['steps']} steps today" if "steps" in ph else "",
+              f"{ph['distance'] / 1000:.1f} km today" if ph.get("distance") else "",
+              f"{ph['steps_yesterday']} steps yesterday" if ph.get("steps_yesterday") else "",
+              f"{ph['active_calories']} active kcal today" if ph.get("active_calories") else "",
+              _workout(ph.get("workout"), now),
+              "asleep" if ph.get("sleeping") else "",
+              f"slept {ph['slept_h']} h, woke at {ph['woke'][11:]}" if woke_today and "slept_h" in ph else ""]
+    if any(health):
+        lines.append("Watch: " + ", ".join(h for h in health if h) + ".")
+    if nxt := likely_next(db, s, now):
+        lines.append("Usually next: " + "; ".join(nxt) + ".")
+    lines += senses_lines(core, ph, now)
+    if loops := memory.due_loops():
+        lines.append("Due follow-ups: " + "; ".join(loops[:3]))
+    if jobs := running_jobs(db):  # it said "I can't repeat that" while its own 20-min job was running
+        lines.append("Your scheduled jobs (change one with edit_job): " + "; ".join(jobs) + ".")
+    if mine := own_status(core, db):  # "what are you up to?" got "on duty, keeping track of everything"
+        lines.append(mine)
+    return " ".join(lines)
+
+
+def own_status(core, db) -> str:
+    """What the agent itself has coming, running and just did, so it can say so."""
+    try:
+        nxt = db.execute("SELECT skill, prompt, next_run FROM jobs WHERE enabled=1 ORDER BY next_run LIMIT 3").fetchall()
+        last = db.execute("SELECT ts, reply FROM traces WHERE channel='background' AND reply != '' "
+                          "ORDER BY ts DESC LIMIT 1").fetchone()
+    except sqlite3.OperationalError:
+        return ""
+    jobs = getattr(core, "jobs", None)
+    busy = [t["task"][:60] for t in (getattr(jobs, "tasks", None) or {}).values() if t.get("state") != "done"]
+    bits = []
+    if nxt:
+        bits.append("next up " + ", ".join(f"{s or ' '.join(p.split()[:6])} {time.strftime('%a %H:%M', time.localtime(n))}"
+                                           for s, p, n in nxt))
+    if busy:
+        bits.append("working on " + "; ".join(busy[:2]))
+    if last:
+        bits.append(f"last background work ({time.strftime('%a %H:%M', time.localtime(last[0]))}): "
+                    + " ".join(last[1].split())[:90])
+    return ("What you're doing yourself: " + "; ".join(bits) + ".") if bits else ""
+
+
+def running_jobs(db) -> list[str]:
+    """The jobs the user asked for that are still on (not the built-in rituals)."""
+    from ah.agent.jobs import Jobs
+
+    try:
+        rows = db.execute("SELECT id, kind, spec, prompt FROM jobs WHERE enabled=1 AND id NOT IN (?,?,?) "
+                          "ORDER BY next_run LIMIT 5", Jobs.SEEDED).fetchall()
+    except sqlite3.OperationalError:  # no jobs table yet
+        return []
+    return [f"{j} ({k} {s}): {p[:120]}" for j, k, s, p in rows]
+
+
+def awareness(core, now: float | None = None) -> dict:
+    """For Settings → Awareness: what the agent has observed in the last 24 h, what its initiative loop did with
+    it, and in plain words why it is (or isn't yet) predicting and acting, and whether that's expected."""
+    from collections import Counter
+
+    from ah.agent import desk
+    from ah.agent.initiative import paused
+
+    now, db, cfg = now or time.time(), core.agent.db, core.cfg
+    day = now - 86400
+    first = db.execute("SELECT MIN(ts) FROM events").fetchone()[0]
+    kinds = [k for (k,) in db.execute("SELECT DISTINCT kind FROM events")]
+    timeline = [{"ts": day, "kind": k, "value": v} for k in kinds if (v := value_at(db, k, day))] + [
+        {"ts": ts, "kind": k, "value": v} for ts, k, v in
+        db.execute("SELECT ts, kind, value FROM events WHERE ts > ? ORDER BY ts", (day,))]
+    counts = dict(db.execute("SELECT kind, COUNT(*) FROM events WHERE ts > ? GROUP BY kind", (day,)).fetchall())
+    ini = getattr(core, "initiative", None)
+    rounds = Counter(r for ts, r in (ini.rounds if ini else []) if ts > day)
+    told = dict(db.execute("SELECT COALESCE(outcome, 'waiting'), COUNT(*) FROM initiatives WHERE ts > ? AND "
+                           "said != '' GROUP BY 1", (day,)).fetchall())
+    trusted = db.execute("SELECT COUNT(*) FROM trusted").fetchone()[0]
+    acted = db.execute("SELECT COUNT(*) FROM audit WHERE ts > ?", (day,)).fetchone()[0]
+    try:
+        predictions = likely_next(db, sample(core), now)
+    except Exception:
+        predictions = []
+    win_idle, idle = desk.windows_idle_s(), desk.last_input_s()
+    why = []
+    hours = (now - first) / 3600 if first else 0
+    if hours < 72:
+        ready = time.strftime("%a %d %b", time.localtime((first or now) + 3 * 86400))
+        why.append({"tone": "warn", "expected": True, "text":
+                    f"The activity log is {hours:.0f} h old. A daily habit needs the same thing at the same hour on "
+                    f"3 different days (weekly ones, 3 weeks), so predictions can start around {ready}."})
+    if desk._input["hooked"] and win_idle < 1 and idle > 5:
+        why.append({"tone": "ok", "expected": False, "text":
+                    "Windows' own idle timer is stuck at 0 s on this PC (a controller, Parsec or Armoury Crate keeps "
+                    "resetting it), so before the fix you always looked active and the PC signal never changed. "
+                    "Presence now comes from real keyboard and mouse input only."})
+    if counts.get("pc", 0) <= 1 and hours > 6:
+        why.append({"tone": "warn", "expected": False, "text":
+                    "At the PC / idle / away changed at most once in 24 h: too few changes to learn a routine from."})
+    if not cfg.autonomy.enabled:
+        why.append({"tone": "err", "expected": False, "text": "Initiative is off (Companion → Bring things up on its own)."})
+    elif paused(now):
+        why.append({"tone": "warn", "expected": True, "text": "Initiative is paused (you said \"pause\")."})
+    blocked = {r: n for r, n in rounds.items() if r not in ("told", "none", "nothing")}
+    if rounds:
+        why.append({"tone": "ok", "expected": True, "text":
+                    f"{sum(rounds.values())} checks since ah-core started: {rounds.get('nothing', 0)} found nothing new, "
+                    f"{rounds.get('none', 0)} judged not worth saying, {rounds.get('told', 0)} said something"
+                    + (f"; held back by {', '.join(f'{k} ({n})' for k, n in blocked.items())}" if blocked else "") + "."})
+    if not trusted:
+        why.append({"tone": "idle", "expected": True, "text":
+                    f"Nothing runs without asking yet: after you approve the same action {cfg.autonomy.trust_after} "
+                    "times in a row it offers \"Always\". Deleting never becomes automatic."})
+    if not acted:
+        why.append({"tone": "idle", "expected": True, "text":
+                    "No actions taken on its own in 24 h: so far initiative only speaks up; acting needs trusted actions."})
+    return {"since": first, "now": now, "timeline": timeline, "counts": counts, "rounds": dict(rounds),
+            "told": told, "trusted": trusted, "acted": acted, "predictions": predictions,
+            "input": {"hooks": desk._input["hooked"], "idle_s": round(idle), "windows_idle_s": round(win_idle, 1)},
+            "why": why}
+
+
+def reach_line(core) -> str:
+    """Which ways to the user work right now: the agent says how it would reach them, and picks one that works."""
+    tg, ub, dc = (getattr(core, k, None) for k in ("telegram", "userbot", "discord"))
+    ok = lambda x: bool(x and x.ready())  # noqa: E731
+    msg = [n for n, up in (("your Telegram account", ok(ub)), ("Telegram bot", ok(tg)),
+                           ("Discord DM", bool(dc and getattr(dc, "status", "") == "ready"))) if up]
+    call = [n for n, up in (("Telegram call to their phone", ok(ub) and getattr(ub, "calls", None) is not None),
+                            ("Discord voice", bool(dc and getattr(dc, "status", "") == "ready"))) if up]
+    if not (msg or call):
+        return ""
+    return (f"Ways to reach them now: messages by {', '.join(msg) or 'nothing'}; calls by "
+            f"{', '.join(call) or 'nothing'}" + ("; you're in a Telegram call with them" if getattr(ub, "in_call", False) else "") + ".")
+
+
+def blind_spots(core) -> list[str]:
+    from ah import config
+    cfg, cal = getattr(core, "cfg", None), getattr(core, "calendar", None)
+    out = []
+    if cfg is None:
+        return out
+    if not (cal and cal.connected()):
+        out.append("their calendar")
+    if cfg.senses.money and not (cfg.money.item_ids and config.secret("PLUGGY_CLIENT_ID")):
+        out.append("their bank accounts and spending")
+    if cfg.senses.steam and not cfg.steam.steam_id:
+        out.append("Steam friends and wishlist")
+    if cfg.senses.anime and not config.secret("ANILIST_TOKEN"):
+        out.append("their anime list")
+    return out
+
+
+def senses_lines(core, ph: dict, now: float) -> list[str]:
+    """Travel, email, anime, PC health, the phone's own extras: one short line each, only when there's news."""
+    out = []
+    if reach := reach_line(core):
+        out.append(reach)
+    if blind := blind_spots(core):  # without this, an unconnected calendar reads as an empty day
+        out.append("Not set up, so you can't see it (say so if asked; it's set up in Settings → Integrations): "
+                   + ", ".join(blind) + ".")
+    if (t := getattr(core, "travel", None)) and t["start"] > now:
+        leave = time.strftime("%H:%M", time.localtime(t["leave"]))
+        out.append(f"To get to {t['title']}: about {t['minutes']} min by car, leave by {leave}"
+                   + (" (now!)" if t["leave"] <= now else "") + ".")
+    if new := [e for ts, e in getattr(core, "new_events", []) if now - ts < 86400]:
+        out.append("Added to the calendar today: " + "; ".join(
+            f"{e['title']} ({e['start'][:16].replace('T', ' ')}{', ' + e['account'] if e.get('account') else ''})"
+            for e in new[:3]) + ".")
+    if mail := getattr(core, "mail", None):
+        out.append("Unread important email: " + "; ".join(f"{m['from']}: {m['subject']}" for m in mail[:3]) + ".")
+    if eps := [e for ts, e in getattr(core, "new_episodes", []) if now - ts < 86400]:
+        out.append("New episodes: " + "; ".join(eps[:3]) + ".")
+    if pc := getattr(core, "pc", None):
+        bits = [f"disk {d}" for d in pc["low_disks"]] + [f"downloaded {f}" for f in pc["downloaded"]]
+        if (pc.get("gpu_c") or 0) >= 85:
+            bits.append(f"GPU at {pc['gpu_c']}°C")
+        if bits:
+            out.append("PC: " + "; ".join(bits) + ".")
+    if m := getattr(core, "money", None):
+        from ah.agent.money import money
+        out.append("Money: " + "; ".join(m["accounts"]) + f"; spent this month {money(m['spent_month'])}"
+                   + "".join(f"; {b['card']} bill {money(b['amount'])} due {b['due']}" for b in m["bills_due"]) + ".")
+    if fr := getattr(core, "friends", None):
+        out.append("Steam friends online: " + "; ".join(
+            f["name"] + (f" (playing {f['game']})" if f["game"] else "") for f in fr[:6]) + ".")
+    if sales := getattr(core, "sales", None):
+        out.append("Wishlist on sale: " + "; ".join(f"{x['name']} -{x['discount']}% {x['price']}" for x in sales[:3]) + ".")
+    if isinstance(ph.get("hrv"), int) and ph.get("hrv_base") and ph["hrv"] < 0.7 * ph["hrv_base"]:
+        out.append(f"Heart-rate variability {ph['hrv']} ms, well below their usual {round(ph['hrv_base'])}: "
+                   "possibly stressed or tired.")
+    if ph.get("car"):
+        out.append("Phone connected to the car.")
+    bits = [b for b in ("on a phone call" if ph.get("in_call") else "",
+                        "Do Not Disturb on" if ph.get("dnd") else "",
+                        "earbuds in" if ph.get("earbuds") else "",
+                        f"using {ph['foreground_app']}" if ph.get("foreground_app") else "",
+                        f"next alarm {ph['next_alarm'][5:]}" if ph.get("next_alarm") else "") if b]
+    hour = time.localtime(now).tm_hour
+    if ph.get("charging") and ph.get("screen_on") is False and (hour >= 22 or hour < 7) and not ph.get("in_call"):
+        bits.append("probably asleep (charging overnight, screen off)")
+    if bits:
+        out.append("Phone: " + "; ".join(bits) + ".")
+    if isinstance(ph.get("screen_time_min"), int) and ph["screen_time_min"] >= 180:
+        out.append(f"{ph['screen_time_min'] // 60} h {ph['screen_time_min'] % 60} min of phone screen time today.")
+    if notes := ph.get("notifications"):
+        out.append("Recent phone notifications: " + "; ".join(f"{n['app']}: {n['title']}" for n in notes[-3:]) + ".")
+    return out
+
+
+# --- the slower senses: each refreshed on its own clock, into an attribute of core ---------------------------------
+async def _agenda(core):
+    from datetime import datetime, timedelta
+
+    from ah.agent.calendar import local_iso
+    cal = getattr(core, "calendar", None)
+    if cal and cal.connected():  # the next 36 h
+        start = datetime.now().astimezone()
+        core.agenda = await cal.list_events(local_iso(start), local_iso(start + timedelta(hours=36)))
+        return f"{len(core.agenda)} events in the next 36 h"
+
+
+async def _new_events(core):
+    """Watches every connected Google account for events created since the last look (any future date)."""
+    from datetime import datetime, timezone
+
+    cal = getattr(core, "calendar", None)
+    if not (cal and cal.connected()):
+        return None
+    now = datetime.now(timezone.utc)
+    since = getattr(core, "events_checked", None) or now  # the first look sets the mark: no flood of old events
+    core.events_checked = now
+    if since == now:
+        return f"watching {len(cal.accounts())} accounts"
+    fresh = await cal.created_since(since)
+    core.new_events = [(time.time(), e) for e in fresh] + [
+        x for x in getattr(core, "new_events", []) if time.time() - x[0] < 86400]
+    return f"watching {len(cal.accounts())} accounts, {len(core.new_events)} new events today"
+
+
+async def _weather(core):
+    from ah.agent import phone, weather
+    if core.cfg.senses.weather and (loc := weather.where(core.cfg, phone.load())):
+        core.weather = weather.analyze(await weather.fetch(*loc))
+        return f"{len(core.weather.get('alerts', []))} alerts"
+
+
+async def _travel(core):
+    from ah.agent import phone, senses
+    s = phone.load()
+    here = (round(s["lat"], 3), round(s["lon"], 3)) if isinstance(s.get("lat"), (int, float)) else None
+    if core.cfg.senses.travel and getattr(core, "agenda", None):
+        core.travel = await senses.travel(core.agenda, here, time.time())
+        return f"{core.travel['minutes']} min to {core.travel['title']}" if core.travel else "no event with a place"
+
+
+async def _mail(core):
+    from ah.agent import senses
+    cal = getattr(core, "calendar", None)
+    if core.cfg.senses.email and cal and cal.connected() and core.cfg.calendar.provider == "google":
+        core.mail = await senses.important_mail(cal)
+        return f"{len(core.mail)} important unread"
+
+
+async def _anime(core):
+    from ah import config
+    from ah.agent import senses
+    if core.cfg.senses.anime and config.secret("ANILIST_TOKEN"):
+        now_watching = await senses.watching()
+        if before := getattr(core, "watching", None):
+            core.new_episodes = [(time.time(), e) for e in senses.new_episodes(before, now_watching)] + [
+                x for x in getattr(core, "new_episodes", []) if time.time() - x[0] < 86400]
+        core.watching = now_watching
+        return f"watching {len(now_watching)}, {len(getattr(core, 'new_episodes', []))} new episodes today"
+
+
+async def _pc(core):
+    from ah.agent import senses
+    if core.cfg.senses.pc_health:
+        core.pc = await asyncio.to_thread(senses.pc_health)
+        hot = (core.pc.get("gpu_c") or 0) >= 85  # not the temperature itself: it'd log a change every refresh
+        return f"{len(core.pc['low_disks'])} disks low, GPU {'hot' if hot else 'ok'}"
+
+
+async def _money(core):
+    from ah import config
+    from ah.agent import money
+    m = core.cfg.money
+    if core.cfg.senses.money and m.item_ids and config.secret("PLUGGY_CLIENT_ID"):
+        core.money = money.summarize(await money.fetch(m.item_ids), m.big_purchase)
+        return f"{len(core.money['accounts'])} accounts"
+
+
+async def _friends(core):
+    from ah import config
+    from ah.agent import steam
+    if core.cfg.senses.steam and core.cfg.steam.steam_id and config.secret("STEAM_API_KEY"):
+        core.friends = await steam.friends(core.cfg.steam.steam_id)
+        return f"{len(core.friends)} friends online"
+
+
+async def _wishlist(core):
+    from ah.agent import steam
+    st = core.cfg.steam
+    if core.cfg.senses.steam and st.steam_id:
+        core.sales = [x for x in await steam.wishlist_sales(st.steam_id, st.country) if x["discount"] >= st.min_discount]
+        return f"{len(core.sales)} on sale"
+
+
+async def _tunnel(core):
+    """The public address really reaches the hub port. 2026-10-25: public_port 6421 (meant 4621) and every webhook
+    and phone ping got Cloudflare's 502, with nothing in Settings saying so."""
+    from urllib.parse import urlsplit
+
+    import aiohttp
+    hub = core.cfg.hub
+    if not (hub.public_url and hub.public_port):
+        return None
+    u = urlsplit(hub.public_url)
+    async with aiohttp.ClientSession() as s, s.get(f"{u.scheme}://{u.netloc}/phone",
+                                                   timeout=aiohttp.ClientTimeout(total=15)) as r:
+        if r.status in (502, 503, 504, 530):  # Cloudflare: the tunnel is up, nothing answers behind it
+            raise RuntimeError(f"the tunnel answers {r.status}: it doesn't reach the hub on port {hub.public_port}; "
+                               "the tunnel's service URL and hub.public_port must match")
+    return f"reaches the hub (port {hub.public_port})"
+
+
+REFRESH = [(_agenda, 600), (_new_events, 300), (_weather, 1800), (_travel, 300), (_mail, 600), (_anime, 1800), (_pc, 300),
+           (_money, 7200), (_friends, 300), (_wishlist, 21600), (_tunnel, 900)]  # Pluggy data only updates daily
+
+
+async def refresh(core, fn) -> None:
+    """One sense, its outcome kept for Settings (core.sense_status): what it found, or why it failed."""
+    from ah import flow
+
+    status = core.__dict__.setdefault("sense_status", {})
+    try:
+        if said := await fn(core):
+            before = status.get(fn.__name__.lstrip("_"), {})
+            (logger.info if before.get("said") != said else logger.debug)("sense {}: {}", fn.__name__.lstrip("_"), said)
+            status[fn.__name__.lstrip("_")] = {"ok": True, "said": said, "at": time.time()}
+            flow.emit(f"sense:{fn.__name__.lstrip('_')}", "context", said)
+    except Exception as e:
+        # aiohttp puts the request URL in its errors, and a URL can carry an API key (?key=...): never shown
+        said = re.sub(r"\?\S*", "", f"{getattr(e, 'status', '') or type(e).__name__}: {getattr(e, 'message', '') or e}")
+        before = status.get(fn.__name__.lstrip("_"), {})
+        if before.get("ok", True):  # once per failure streak, not every refresh
+            logger.warning("sense {}: {}", fn.__name__, said)
+        status[fn.__name__.lstrip("_")] = {"ok": False, "said": said[:200], "at": time.time(),
+                                           "fails": before.get("fails", 0) + 1}  # the doctor acts on streaks
+        flow.emit(f"sense:{fn.__name__.lstrip('_')}", "context", said, ok=False)
+
+
+async def watch(core) -> None:
+    """Samples every SAMPLE_S and logs what changed; refreshes the slower senses on their clocks; prunes past
+    privacy.event_retention_days once a day. One failing sense never stops the others."""
+    db = core.agent.db  # the events table is created with agent.db's schema (core.py)
+    pruned, due = 0.0, {fn: 0.0 for fn, _ in REFRESH}
+    while True:
+        try:
+            changed = [(k, v) for k, v in sample(core).items() if record(db, k, v)]
+            from ah import flow
+
+            for kind, value in changed:
+                logger.debug("event {} = {}", kind, value)
+                flow.emit(f"signal:{kind}", "initiative", f"{kind}: {value}")
+            if changed and getattr(core, "initiative", None):
+                core.initiative.nudge(changed)  # something happened: maybe worth acting on
+        except Exception as e:
+            logger.debug("context watch: {}", e)
+        for fn, every in REFRESH:
+            if time.time() >= due[fn]:
+                due[fn] = time.time() + every
+                await refresh(core, fn)
+        if time.time() - pruned > 86400:
+            keep = core.cfg.privacy.event_retention_days * 86400
+            db.execute("DELETE FROM events WHERE ts < ?", (time.time() - keep,))
+            pruned = time.time()
+        await asyncio.sleep(SAMPLE_S)

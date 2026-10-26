@@ -9,6 +9,7 @@ import argparse
 import asyncio
 import os
 import sys
+import time
 from pathlib import Path
 
 from aiohttp import web
@@ -17,7 +18,7 @@ from loguru import logger
 from ah import config
 from ah import persona as persona_store
 from ah.agent.core import Agent
-from ah.api.server import Events, make_app
+from ah.api.server import Events, make_app, make_public_app
 from ah.models_manager.runtime import make_runtime
 
 
@@ -33,7 +34,45 @@ class Core:
         self.voice = None
         self.hub = None
         self.discord = None  # DiscordBot when DISCORD_BOT_TOKEN is set
+        self.telegram = None  # Telegram when TELEGRAM_BOT_TOKEN is set
+        self.userbot = None  # the agent's own Telegram account when TELEGRAM_API_ID is set
+        self.profile = "desk"  # desk | game (5.x), switched by desk.watch_games (SUP-05)
+        self.game = ""  # the game being played, by name (Steam/Epic manifests, else the window title)
+        self.tuning: asyncio.Task | None = None  # a nightly tune started from Settings (6.23)
+        self.last_opener = time.monotonic()  # companion: no opener in the first min_gap after start
         self.llm_status = "starting"
+        from ah.agent import desk, harness, phone
+        from ah.agent.calendar import Calendar
+        from ah.agent.jobs import Jobs
+
+        self.jobs = Jobs(self)
+        self.calendar = Calendar(self)
+        self.agent.register(*desk.tools(self), *self.jobs.tools(), *phone.tools(self), *harness.tools(self))
+        if cfg.claude.enabled:
+            from ah.agent import claude_code
+
+            self.agent.register(*claude_code.tools(self))
+        self._calendar_tools()
+
+    def _calendar_tools(self) -> None:
+        """Calendar tools only once a provider is chosen: unconfigured, they'd only invite failing calls."""
+        if self.cfg.calendar.provider and "list_events" not in self.agent.tools:
+            self.agent.register(*self.calendar.tools())
+
+    async def notify(self, text: str, urgency: str = "normal") -> str:
+        from ah.agent.desk import notify
+
+        return await notify(self, text, urgency)
+
+    async def ask_approval(self, approval: dict) -> None:
+        """For runs with nobody to ask in-channel (background, scheduler): the phone when Telegram is set up,
+        else out loud at the PC. Unanswered, it times out and is denied (fails closed)."""
+        if self.userbot and self.userbot.ready() and self.userbot.owner:
+            await self.userbot.ask(approval)
+        elif self.telegram and self.telegram.ready():
+            await self.telegram.ask(approval)
+        elif self.voice:
+            self.voice.ask_approval(approval)
 
     def voice_joined(self) -> bool:
         return bool(self.voice and self.voice.room and self.voice.room.isconnected())
@@ -74,6 +113,7 @@ class Core:
         """Settings saved from the UI that matter to the running agent and voice take effect now."""
         self.agent.cfg = self.cfg
         self.agent._system.clear()  # the language rule lives in the system prompt
+        self._calendar_tools()
         if self.voice:
             self.voice.apply_language(self.cfg)
 
@@ -105,9 +145,32 @@ class Core:
             except Exception as e:  # the switch stands; the voice falls back (TTS-13) and Settings shows which
                 logger.exception("voice for persona {}: {}", p.id, e)
                 self.events.publish("error", component="tts", message=str(e))
+        self.push_profile(p)
         self.events.publish("persona", id=p.id, name=p.name)
         logger.info("persona is now {} ({})", p.name, p.id)
         return p
+
+    def push_profile(self, p: persona_store.Persona) -> None:
+        """Every account the agent has shows the persona: the Discord bot's nickname and picture, the Telegram
+        account's name, bio and photo."""
+        logger.info("profile {} → Discord: {}, Telegram account: {}, Telegram bot: {}", p.name, bool(self.discord),
+                    bool(self.userbot and self.userbot.ready()), bool(self.telegram and self.telegram.ready()))
+        if self.discord:
+            asyncio.create_task(self.discord.apply_persona(p))
+        if self.userbot and self.userbot.ready():
+            asyncio.create_task(self.userbot.apply_persona(p))
+        if self.telegram and self.telegram.ready():
+            asyncio.create_task(self.telegram.apply_persona(p))
+
+    def start_userbot(self) -> None:
+        """The agent's own Telegram account, once its API keys are in .env (at start, or saved from Settings)."""
+        if self.userbot or not self.cfg.telegram.userbot or not (
+                config.secret("TELEGRAM_API_ID") and config.secret("TELEGRAM_API_HASH")):
+            return
+        from ah.channels.userbot import Userbot
+
+        self.userbot = Userbot(self)
+        asyncio.create_task(self.userbot.run(), name="userbot")
 
     async def control(self, cmd: str) -> dict:
         if not self.voice:
@@ -150,17 +213,29 @@ async def amain(args) -> None:
         await runner.cleanup()
         return
     logger.info("API on http://127.0.0.1:{}", args.port)
+    if port := cfg.hub.public_port:  # for a tunnel (Cloudflare): phone and webhooks only, never the API
+        public = web.AppRunner(make_public_app(core), access_log=None)
+        await public.setup()
+        try:
+            await web.TCPSite(public, "127.0.0.1", port).start()
+            logger.info("hub endpoints (/phone, /webhook/*) on http://127.0.0.1:{}", port)
+        except OSError:
+            logger.error("hub port {} is taken; phone and webhooks only reach the local API", port)
 
-    try:  # an unreachable LM Studio or a missing token is reported in Settings, not a crash
-        await core.runtime.start()
-        await core.runtime.ensure_loaded(core.runtime.model)
-        core.llm_status = "loaded"
-    except Exception as e:
-        core.llm_status = f"error: {e}"
-        logger.error("LLM ({}): {}", core.runtime.kind, e)
-        core.events.publish("error", component="llm", message=str(e))
+    async def load_llm() -> None:
+        try:  # an unreachable LM Studio or a missing token is reported in Settings, not a crash
+            await core.runtime.start()
+            await core.runtime.ensure_loaded(core.runtime.model)
+            core.llm_status = "loaded"
+        except Exception as e:
+            core.llm_status = f"error: {e}"
+            logger.error("LLM ({}): {}", core.runtime.kind, e)
+            core.events.publish("error", component="llm", message=str(e))
 
-    await core.reload_mcp()
+    # The model load (~30 s) and the MCP servers (up to 30 s each when one hangs) run while the voices load:
+    # at sign-in, voice used to wait ~100 s behind them. Tools appear in the agent as their servers answer.
+    llm_task = asyncio.create_task(load_llm(), name="llm")
+    asyncio.create_task(core.reload_mcp(), name="mcp")
 
     tasks = []
     if not args.no_voice:
@@ -169,23 +244,73 @@ async def amain(args) -> None:
 
         engines = await asyncio.to_thread(TTS, cfg, core.persona)
         core.voice = await asyncio.to_thread(VoiceSession, cfg, core.agent, engines, core.lk_key, core.lk_secret)
+        await llm_task  # her greeting needs the model
         tasks.append(asyncio.create_task(core.voice.run(), name="voice"))
+    else:
+        await llm_task
     token = os.environ.get("DISCORD_BOT_TOKEN") or config.env_file().get("DISCORD_BOT_TOKEN")
     if token and cfg.discord.enabled:
         from ah.channels.discord_bot import DiscordBot
 
+        from ah.agent.tools import Tool
+
         core.discord = DiscordBot(core, token)
-        core.agent.local.update(core.discord.tools())
+        for name, (schema, fn) in core.discord.tools().items():  # desk channels: "join me on Discord"
+            core.agent.register(Tool(name, schema["function"]["description"], fn, risk="write"))
+        core.agent.register(core.discord.inbox_tool(), core.discord.message_tool())
         asyncio.create_task(core.discord.run(), name="discord")  # a failed login is a status, not a crash
     if token:
         from ah.channels.presence import Presence, app_id
 
         asyncio.create_task(Presence(core, app_id(token)).run(), name="presence")  # toggle: [discord] presence
+    tg_token = config.secret("TELEGRAM_BOT_TOKEN")
+    if tg_token and cfg.telegram.enabled:
+        from ah.channels.telegram import Telegram
+
+        core.telegram = Telegram(core, tg_token)
+        asyncio.create_task(core.telegram.run(), name="telegram")
+    if core.voice:  # APR-06: voice approvals go to the phone while the user is away (the account, else the bot)
+        async def phone_ask(approval: dict) -> None:
+            if core.userbot and core.userbot.ready() and core.userbot.owner:
+                await core.userbot.ask(approval)
+            elif core.telegram and core.telegram.ready():
+                await core.telegram.ask(approval)
+        core.voice.phone_ask = phone_ask
+    core.start_userbot()
+    asyncio.create_task(core.jobs.run(), name="jobs")  # background tasks, scheduler, retention
+    from ah.agent import companion, context, desk, harness, initiative, reflect
+
+    asyncio.create_task(companion.run(core), name="companion")  # she starts conversations herself
+    asyncio.create_task(reflect.run(core), name="reflect")  # ALV-01: remembers without being told
+    asyncio.create_task(desk.watch_games(core), name="games")  # SUP-05: Desk/Game profile
+    core.agent.context = lambda: context.now_block(core)  # Jarvis step 1: what's going on, in each trusted prompt
+    core.initiative = initiative.Initiative(core)  # step 3: decides on its own what's worth bringing up
+    from ah import flow
+    from ah.agent import commitments, doctor
+
+    flow.connect(core.events.publish)  # Settings → Flow: information moving between the parts, live
+
+    core.agent.on_turn = lambda text, used: commitments.consider(core, text, used)  # "I'll pay it Friday"
+    core.agent.gaming = lambda: core.profile == "game"  # replies get lighter while a game holds the GPU
+    core.doctor = doctor.Doctor(core)  # notices when it is itself broken, fixes or says what to do
+    asyncio.create_task(core.doctor.run(), name="doctor")
+    if core.voice:  # muted at the desk: queued speech goes to the phone (Telegram), else a Discord DM
+        async def off_desk(text: str) -> None:
+            if not await desk.message_owner(core, text):
+                raise RuntimeError("no Telegram or Discord")
+        core.voice.off_desk = off_desk
+    asyncio.create_task(context.watch(core), name="context")  # ... the activity log both read
+    asyncio.create_task(core.initiative.run(), name="initiative")
+    asyncio.create_task(harness.run(core), name="harness")  # 6.23: nightly self-tuning
     try:
         await asyncio.gather(*tasks) if tasks else await asyncio.Event().wait()
     finally:
         if core.discord:
             await core.discord.close()
+        if core.telegram:
+            await core.telegram.close()
+        if core.userbot:
+            await core.userbot.close()
         await core.runtime.stop()  # SUP-08
         await core.runtime.client.close()
         if core.hub:
@@ -204,6 +329,9 @@ def main() -> None:
     level = os.environ.get("AH_LOG_LEVEL", "INFO").upper()
     logger.remove()
     logger.add(sys.stderr, level=level)
+    # Its own file too, whoever started it (the app, a terminal): restarts and crashes must leave a trace.
+    logs = Path(os.path.expandvars(config.load().general.data_dir)) / "logs"
+    logger.add(logs / "core.log", level=level, rotation="10 MB", retention=5, encoding="utf-8", enqueue=True)
     if level == "DEBUG":
         import logging
 

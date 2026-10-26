@@ -1,5 +1,5 @@
-// Client for ah-core's local API (7.2). Inside Tauri the API URL and token come from the shell;
-// in a plain browser (dev) they come from ?api=&token= query parameters.
+// Client for ah-core's local API (7.2). Inside Tauri the API URL and token come from the shell; in a plain
+// browser (dev) the Vite server proxies /core to ah-core and adds the token itself (vite.config.ts).
 import { invoke } from "@tauri-apps/api/core";
 
 export const inTauri = "__TAURI_INTERNALS__" in window;
@@ -9,10 +9,7 @@ let info: Promise<CoreInfo> | null = null;
 
 export function coreInfo(): Promise<CoreInfo> {
   if (!info) {
-    const q = new URLSearchParams(location.search);
-    info = inTauri
-      ? invoke<CoreInfo>("core_info")
-      : Promise.resolve({ api: q.get("api") ?? "http://127.0.0.1:8766", token: q.get("token") ?? "" });
+    info = inTauri ? invoke<CoreInfo>("core_info") : Promise.resolve({ api: "/core", token: "" });
   }
   return info;
 }
@@ -26,6 +23,30 @@ export async function api<T = any>(path: string, init: RequestInit = {}): Promis
   const body = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(body.error ?? res.statusText);
   return body as T;
+}
+
+/** GET /api/events (the live bus) until `signal` aborts: each event to `on`. Reconnects after a drop. */
+export async function listen(on: (ev: any) => void, signal: AbortSignal): Promise<void> {
+  while (!signal.aborted) {
+    try {
+      const { api, token } = await coreInfo();
+      const res = await fetch(api + "/api/events", { headers: { Authorization: `Bearer ${token}` }, signal });
+      const reader = res.body!.pipeThrough(new TextDecoderStream()).getReader();
+      let buf = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += value;
+        let i;
+        while ((i = buf.indexOf("\n\n")) >= 0) {
+          const ev = buf.slice(0, i);
+          buf = buf.slice(i + 2);
+          if (ev.startsWith("data:")) { try { on(JSON.parse(ev.slice(5))); } catch { /* keep-alive or partial */ } }
+        }
+      }
+    } catch { /* aborted, or ah-core restarting */ }
+    if (!signal.aborted) await new Promise((r) => setTimeout(r, 2000));
+  }
 }
 
 /** POSTs and yields each SSE `data:` JSON object (used by /api/chat). */

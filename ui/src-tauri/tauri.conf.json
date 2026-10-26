@@ -33,7 +33,7 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
-    "windows": { "nsis": { "installMode": "currentUser" } },
+    "windows": { "nsis": { "installMode": "currentUser", "installerHooks": "./installer-hooks.nsh" } },
     "externalBin": ["binaries/livekit-server", "binaries/uv", "binaries/uvx"],
     "resources": {
       "../../src/ah/": "app/src/ah/",

@@ -28,6 +28,13 @@ class ClauseChunker:
         longer than 20 words breaks at a clause mark, and one past 30 at a word."""
         return cls(first_clause_words=20, first_max_words=30, later_clause_words=25, later_max_words=40)
 
+    @classmethod
+    def live(cls, first_clause: bool = True) -> "ClauseChunker":
+        """Sentences, except that the reply's first piece may end at a comma 6+ words in (tts.first_clause):
+        first audio sooner, and only that one comma pays the intonation cost described above."""
+        return cls(first_clause_words=6 if first_clause else 20, first_max_words=30, later_clause_words=25,
+                   later_max_words=40)
+
     def push(self, delta: str) -> list[str]:
         """Feed one LLM text delta; returns the chunks completed by it (usually zero or one)."""
         self.buf += delta
@@ -106,8 +113,23 @@ def _parse_number(s: str, lang: str):
     return float(s) if "." in s else int(s)
 
 
+_lexicon: dict = {"pattern": None, "said": {}}
+
+
+def set_pronunciations(words: dict[str, str]) -> None:
+    """The pronunciation dictionary (tts.pronunciations + the persona's): {"written": "said"}, whole words, any
+    case. ponytail: one active list, set by the TTS facade on start and persona switch, like the current emotion."""
+    said = {k.lower(): v for k, v in words.items() if k.strip() and v.strip()}
+    keys = sorted(said, key=len, reverse=True)  # "BT-7274" before "BT"
+    _lexicon["said"] = said
+    _lexicon["pattern"] = re.compile(r"(?<!\w)(" + "|".join(map(re.escape, keys)) + r")(?!\w)", re.I) if keys else None
+
+
 def normalize(text: str, lang: str = "en-US") -> str:
-    """Markdown, emoji and code out; URLs -> "a link"; numbers, times, currency, percent -> words."""
+    """Pronunciations first (before numbers become words), then markdown, emoji and code out; URLs -> "a link";
+    numbers, times, currency, percent -> words."""
+    if p := _lexicon["pattern"]:
+        text = p.sub(lambda m: _lexicon["said"][m[0].lower()], text)
     lang = "pt" if lang.lower().startswith("pt") else "en"
     words = _n2w(lang)
     text = _CODE_BLOCK.sub(" ", text)

@@ -21,14 +21,21 @@ from ah.speech.asr import SAMPLE_RATE, NemotronASR, Segment
 
 PREROLL_S = 0.6  # 300 ms of speech before VAD fires (ASR-02) + Silero's own activation delay
 MIN_PUSH = SAMPLE_RATE // 10  # hand audio to the decoder in >= 100 ms pieces
+HEAD = int((PREROLL_S + 0.8) * SAMPLE_RATE)  # SPK-02: 800 ms of speech after the pre-roll
 
 
 class NemotronSTT(stt.STT):
-    def __init__(self, asr: NemotronASR, vad_model: vad.VAD, on_language: Callable[[str], None] | None = None):
+    def __init__(self, asr: NemotronASR, vad_model: vad.VAD, on_language: Callable[[str], None] | None = None,
+                 on_head: Callable[[np.ndarray], None] | None = None,
+                 on_segment: Callable[[np.ndarray], None] | None = None,
+                 on_frame: Callable[[np.ndarray], None] | None = None):
         super().__init__(capabilities=stt.STTCapabilities(streaming=True, interim_results=True))
         self.asr = asr
         self.vad = vad_model
         self.on_language = on_language
+        self.on_head = on_head or (lambda pcm: None)  # SPK-02: the first 800 ms of each segment, for the speaker check
+        self.on_segment = on_segment or (lambda pcm: None)  # the whole segment (enrollment)
+        self.on_frame = on_frame or (lambda pcm: None)  # every input frame, 16 kHz (echo test)
 
     @property
     def model(self) -> str:
@@ -80,18 +87,30 @@ class NemotronStream(stt.RecognizeStream):
         async def decoder():
             seg: Segment | None = None
             rid = ""
+            heard: list[np.ndarray] = []  # this segment's audio
+            head_sent = False
             while True:
                 item = await work.get()
                 if item[0] == "start":
                     seg, rid = owner.asr.start_segment(), uuid.uuid4().hex[:12]
+                    heard, head_sent = [], False
                     self._event_ch.send_nowait(stt.SpeechEvent(type=stt.SpeechEventType.START_OF_SPEECH, request_id=rid))
                 elif item[0] == "audio" and seg:
+                    heard.append(item[1])
+                    if not head_sent and sum(len(h) for h in heard) >= HEAD:
+                        head_sent = True
+                        owner.on_head(np.concatenate(heard)[:HEAD])
                     if await asyncio.to_thread(seg.push, item[1]):
                         hyp = seg.hypothesis()
                         self._event_ch.send_nowait(stt.SpeechEvent(
                             type=stt.SpeechEventType.INTERIM_TRANSCRIPT, request_id=rid,
                             alternatives=[stt.SpeechData(language=hyp.language, text=hyp.text)]))
                 elif item[0] == "end" and seg:
+                    if heard:
+                        audio = np.concatenate(heard)
+                        if not head_sent:
+                            owner.on_head(audio)  # shorter than 800 ms: the whole segment (SPK-02)
+                        owner.on_segment(audio)
                     await asyncio.to_thread(seg.finalize)
                     hyp = seg.hypothesis()
                     if hyp.text:
@@ -110,6 +129,7 @@ class NemotronStream(stt.RecognizeStream):
                     continue  # segments end on VAD silence, not on flush
                 vad_stream.push_frame(data)
                 pcm = np.frombuffer(data.data, np.int16).astype(np.float32) / 32768.0
+                owner.on_frame(pcm)
                 if speaking:
                     pending.append(pcm)
                     if sum(len(p) for p in pending) >= MIN_PUSH:

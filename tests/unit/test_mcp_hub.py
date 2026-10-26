@@ -23,6 +23,7 @@ def test_dead_server_fails_alone(tmp_path):
     cfg.write_text(json.dumps({"mcpServers": {
         "echo": {"command": sys.executable, "args": [str(script)]},
         "dead": {"url": "http://127.0.0.1:9/mcp", "startup_timeout_s": 5},
+        "anilist": {"disabled": True},  # a built-in, turned off by name
     }}), "utf-8")
 
     async def main():
@@ -38,6 +39,40 @@ def test_dead_server_fails_alone(tmp_path):
         return status, ok, out, checked, ok2
 
     status, ok, out, checked, ok2 = asyncio.run(asyncio.wait_for(main(), 90))
-    assert status == {"echo": "ok", "dead": "error"}
+    assert status == {"echo": "ok", "dead": "error", "anilist": "disabled"}
     assert ok and out == "echo: hi"
-    assert checked == {"echo": "ok", "dead": "error"} and ok2
+    assert checked["echo"] == "ok" and checked["dead"] == "error" and ok2
+
+
+def test_builtin_anilist_starts_without_config(tmp_path):
+    """No mcp.json at all (a fresh install): AniList's tools are there, read-only and offered on voice."""
+    async def main():
+        hub = McpHub(tmp_path / "missing.json")
+        await hub.start()
+        names = {n: t.risk for n, t in hub.tools.items()}
+        voice = {s["function"]["name"] for s in hub.schemas("voice")}
+        await asyncio.wait_for(hub.close(), 10)
+        return names, voice
+
+    names, voice = asyncio.run(asyncio.wait_for(main(), 60))
+    assert {f"anilist__anilist_{t}" for t in ("media", "staff", "character", "browse", "me", "notifications",
+                                             "list", "recommend", "update")} <= set(names)
+    assert names.pop("anilist__anilist_update") == "write"  # changes the user's own list
+    assert set(names.values()) == {"read"} and "anilist__anilist_staff" in voice
+
+
+def test_anilist_notification_text():
+    from ah.mcp_servers.anilist import notification_text
+    t = 1792640000
+    assert notification_text({"__typename": "AiringNotification", "createdAt": t, "episode": 7,
+                              "media": {"title": {"english": "Frieren"}}}).endswith("episode 7 of Frieren aired")
+    assert notification_text({"__typename": "ActivityLikeNotification", "createdAt": t, "context": " liked your activity.",
+                              "user": {"name": "ana"}}).endswith("ana liked your activity.")
+    assert notification_text({"__typename": "MediaDeletionNotification", "createdAt": t, "context": " was removed",
+                              "deletedMediaTitle": "Old Show"}).endswith("Old Show was removed")
+
+
+def test_anilist_text_cleanup():
+    from ah.mcp_servers.anilist import clean, day
+    assert clean("Hi<br>there ~!secret end!~ [a link](http://x) __bold__") == "Hi there [spoiler hidden] a link bold"
+    assert day({"year": 2020, "month": 4}) == "2020-4" and day(None) == "?"

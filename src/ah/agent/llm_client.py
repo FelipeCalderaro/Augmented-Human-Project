@@ -27,10 +27,13 @@ class LlamaClient:
                                                   auto_decompress=False, trust_env=False)
         return self._session
 
-    async def stream_chat(self, body: dict) -> AsyncIterator[dict]:
-        """Yields each SSE `data:` JSON object of a streaming chat completion."""
+    async def stream_chat(self, body: dict, read_timeout: float = 30) -> AsyncIterator[dict]:
+        """Yields each SSE `data:` JSON object of a streaming chat completion. A server that sends nothing for
+        `read_timeout` seconds (a stalled or overloaded LM Studio) raises instead of holding the caller (a voice
+        reply LiveKit can't interrupt) for aiohttp's 5-minute default."""
         body = {**body, "stream": True}
-        async with self.session().post(self.url + "/v1/chat/completions", json=body) as resp:
+        timeout = aiohttp.ClientTimeout(total=None, sock_connect=10, sock_read=read_timeout)
+        async with self.session().post(self.url + "/v1/chat/completions", json=body, timeout=timeout) as resp:
             if resp.status != 200:
                 raise RuntimeError(f"llama-server {resp.status}: {(await resp.text())[:300]}")
             buf = b""

@@ -1,7 +1,7 @@
 // Settings → Persona: the system is generic; a persona is who it is. Create, edit, pick the voice, activate.
 import { useEffect, useState } from "react";
 import { api, coreInfo } from "./api";
-import { Button, Field, Panel, Table, Tag, type Tone } from "./ds";
+import { Button, Field, Panel, Select, Table, Tag, type Tone } from "./ds";
 
 type PersonaT = {
   id: string; name: string; description: string; voice: string; pocket_stock_voice: string;
@@ -80,7 +80,14 @@ function Editor({ id, active, voices, busy, msg, onSave, onDelete, onUploaded, s
   onUploaded: () => Promise<void>; setMsg: (m: Msg) => void;
 }) {
   const [p, setP] = useState<PersonaT | null>(null);
-  useEffect(() => { api(`/api/personas/${id}`).then(setP); }, [id]);
+  const [pic, setPic] = useState("");  // object URL of the persona's picture: <img> can't send the API token
+  const loadPic = async () => {
+    const { api: base, token } = await coreInfo();
+    const res = await fetch(`${base}/api/personas/${id}/avatar`, { headers: { Authorization: `Bearer ${token}` } });
+    setPic((old) => { if (old) URL.revokeObjectURL(old); return ""; });
+    if (res.ok) setPic(URL.createObjectURL(await res.blob()));
+  };
+  useEffect(() => { api(`/api/personas/${id}`).then(setP); loadPic(); }, [id]);
   if (!p) return null;
   const set = (patch: Partial<PersonaT>) => setP({ ...p, ...patch });
   const clip = voices.clips.find((c) => c.name === p.voice);
@@ -95,6 +102,15 @@ function Editor({ id, active, voices, busy, msg, onSave, onDelete, onUploaded, s
     set({ voice: body.name });
     await onUploaded();
     setMsg({ tone: "ok", text: `${body.seconds} s clip saved as ${body.name}.wav. Save the persona to use it.` });
+  };
+
+  const uploadPic = async (file: File) => {
+    const { api: base, token } = await coreInfo();
+    const res = await fetch(`${base}/api/personas/${p.id}/avatar`, {
+      method: "PUT", headers: { Authorization: `Bearer ${token}` }, body: file });
+    if (!res.ok) { setMsg({ tone: "err", text: (await res.json().catch(() => ({}))).error ?? res.statusText }); return; }
+    await loadPic();
+    setMsg({ tone: "ok", text: active ? "Picture saved; Discord and Telegram update now (they allow a few changes an hour)." : "Picture saved." });
   };
 
   return (
@@ -112,8 +128,19 @@ function Editor({ id, active, voices, busy, msg, onSave, onDelete, onUploaded, s
             <input className="iw-field__input iw-field__input--mono" value={p.color} onChange={(e) => set({ color: e.target.value })} />
           </span>
         </label>
+        <label className="iw-field">
+          <span className="iw-eyebrow">Picture</span>
+          <span className="pic-row">
+            {pic && <img className="persona-pic" src={pic} alt={`${p.name}'s picture`} />}
+            <input className="file" type="file" accept="image/png,image/jpeg,.png,.jpg,.jpeg"
+              onChange={(e) => e.target.files?.[0] && uploadPic(e.target.files[0])} />
+          </span>
+          <span className="iw-field__hint">PNG or JPEG, square, up to 8 MB: the profile picture on Discord and on its Telegram account.</span>
+        </label>
+        {/* Uncontrolled: rebuilding the text from the parsed list on every keystroke ate typed commas and spaces. */}
         <Field label="Name aliases" mono hint="How speech recognition mishears the name, comma separated."
-          value={p.name_aliases.join(", ")} onChange={(e) => set({ name_aliases: e.target.value.split(",").map((s) => s.trim()).filter(Boolean) })} />
+          defaultValue={p.name_aliases.join(", ")}
+          onBlur={(e) => set({ name_aliases: e.target.value.split(",").map((s) => s.trim()).filter(Boolean) })} />
       </div>
 
       <h3 className="iw-eyebrow sub">Voice</h3>
@@ -144,19 +171,3 @@ function Editor({ id, active, voices, busy, msg, onSave, onDelete, onUploaded, s
   );
 }
 
-function Select({ label, value, onChange, options, hint }:
-  { label: string; value: string; onChange: (v: string) => void; options: [string, string][]; hint?: string }) {
-  const known = options.some(([v]) => v === value);
-  return (
-    <label className="iw-field">
-      <span className="iw-eyebrow">{label}</span>
-      <span className="iw-field__box">
-        <select className="iw-field__input iw-field__input--mono iw-select" value={value} onChange={(e) => onChange(e.target.value)}>
-          {!known && <option value={value}>{value || "—"}</option>}
-          {options.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-        </select>
-      </span>
-      {hint && <span className="iw-field__hint">{hint}</span>}
-    </label>
-  );
-}

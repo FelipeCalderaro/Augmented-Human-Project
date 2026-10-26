@@ -4,6 +4,8 @@
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
 & (Join-Path $PSScriptRoot "fetch-runtime.ps1")  # sidecars: livekit-server, uv, uvx
+# Installed on this PC, the app imports this project's .env, config and data once (post-install.ps1).
+Set-Content (Join-Path $PSScriptRoot "import-from.txt") $root -Encoding ascii
 Push-Location (Join-Path $root "ui")
 try {
     npm install  # not `npm ci`: that deletes node_modules under a running `tauri dev`

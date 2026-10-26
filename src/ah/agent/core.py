@@ -1,40 +1,167 @@
-"""ah-agent: the one brain behind every channel (6.9): the active persona, sessions, streaming, prefill, tools.
+"""ah-agent: the one brain behind every channel (6.9): the active persona, sessions, streaming, prefill, tools,
+approvals, memory, skills and compaction. Channels call run() and consume AgentEvents.
 
-Tools, approvals, memory tools, skills, compaction and the scheduler arrive in Phases 2-3; the prompt is
-already laid out in the cache-friendly block order of 6.9.3 so they slot in without breaking AG-08.
+Prompt blocks (6.9.3), most stable first so the server's prefix cache covers them: [1] SOUL, [2] tool schemas
+(the request's `tools` field), [3] channel rules + language, [4] memory snapshot, [5] skills catalog,
+[6] session summary, [7] recent turns + the new message.
 """
 from __future__ import annotations
 
 import asyncio
+import difflib
 import json
 import re
 import shutil
 import sqlite3
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
-from pathlib import Path
+
+from typing import Literal
 
 from loguru import logger
+from pydantic import BaseModel, Field
 
+from ah import flow
 from ah import persona as persona_store
+from ah.agent import memory, skills
+from ah.agent.initiative import paused
 from ah.agent.llm_client import LlamaClient
+from ah.agent.tools import NEEDS_APPROVAL, OWNER_CHANNELS, Tool
 from ah.config import DATA, ROOT, Config
 from ah.persona import Persona, render
 
 PERSONA = ROOT / "persona"
 SPOKEN_CHANNELS = {"voice", "discord_voice"}  # short replies, no thinking, voice tool list
-READ_ONLY_CHANNELS = {"voice", "discord", "discord_voice"}
-HISTORY_TURNS = 20  # ponytail: fixed window until compaction (AG-12) lands
+# Anyone in the server, or whoever can write to a webhook sender: read tools only, no memory (DSC-06, 12.3).
+UNTRUSTED_CHANNELS = {"discord", "discord_voice", "webhook"}
+KEEP_RECENT = 6  # AG-12: never summarized away
+VOICE_HISTORY_TOKENS = 2500  # spoken channels compact past this (AG-11)
 THINK = re.compile(r"<think>.*?(</think>|$)", re.S)
+
+
+class Recall(BaseModel):
+    query: str = Field(description="A few words of what to look for")
+
+
+class AutonomyArgs(BaseModel):
+    action: Literal["pause", "resume"]
+    minutes: int = Field(0, ge=0, description="pause: for how long; 0 = until resumed")
+# AG-05: a reply that says it did (or is doing right now) something only a tool can do. # ponytail: phrase list;
+# a false positive costs one extra model call, a miss is the old behaviour.
+CLAIM = re.compile(
+    r"\b(I(?:'ve| have)?\s+(?:just\s+)?(?:deleted|sent|booked|scheduled|created|added|saved|joined|left|set up|set|"
+    r"cancel+ed|moved|updated|remembered|noted|reminded)\b"
+    r"|I(?:'ll| will| am going to|'m going to)\s+(?:join|leave|send|delete|book|create|add|set|schedule|remind)\b"
+    r"[^.!?]{0,40}\bnow\b"
+    r"|(?:apaguei|enviei|mandei|marquei|agendei|criei|salvei|entrei|cancelei|anotei|lembrei)\b)", re.I)
+# A promise about later ("I'll update you every 20 minutes", "I'll let you know when it's out"): only a scheduled
+# job makes it happen. "Every 20 min update me" got "I'll send you an update every 20 minutes" and no job.
+PROMISE = re.compile(
+    r"\bI(?:'ll| will| am going to|'m going to)\s+(?:keep an eye|keep you posted|keep you updated|keep track|"
+    r"keep checking|keep watching|keep tracking|keep monitoring|let you know|update you|send you (?:an? )?updates?|"
+    r"check (?:back|again|in)|remind you|ping you|message you|call you|follow up|monitor|watch)\b"
+    r"|\bI'?m (?:keeping|watching|tracking|monitoring)\b[^.!?]{0,30}\b(?:feed|count|it|this|that|open)\b"
+    r"|\b(?:every|a cada)\s+\d+\s*(?:min|minutes?|minutos?|h|hours?|horas?)\b"
+    r"|\b(?:vou te (?:avisar|atualizar|lembrar|mandar|ligar)|te aviso quando|fico de olho)\b", re.I)
+CANT = re.compile(r"\b(?:can(?:'t|not)|unable|não (?:consigo|posso))\b", re.I)
+# "I can't automate that" while schedule / edit_job were right there: the day's chat was full of its own earlier
+# refusals and it kept copying them. Saying it can't schedule is never true when the tools are offered.
+REFUSE = re.compile(
+    r"\b(?:can(?:'t|not)|unable to|don'?t have (?:a way|the ability|any way)|no way to|não (?:consigo|posso))\b"
+    r"[^.!?]{0,80}\b(?:automat\w*|schedul\w*|repeat\w*|recurring|every \d+|on (?:its|my) own|set (?:that|it|this) up|"
+    r"update (?:the|that|a) (?:task|job|schedule)|change (?:the|that) (?:task|job|schedule)|agendar|automatizar)", re.I)
+# Live figures asked "now" / "latest": quoted from the chat instead of fetched (stale numbers, "from the TSE").
+LIVE_ASK = re.compile(r"\b(?:now|latest|current\w*|already|so far|right now|still|how much|how many|agora|atual\w*|"
+                      r"já|quanto)\b", re.I)
+FIGURE = re.compile(r"\d+(?:[.,]\d+)?\s*%")
+# Their plans and how things stand, answered from memory: "plans for this week" and "how are we looking?" got no
+# tool call and a "birthday at dawn" from a stale follow-up (it was the day before, as the calendar showed).
+PLANS = re.compile(r"\b(?:plans?|schedule|agenda|to-?do)\b|\bwhat(?:'s| is) (?:next|coming up|on)\b|"
+                   r"\bwhat do (?:i|we) have\b|\bhow are (?:we|things) (?:looking|doing|going)\b|"
+                   r"\b(?:planos?|agenda|programa[çc][ãa]o|o que (?:tenho|temos))\b", re.I)
+# Built in (not a rules file the user's copy might predate): look things up instead of guessing.
+# Runs that went wrong in a way the user may not have noticed (or noticed as "it ignored me"): logged as a warning
+# with the turn, and counted in Settings.
+PROBLEMS = {"truncated", "error", "max_steps", "tool_failed", "claimed", "repeated", "corrected"}
+
+NOW_NOTE = """# What's going on
+A [Now: ...] note before the user's message is what the system observes right now: whether they're at the PC,
+the game they're playing, where their phone is, their watch. Let it shape what you say and suggest; don't read it
+back, and don't mention it unless it matters. "Usually next" lines are habits learned from past weeks, not plans:
+use them to anticipate (offer, prepare, remind), never state them as fact.
+Answer what was asked, then stop. Caring asides (rest, a break, eating, how long they've been at the PC) only when
+they're clearly called for: they say they're tired, it's very late, or a session is unusually long, and then at
+most once a day. Never tack one onto a factual answer.
+
+# Reaching the user, and what you can see
+- `notify` reaches them wherever they are: spoken at the PC when they're there, else a message to their phone.
+  Messages go to your own Telegram account first, then the Telegram bot, then a Discord DM.
+  (Calls don't fall back like that: see `call_user`.)
+- `send_to_me` when they ask for something on their Telegram or Discord ("send me that list").
+- `call_user` is a real voice call: it rings their phone from your own Telegram account and you talk both ways.
+  Discord only if they explicitly ask for a Discord call. Only for what's urgent or when they ask you to call. If
+  it fails, tell them the reason it gives, and how to fix it, in plain words; don't invent one.
+- "Call me 15 min before X": `schedule` a job at that time (X's start minus 15 min) whose prompt says to call
+  them with `call_user` and why. A calendar event's `reminders` are only popups on their phone, never a call.
+- Asked about their plans, schedule, what's next or how things stand: check first (list_events, list_jobs,
+  memory_read goals and loops), then answer. The calendar wins over a follow-up note; what's over isn't a plan.
+- Asked what you're up to: say concretely, from the "What you're doing yourself" line in the [Now] note.
+- Their goals are in GOALS.md (in your memory). When they mention working towards something over weeks, save it
+  with `memory_add` (goals) with its next step; when a step is done, update it with `memory_replace`. Prefer
+  helping a goal move (look into it, prepare, draft) over just reminding. When a follow-up in LOOPS.md is
+  handled, remove it with `memory_replace` (empty new text) so it isn't raised again.
+- Anything later or repeated ("every 20 min update me", "tell me when") is a `schedule` job; you can do that.
+  Your running jobs are in the [Now] note: "update/change that schedule" = `edit_job` on it (a new prompt with
+  exactly what to tell them), "stop it" = `cancel_job`. Never say you can't repeat or automate something.
+- Live figures (a count, a score, a price) asked "now" / "latest": fetch them again with your tools every time;
+  numbers from earlier in the chat are stale.
+- When a tool fails, say in a few plain words what went wrong, based on the error it returned (never the raw
+  error text, codes or JSON), and don't guess a cause the error doesn't give.
+- On a call: when you called them, say why straight away. If you need their go-ahead, the question is asked out
+  loud and they answer by voice. Once the purpose is done (they answered, approved or declined, or say bye),
+  say a short goodbye and call `end_call` in that same reply. Don't keep them on the line or ask "anything
+  else?" more than once. If they call you, stay until they say they're done.
+- `phone_location`: where their phone last reported (street address, home/work/away, how old). Use it whenever
+  they ask where they are; the [Now] note may be minutes old.
+- `get_presence`: at the PC or not, playing, muted.
+- `ask_claude`: a much stronger model (the user's Claude subscription) for what's beyond you; it always asks them
+  first. It takes minutes: from a voice conversation, `delegate` the task and say you'll report back.
+- Money, Steam, weather, PC health, anime and the calendar come in the [Now] note when they're set up; the note
+  also lists what isn't, and the routes that work right now. Never guess what you can't see."""
+
+CHECK_FIRST = """# When you don't know
+If you don't know something, aren't sure, or it may have changed since your training (news, prices, schedules,
+releases, scores, people, anything recent), don't guess. First say a short heads-up in your own words, varying it:
+"One moment.", "Of course, let me check.", "Let me look that up." Then research it properly with your tools: search
+the web with a few different queries, open and read the most relevant pages, and compare sources. Answer from what
+you found, say where it came from, and say plainly if the sources disagree or you still couldn't confirm it.
+Only promise to check when one of your tools here can actually look it up; if none can (a calendar or private
+data you can't reach in this conversation), say so instead of "one moment"."""
+
+# HAR-01: the user's next words saying the last reply missed. ponytail: phrase list; the tune's judge reads the rest.
+CORRECTION = re.compile(r"^\s*(no[,.!]|nope|wrong|that's not|that is not|not what I|I meant|I said|actually,? I|"
+                        r"não[,.!]|errado|não foi isso|eu disse|eu quis dizer)", re.I)
 
 
 @dataclass
 class AgentEvent:
-    type: str  # text_delta | tool_started | tool_completed | done | error
+    type: str  # text_delta | retract | tool_started | tool_completed | approval_request | done | error
     text: str = ""
     data: dict = field(default_factory=dict)
+
+
+@dataclass
+class Approval:
+    """AG-19: a paused tool call. The channel that owns the run collects yes/no and calls Agent.resolve()."""
+    id: str
+    run_id: str
+    channel: str
+    tool: str
+    summary: str
+    risk: str
+    future: asyncio.Future
 
 
 class Agent:
@@ -43,6 +170,9 @@ class Agent:
         self.llm = llm
         self.model = cfg.llm.primary_model
         self.persona = persona
+        self.context = None  # () -> the Now block (agent/context.py); set by ah-core
+        self.on_turn = None  # async (user_text, tools used) after each of the user's turns; set by ah-core
+        self.gaming = lambda: False  # () -> a game is running (Game profile); set by ah-core
         _seed_data(cfg)
         # Autocommit: with Python's implicit transactions, a run cancelled between its first write and its
         # commit (an interruption, a discarded speculative reply) kept the write lock forever, and any other
@@ -54,16 +184,54 @@ class Agent:
             CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT,
                 tool_calls TEXT, tool_call_id TEXT, ts REAL, run_id TEXT);
             CREATE TABLE IF NOT EXISTS summaries(session_id TEXT, upto_message_id INTEGER, text TEXT);
+            -- What the user is doing, as changes (agent/context.py): the Now block and, later, routines.
+            CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, ts REAL, kind TEXT, value TEXT, data TEXT);
+            CREATE INDEX IF NOT EXISTS events_kind_ts ON events(kind, ts);
+            -- Autonomy: every approval decision (the trust ledger), tools the user said "always" to, everything
+            -- done on the user's behalf, and what the agent brought up on its own (initiative.py) with how it landed.
+            CREATE TABLE IF NOT EXISTS approvals_log(ts REAL, tool TEXT, yes INTEGER);
+            CREATE TABLE IF NOT EXISTS trusted(tool TEXT PRIMARY KEY, ts REAL);
+            CREATE TABLE IF NOT EXISTS audit(ts REAL, run_id TEXT, channel TEXT, tool TEXT, risk TEXT, ok INTEGER,
+                summary TEXT);
+            CREATE TABLE IF NOT EXISTS initiatives(id INTEGER PRIMARY KEY, ts REAL, trigger TEXT, said TEXT,
+                outcome TEXT);
+            -- Recall: full-text search over every conversation (SQLite FTS5), kept in step by triggers.
+            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(content, content='messages', content_rowid='id');
+            CREATE TRIGGER IF NOT EXISTS messages_fts_add AFTER INSERT ON messages BEGIN
+                INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content); END;
+            CREATE TRIGGER IF NOT EXISTS messages_fts_del AFTER DELETE ON messages BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', old.id, old.content); END;
+            -- HAR-01: one row per owner run, the evidence the nightly tune works from.
+            CREATE TABLE IF NOT EXISTS traces(run_id TEXT PRIMARY KEY, session_id TEXT, channel TEXT, ts REAL,
+                user_text TEXT, reply TEXT, tools TEXT, flags TEXT DEFAULT '', next_user TEXT DEFAULT '', ms INTEGER);
             -- History from before personas was all Ayre's.
             UPDATE messages SET session_id = 'ayre:' || session_id WHERE instr(session_id, ':') = 0;
             UPDATE OR IGNORE sessions SET id = 'ayre:' || id WHERE instr(id, ':') = 0;
         """)
         self._system: dict[str, str] = {}  # per channel, built once per session start (AG-08)
+        self._day = ""  # the date in those prompts
         self._locks: dict[str, asyncio.Lock] = {}
         self._prefill_task: asyncio.Task | None = None
+        self._compacting: set[str] = set()
         self.hub = None  # McpHub, set by ah-core once its servers are connected
-        # Built-in tools, name -> (OpenAI schema, async fn(**args) -> (ok, text)); desk channels only (not Discord).
-        self.local: dict[str, tuple[dict, object]] = {}
+        if not self.db.execute("SELECT 1 FROM messages_fts LIMIT 1").fetchone():  # first run: index the past too
+            self.db.execute("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')")
+        self.tools: dict[str, Tool] = {}
+        self.approvals: dict[str, Approval] = {}
+        self.register(*memory.TOOLS, *skills.TOOLS,
+                      Tool("recall", "Search everything said in past conversations with the user (voice, text, "
+                           "Telegram), with dates. Use it for \"what did I say about...\", \"when did we...\", or "
+                           "anything the memory notes don't have.", self.recall, Recall),
+                      Tool("autonomy", "Pause or resume what you do on your own (bringing things up, auto-approved "
+                           "actions). The user says \"pause\", \"stop doing things on your own\", \"resume\".",
+                           self.autonomy, AutonomyArgs, risk="write"))
+
+    def register(self, *tools: Tool) -> None:
+        """Built-in tools (memory, skills, desktop, calendar, scheduler, Discord...). Changes the tool block,
+        so sessions rebuild their prompt (AG-08 allows it when the registry changes)."""
+        for t in tools:
+            self.tools[t.name] = t
+        self._system.clear()
 
     def set_persona(self, persona: Persona) -> None:
         """Hot switch: the next turn uses the new character and its own history; memory stays shared."""
@@ -75,68 +243,207 @@ class Agent:
         return f"{self.persona.id}:{session_id}"
 
     # --- prompt (6.9.3) --------------------------------------------------------------------------
-    def system_prompt(self, channel: str) -> str:
-        if channel not in self._system:
+    def system_prompt(self, channel: str, rules_text: str | None = None) -> str:
+        """`rules_text` replaces the channel's rules file for one prompt (the nightly tune probing a candidate)."""
+        probe = rules_text is not None
+        today = time.strftime("%A, %d %B %Y")
+        if self._day != today:  # the date line below: a new day rebuilds every channel's prompt once
+            self._day = today
+            self._system.clear()
+        if channel not in self._system or probe:
             fill = lambda t: render(t, self.persona, self.cfg.general.user_name)
             rules = DATA / "rules" / f"{channel}.md"
+            if not probe:
+                rules_text = rules.read_text("utf-8") if rules.exists() else ""
             # Not on Discord: others read the replies, and a guest could ask a fetch tool to send it anywhere.
-            memory = "" if channel.startswith("discord") else "\n\n".join(
-                p.read_text("utf-8") for p in (DATA / "memory" / "USER.md", DATA / "memory" / "MEMORY.md") if p.exists())
+            mem = "" if channel in UNTRUSTED_CHANNELS else memory.snapshot()
+            lessons = DATA / "harness" / "LESSONS.md"  # HAR-04: for background work, not the fast voice prompt
             blocks = [fill(self.persona.soul),                                  # [1] persona
                       # [2] tool schemas travel in the request's `tools` field (request())
-                      fill(rules.read_text("utf-8")) if rules.exists() else "",  # [3] channel rules
+                      fill(rules_text),                                          # [3] channel rules
                       self._language_rule(),                                     # [3] system language
-                      "# What you remember\n\n" + fill(memory) if memory else ""]  # [4] memory snapshot
-            self._system[channel] = "\n\n".join(b.strip() for b in blocks if b.strip())
+                      # Without it she scheduled "tonight" in 2025. Date only: a clock here would change the
+                      # cached prefix every minute; tools take "HH:MM" and "in N minutes" for times.
+                      f"Today is {today}.",
+                      "" if channel in UNTRUSTED_CHANNELS else NOW_NOTE,
+                      CHECK_FIRST,
+                      "# What you remember\n\n" + fill(mem) if mem else "",      # [4] memory snapshot
+                      "" if channel in UNTRUSTED_CHANNELS else skills.prompt_block(),  # [5] skills
+                      lessons.read_text("utf-8") if channel == "background" and lessons.exists() else ""]
+            text = "\n\n".join(b.strip() for b in blocks if b.strip())
+            if probe:
+                return text  # never cached: the live prompt stays as it was
+            self._system[channel] = text
         return self._system[channel]
 
-    LANGUAGE_NAMES = {"en": "English", "pt": "Brazilian Portuguese", "es": "Spanish", "fr": "French",
-                      "de": "German", "it": "Italian"}
-
     def _language_rule(self) -> str:
-        """Settings → Language. A fixed language overrides the persona's "reply in the language used"."""
-        lang = self.cfg.general.language
-        if lang == "auto":
-            return ""
-        name = self.LANGUAGE_NAMES.get(lang.split("-")[0], lang)
-        return f"Always reply in {name}, even if {self.cfg.general.user_name or 'the user'} writes in another language."
+        """Every output is in `general.reply_language` (English for now): the voices speak only that language.
+        Settings → Language is only what the user speaks."""
+        name = {"en": "English", "pt": "Brazilian Portuguese"}.get(self.cfg.general.reply_language[:2], self.cfg.general.reply_language)
+        return f"Always write and speak in {name}, whatever language {self.cfg.general.user_name or 'the user'} uses."
+
+    def _history(self, key: str) -> tuple[str, list[tuple[int, str, str]]]:
+        """Block [6] (the latest summary) and the messages after it."""
+        row = self.db.execute("SELECT upto_message_id, text FROM summaries WHERE session_id=? "
+                              "ORDER BY upto_message_id DESC LIMIT 1", (key,)).fetchone()
+        upto, summary = row if row else (0, "")
+        rows = self.db.execute("SELECT id, role, content FROM messages WHERE session_id=? AND id>? ORDER BY id",
+                               (key, upto)).fetchall()
+        return summary, rows
 
     def messages(self, session_id: str, channel: str, user_text: str) -> list[dict]:
-        rows = self.db.execute(
-            "SELECT role, content FROM messages WHERE session_id=? ORDER BY id DESC LIMIT ?",
-            (self._key(session_id), HISTORY_TURNS * 2)).fetchall()
-        history = [{"role": r, "content": c} for r, c in reversed(rows)]
-        return [{"role": "system", "content": self.system_prompt(channel)}, *history,
-                {"role": "user", "content": user_text}]
+        key = self._key(session_id)
+        summary, rows = self._history(key)
+        system = self.system_prompt(channel)
+        if summary:  # [6]
+            system += f"\n\n# Earlier in this conversation\n{summary}"
+        # Everything since the summary, never a sliding window: dropping the oldest message each turn shifts the
+        # whole history and the server re-reads all of it every turn (it measured 5.8k tokens a turn). The prefix
+        # only grows until compaction replaces it, so each turn reuses the cache (AG-08/AG-11).
+        history = [{"role": r, "content": c} for _, r, c in rows]
+        # AG-12: past the budget, summarize the oldest turns in the background for the next turn. Spoken channels
+        # keep a much smaller history (AG-11, voice prompt <= 5k tokens): the server's time before the first
+        # token grew with the prompt, about 3 s at 14.7k tokens. ponytail: 4 characters per token, not the tokenizer.
+        budget = VOICE_HISTORY_TOKENS if channel in SPOKEN_CHANNELS else 0.6 * self.cfg.llm.primary_ctx
+        if sum(len(c or "") for _, _, c in rows) / 4 > budget:
+            self._compact_later(key, summary, rows)
+        # What is going on right now (agent/context.py): with the newest message, so the cached prefix above stays
+        # the same; never where others read the replies (it carries the user's location).
+        if self.context and channel not in UNTRUSTED_CHANNELS:
+            try:
+                user_text = f"[Now: {self.context()}]\n{user_text}"
+            except Exception as e:
+                logger.debug("now block: {}", e)
+        return [{"role": "system", "content": system}, *history, {"role": "user", "content": user_text}]
+
+    def _compact_later(self, key: str, summary: str, rows: list) -> None:
+        if key in self._compacting or len(rows) <= KEEP_RECENT:
+            return
+        self._compacting.add(key)
+
+        async def compact():
+            try:
+                old = rows[:-KEEP_RECENT]
+                transcript = "\n".join(f"{r}: {c}" for _, r, c in old)
+                text = await self.complete(
+                    "Summarize this conversation so it can continue later: who said what that still matters, "
+                    "decisions, open questions, promises made. Plain prose, under 250 words, no preamble.\n\n"
+                    + (f"Earlier summary:\n{summary}\n\n" if summary else "") + transcript, max_tokens=400)
+                if text:
+                    self.db.execute("INSERT INTO summaries(session_id, upto_message_id, text) VALUES (?,?,?)",
+                                    (key, old[-1][0], text))
+                    logger.info("compacted {}: {} messages into a summary", key, len(old))
+            except Exception as e:
+                logger.warning("compaction of {} failed: {}", key, e)
+            finally:
+                self._compacting.discard(key)
+
+        asyncio.get_running_loop().create_task(compact())
 
     def tool_schemas(self, channel: str) -> list[dict]:
-        local = [] if channel.startswith("discord") else [s for s, _ in self.local.values()]
+        builtin = [t.schema() for t in self.tools.values() if channel in t.channels]
         if not self.hub:
-            return local
-        # Read-only tools on: voice (a preemptive reply LiveKit later discards must never have changed anything;
-        # SPEC-05/BR-03 don't exist yet) and Discord (anyone in the server can talk to it: untrusted, DSC-06).
-        return [s for s in self.hub.schemas("voice" if channel in SPOKEN_CHANNELS else "text")
-                if channel not in READ_ONLY_CHANNELS or self.hub.tools[s["function"]["name"]].risk == "read"] + local
+            return builtin
+        mcp = [s for s in self.hub.schemas("voice" if channel in SPOKEN_CHANNELS else "text")
+               if channel not in UNTRUSTED_CHANNELS or self.hub.tools[s["function"]["name"]].risk == "read"]
+        return mcp + builtin
 
-    def request(self, session_id: str, channel: str, user_text: str, messages: list[dict] | None = None) -> dict:
+    def request(self, session_id: str, channel: str, user_text: str, messages: list[dict] | None = None,
+                think: bool = True) -> dict:
+        """`think=False`: no hidden reasoning this time (a retry after reasoning used up the whole output cap)."""
         voice = channel in SPOKEN_CHANNELS
-        body = {"model": self.model, "messages": messages or self.messages(session_id, channel, user_text)}
+        body = {"model": self.model, "messages": messages or self.messages(session_id, channel, user_text),
+                "max_tokens": body_cap(self.cfg, channel)}
         if self.cfg.llm.backend == "lmstudio":
             if voice:  # AG-10; LM Studio honours this, not chat_template_kwargs, for thinking models
                 body["reasoning_effort"] = "none"
+                llm = self.cfg.llm  # sub-second replies: a smaller voice model, speculative decoding
+                body["model"] = llm.voice_model or body["model"]
+                if llm.draft_model:
+                    body["draft_model"] = llm.draft_model
+            if not think:
+                body["reasoning_effort"] = "none"
         else:
+            # While a game runs it shares the GPU: Telegram replies took 12 s instead of 6 s (one 43 s). Without
+            # thinking they need far fewer tokens. games.think_while_gaming turns it back on.
+            think = think and not voice and not (self.gaming() and not self.cfg.games.think_while_gaming)
             body.update({"id_slot": 0 if channel == "voice" else 1, "cache_prompt": True,  # AG-09
-                         "chat_template_kwargs": {"enable_thinking": False} if voice else {}})  # AG-10
+                         "chat_template_kwargs": {} if think else {"enable_thinking": False}})  # AG-10
         if tools := self.tool_schemas(channel):  # block [2]: same list every turn (AG-08, SPEC-03)
             body["tools"] = tools
         return body
 
+    # --- recall, autonomy --------------------------------------------------------------------------
+    async def recall(self, query: str) -> str:
+        """Full-text search over the owner's conversations: the best matching lines, newest context first."""
+        words = [w for w in re.findall(r"\w+", query.lower()) if len(w) > 2][:8]
+        if not words:
+            return "Give me a few words to search for."
+        rows = []
+        for joiner in (" ", " OR "):  # all the words first, then any of them
+            match = joiner.join(f'"{w}"' for w in words)
+            rows = self.db.execute(
+                "SELECT m.ts, m.role, snippet(messages_fts, 0, '', '', ' … ', 24) FROM messages_fts "
+                "JOIN messages m ON m.id = messages_fts.rowid JOIN sessions s ON s.id = m.session_id "
+                f"WHERE messages_fts MATCH ? AND s.channel IN ({','.join('?' * len(OWNER_CHANNELS))}) "
+                "ORDER BY rank LIMIT 8", (match, *sorted(OWNER_CHANNELS))).fetchall()
+            if rows:
+                break
+        if not rows:
+            return f"Nothing in past conversations about {query!r}."
+        return "\n".join(f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(ts))} {'they' if r == 'user' else 'you'}: "
+                         f"{text}" for ts, r, text in rows)
+
+    async def autonomy(self, action: str, minutes: int = 0) -> str:
+        from ah.agent import initiative
+        if action == "resume":
+            initiative.set_pause(0)
+            return "Resumed: I'll bring things up and use the actions you trusted again."
+        initiative.set_pause(minutes or 10 * 365 * 24 * 60)
+        return f"Paused{f' for {minutes} min' if minutes else ' until you say resume'}: I won't bring things up " \
+               "on my own or act without asking."
+
+    # --- approvals (6.9.7), trust ledger -------------------------------------------------------------
+    def resolve(self, approval_id: str, yes: bool, always: bool = False) -> bool:
+        """The owner's answer, from whichever channel collected it. Unknown or already-decided ids: False.
+        `always` (only offered for outbound tools with a clean approval record): stop asking for this tool."""
+        a = self.approvals.get(approval_id)
+        if not a or a.future.done():
+            return False
+        if yes and always and a.risk == "outbound":
+            self.db.execute("INSERT OR REPLACE INTO trusted(tool, ts) VALUES (?,?)", (a.tool, time.time()))
+            logger.info("trust: {} won't ask again (the user said always)", a.tool)
+        a.future.set_result(bool(yes))
+        return True
+
+    def trust_offer(self, tool: str) -> bool:
+        """Offer "always" after autonomy.trust_after approvals in a row, no refusal among them."""
+        n = self.cfg.autonomy.trust_after
+        if not n or self.trusted(tool):
+            return False
+        last = [y for (y,) in self.db.execute("SELECT yes FROM approvals_log WHERE tool=? ORDER BY ts DESC LIMIT ?",
+                                              (tool, n))]
+        return len(last) == n and all(last)
+
+    def trusted(self, tool: str) -> bool:
+        return bool(self.db.execute("SELECT 1 FROM trusted WHERE tool=?", (tool,)).fetchone())
+
+    def pending_approval(self, channel: str | None = None) -> Approval | None:
+        return next((a for a in self.approvals.values() if not a.future.done()
+                     and (channel is None or a.channel == channel)), None)
+
+    def _approval_timeout(self, channel: str) -> float:
+        a = self.cfg.agent
+        return {"voice": a.approval_timeout_s_voice, "telegram": a.approval_timeout_min_telegram * 60,
+                "background": a.approval_timeout_min_telegram * 60}.get(channel, 120)
+
     # --- runs (6.9.2) ----------------------------------------------------------------------------
-    async def run(self, session_id: str, user_text: str, channel: str = "voice",
-                  run_id: str | None = None) -> AsyncIterator[AgentEvent]:
+    async def run(self, session_id: str, user_text: str, channel: str = "voice", run_id: str | None = None,
+                  gate: Callable[[], Awaitable[None]] | None = None) -> AsyncIterator[AgentEvent]:
         """Streams the reply, running tool calls in between. History keeps only the user message and the
         final text, written when the run completes, so a cancelled or rejected preemptive run leaves no
-        trace (SPEC-06)."""
+        trace (SPEC-06). `gate` is awaited before the first tool with side effects (SPEC-05): the voice
+        session passes "the turn was committed", so a preemptive run LiveKit later discards changed nothing."""
         run_id = run_id or uuid.uuid4().hex
         key = self._key(session_id)  # fixed for the whole run, even if the persona switches meanwhile
         lock = self._locks.setdefault(key, asyncio.Lock())
@@ -144,17 +451,31 @@ class Agent:
             if self._prefill_task:
                 self._prefill_task.cancel()
             self._ensure_session(key, channel)
+            flow.emit(f"ch:{channel}", "agent", f"turn ({len(user_text)} chars)")
+            if self.context and channel not in UNTRUSTED_CHANNELS:
+                flow.emit("context", "agent", "Now note attached")
             messages = self.messages(session_id, channel, user_text)
             allowed = {s["function"]["name"] for s in self.tool_schemas(channel)}
             max_steps = self.cfg.agent.voice_max_steps if channel in SPOKEN_CHANNELS else self.cfg.agent.background_max_steps
             t0 = time.perf_counter()
-            reply, usage, steps = [], {}, 0
+            reply, usage, steps, acted, rechecked, think = [], {}, 0, False, False, True
+            used, flags = [], set()  # HAR-01: tools called and what went wrong, for the trace
             try:
                 while True:
-                    step_text, calls = [], {}
-                    async for ev in self.llm.stream_chat(self.request(session_id, channel, user_text, messages)):
+                    step_text, calls, hidden, cut = [], {}, 0, False
+                    t_req = time.perf_counter()
+                    logger.debug("run {}: request after {:.0f} ms", run_id[:6], (t_req - t0) * 1000)
+                    async for ev in self.llm.stream_chat(self.request(session_id, channel, user_text, messages, think),
+                                                         read_timeout=15 if channel in SPOKEN_CHANNELS else 60):
                         for choice in ev.get("choices", []):
+                            if choice.get("finish_reason") == "length":  # hit max_tokens: cut short, not stuck
+                                flags.add("truncated")
+                                cut = True
                             d = choice.get("delta", {})
+                            hidden += len(d.get("reasoning_content") or "")
+                            if d.get("content") and not step_text:
+                                logger.debug("run {}: first token {:.0f} ms after the request", run_id[:6],
+                                             (time.perf_counter() - t_req) * 1000)
                             if d.get("content"):  # reasoning_content is dropped (CHK-06)
                                 step_text.append(d["content"])
                                 yield AgentEvent("text_delta", d["content"])
@@ -169,9 +490,74 @@ class Agent:
                                      "cached_tokens": ev["timings"].get("cache_n"),
                                      "output_tokens": ev["timings"].get("predicted_n")}
                     reply += step_text
+                    said = "".join(step_text)
+                    if cut:  # what the tokens went to, when a reply came out empty (2026-10-25: one did, unexplained)
+                        logger.warning("run {}: hit its output cap ({} tokens): {} chars said, {} chars of hidden "
+                                       "reasoning, tool calls {}", run_id[:6], body_cap(self.cfg, channel), len(said),
+                                       hidden, [(c["name"], len(c["args"])) for c in calls.values()] or "none")
+                        if not said and not calls and think:  # 2026-10-25: the 20-min vote job reasoned 7.7k chars
+                            think = False  # and said nothing; once more without reasoning
+                            logger.info("run {}: all reasoning, no answer; retrying without thinking", run_id[:6])
+                            continue
                     if not calls:
+                        # AG-05: it claimed an action no tool performed. One correction round, then accept.
+                        promised = "schedule" in allowed and bool(PROMISE.search(said))
+                        refused = "schedule" in allowed and bool(REFUSE.search(said))
+                        figs = {f.replace(" ", "") for f in FIGURE.findall(said)}
+                        stale = (bool(figs) and not used and any("search" in t or "fetch" in t for t in allowed)
+                                 and bool(LIVE_ASK.search(user_text)) and any(  # the same numbers it gave before
+                                     m.get("role") == "assistant" and any(f in str(m.get("content")).replace(" ", "")
+                                                                          for f in figs) for m in messages))
+                        unchecked = not used and "list_jobs" in allowed and bool(PLANS.search(user_text))
+                        if allowed and not acted and not rechecked and (
+                                refused or CLAIM.search(said) or promised or stale or unchecked):
+                            rechecked = True
+                            flags.add("claimed")
+                            why = ("refused scheduling" if refused else "a promise about later" if promised
+                                   else "action claimed" if CLAIM.search(said) else "live figures without checking"
+                                   if stale else "their plans without checking")
+                            logger.info("run {}: {} without a tool call; asking again", run_id, why)
+                            if refused:
+                                from ah.agent.context import running_jobs
+                                jobs = "; ".join(running_jobs(self.db)) or "none yet"
+                                note = ("(System note: that's wrong, you can. Anything later or repeated is a job: "
+                                        "schedule creates one, edit_job changes one (its prompt, how often, until "
+                                        f"when), cancel_job stops one. Your jobs now: {jobs}. Do what they asked "
+                                        "with those tools now. Ignore your earlier replies that said you couldn't.)")
+                            elif promised:
+                                note = ("(System note: you promised to do that later or repeatedly, but nothing will "
+                                        "happen unless you schedule it now: call schedule (kind interval for every N "
+                                        "minutes, watch for 'when X happens', at for a time) with a prompt saying "
+                                        "what to check and tell them. Or say plainly that you can't. Don't repeat "
+                                        "what you said.)")
+                            elif CLAIM.search(said):
+                                note = ("(System note: you said you did or are doing that, but you called no tool, "
+                                        "so nothing happened. Call the right tool now, or say plainly that you can't. "
+                                        "Don't repeat what you already said.)")
+                            elif stale:
+                                note = ("(System note: they asked for the current figures and you gave numbers "
+                                        "without checking: those are stale. Fetch them now with your tools and answer "
+                                        "from what you find, saying where it came from.)")
+                            else:
+                                note = ("(System note: that's about their plans or how things stand, and you answered "
+                                        "from memory. Check first: list_events for the calendar (if you have it), "
+                                        "list_jobs, and memory_read for goals and loops. The calendar wins over a "
+                                        "follow-up note; something already over is not a plan. Then answer again.)")
+                            messages += [{"role": "assistant", "content": said}, {"role": "user", "content": note}]
+                            del reply[len(reply) - len(step_text):]  # the false claim isn't the answer
+                            yield AgentEvent("retract", said)  # text channels drop it; voice already said it
+                            continue
+                        promised = promised and not CANT.search(said)  # "I can't do it every 20 min" is honest
+                        if allowed and not acted and rechecked and (CLAIM.search(said) or promised):
+                            # Claimed again and still nothing done: never leave a false "done" standing.
+                            note = (" Actually, I haven't set that up, so it won't happen on its own. Ask me again and "
+                                    "I'll schedule it." if promised else
+                                    " Actually, that didn't go through, so nothing was saved. Can you tell me again?")
+                            reply.append(note)
+                            yield AgentEvent("text_delta", note)
                         break
                     if steps >= max_steps:  # AG-07: an honest status, never silence
+                        flags.add("max_steps")
                         note = " I got partway, but that took more steps than I can take in one go."
                         reply.append(note)
                         yield AgentEvent("text_delta", note)
@@ -180,29 +566,59 @@ class Agent:
                     ordered = [calls[i] for i in sorted(calls)]
                     for c in ordered:
                         c["id"] = c["id"] or f"call_{uuid.uuid4().hex[:8]}"
-                    messages.append({"role": "assistant", "content": "".join(step_text) or None,
+                    messages.append({"role": "assistant", "content": said or None,
                                      "tool_calls": [{"id": c["id"], "type": "function",
                                                      "function": {"name": c["name"], "arguments": c["args"] or "{}"}}
                                                     for c in ordered]})
                     for c in ordered:
                         yield AgentEvent("tool_started", data={"tool": c["name"], "args_preview": c["args"][:120]})
                         t_tool = time.perf_counter()
+                        ok, out, risk = False, "", "read"
                         try:
                             args = json.loads(c["args"] or "{}")
-                            if c["name"] not in allowed:  # only what this channel offers, whatever the model asks
-                                ok, out = False, f"Tool {c['name']} is not available here."
-                            elif c["name"] in self.local:
-                                ok, out = await self.local[c["name"]][1](**args)
-                            else:
-                                ok, out = await self.hub.call(c["name"], args) if self.hub else (False, "No tools.")
                         except json.JSONDecodeError as e:  # the model sees the error and may retry once
-                            ok, out = False, f"Invalid JSON arguments: {e}"
+                            out = f"Invalid JSON arguments: {e}"
+                        else:
+                            if c["name"] not in allowed:  # only what this channel offers, whatever the model asks
+                                out = f"Tool {c['name']} is not available here."
+                            else:
+                                risk = self._risk(c["name"], args)
+                                if risk != "read" and gate:
+                                    await gate()  # SPEC-05: side effects wait for the committed turn
+                                decided = True
+                                if risk in NEEDS_APPROVAL:  # AG-18/19: pause, ask, fail closed
+                                    always_ask = self.tools[c["name"]].meta.get("always_ask") if c["name"] in self.tools else False
+                                    if risk == "outbound" and not always_ask and self.trusted(c["name"]) and not paused():
+                                        logger.info("run {}: {} auto-approved (trusted)", run_id[:6], c["name"])
+                                    else:
+                                        a = self._open_approval(run_id, channel, c["name"], args, risk)
+                                        yield AgentEvent("approval_request", data={
+                                            "id": a.id, "summary": a.summary, "risk": risk, "tool": a.tool,
+                                            "channel": channel,
+                                            "can_trust": risk == "outbound" and not always_ask and self.trust_offer(c["name"])})
+                                        decided = await self._await_approval(a)
+                                        _log_approval(run_id, a, decided)
+                                        self.db.execute("INSERT INTO approvals_log(ts, tool, yes) VALUES (?,?,?)",
+                                                        (time.time(), c["name"], int(decided)))
+                                if not decided:
+                                    out = "Not done: the user declined, or didn't answer in time. Tell them it wasn't done."
+                                else:
+                                    ok, out = await self._call(c["name"], args)
+                                    acted = acted or (ok and risk != "read")
+                                    if risk != "read":  # the audit log: everything done on the user's behalf
+                                        self._audit(run_id, channel, c["name"], risk, ok, args)
                         ms = round((time.perf_counter() - t_tool) * 1000)
                         _log_tool(run_id, c["name"], ok, ms)
+                        used.append({"name": c["name"], "ok": ok, **({} if ok else {"out": str(out)[:200]})})
+                        flow.emit("agent", "tools", c["name"] + ("" if ok else ": failed"), ok=ok)
+                        if not ok:
+                            flags.add("tool_failed")
                         yield AgentEvent("tool_completed", data={"tool": c["name"], "ok": ok, "ms": ms})
                         messages.append({"role": "tool", "tool_call_id": c["id"], "content": out})
             except Exception as e:
                 logger.exception("run {} failed", run_id)
+                flow.emit("agent", f"out:{channel}", f"failed: {type(e).__name__}", ok=False)
+                self._trace(run_id, key, channel, user_text, "".join(reply), used, flags | {"error"}, t0)
                 yield AgentEvent("error", data={"kind": type(e).__name__, "message": str(e)})
                 return
             text = THINK.sub("", "".join(reply)).strip()
@@ -212,9 +628,72 @@ class Agent:
                 "INSERT INTO messages(session_id, role, content, ts, run_id) VALUES (?,?,?,?,?)",
                 [(key, "user", user_text, now, run_id), (key, "assistant", text, now, run_id)])
             self.db.execute("COMMIT")
+            self._react(key, user_text)  # after commit: a discarded preemptive run judges nothing
+            self._trace(run_id, key, channel, user_text, text, used, flags, t0)
+            flow.emit("agent", f"out:{channel}", f"reply in {(time.perf_counter() - t0):.1f} s"
+                      + (f" ({', '.join(sorted(flags))})" if flags else ""), ok=not flags)
+            if self.on_turn and channel in ("voice", "text", "telegram"):  # the user's own turns: commitments
+                task = asyncio.create_task(self.on_turn(user_text, [u["name"] for u in used]))
+                task.add_done_callback(lambda t: t.cancelled() or not t.exception() or
+                                       logger.warning("after-turn: {}", t.exception()))
             usage["ms"] = round((time.perf_counter() - t0) * 1000)
             _log_run(run_id, key, channel, usage)
             yield AgentEvent("done", data={"usage": usage})
+
+    def _risk(self, name: str, args: dict) -> str:
+        if name in self.tools:
+            return self.tools[name].risk_for(args)
+        return self.hub.tools[name].risk if self.hub and name in self.hub.tools else "destructive"
+
+    async def _call(self, name: str, args: dict) -> tuple[bool, str]:
+        if name in self.tools:
+            t = self.tools[name]
+            try:
+                return await asyncio.wait_for(t.call(args), t.timeout_s)
+            except TimeoutError:
+                return False, f"{name} took longer than {t.timeout_s:.0f} s and was stopped."
+            except Exception as e:
+                logger.exception("tool {}", name)
+                return False, f"Tool error: {type(e).__name__}: {e}"
+        return await self.hub.call(name, args) if self.hub else (False, "No tools.")
+
+    def _audit(self, run_id: str, channel: str, name: str, risk: str, ok: bool, args: dict) -> None:
+        summary = self.tools[name].describe(args) if name in self.tools else json.dumps(args, ensure_ascii=False)
+        self.db.execute("INSERT INTO audit(ts, run_id, channel, tool, risk, ok, summary) VALUES (?,?,?,?,?,?,?)",
+                        (time.time(), run_id, channel, name, risk, int(ok), summary[:300]))
+        logger.info("acted ({}, {}): {} {}: {}", channel, risk, name, "ok" if ok else "failed", summary[:160])
+
+    def _open_approval(self, run_id: str, channel: str, name: str, args: dict, risk: str) -> Approval:
+        summary = self.tools[name].describe(args) if name in self.tools else \
+            f"{name.split('__', 1)[-1].replace('_', ' ')}: {json.dumps(args, ensure_ascii=False)[:160]}"
+        a = Approval(uuid.uuid4().hex[:12], run_id, channel, name, summary, risk,
+                     asyncio.get_running_loop().create_future())
+        self.approvals[a.id] = a
+        return a
+
+    async def _await_approval(self, a: Approval) -> bool:
+        try:
+            return await asyncio.wait_for(asyncio.shield(a.future), self._approval_timeout(a.channel))
+        except TimeoutError:  # APR-03: fails closed
+            return False
+        finally:
+            if not a.future.done():
+                a.future.set_result(False)
+            self.approvals.pop(a.id, None)
+
+    async def complete(self, prompt: str, max_tokens: int = 400) -> str:
+        """A one-off background-slot completion outside any session (summaries, compaction)."""
+        body = {"model": self.model, "max_tokens": max_tokens,
+                "messages": [{"role": "user", "content": prompt}]}
+        if self.cfg.llm.backend == "lmstudio":
+            body["reasoning_effort"] = "none"
+        else:
+            body.update({"id_slot": 1, "cache_prompt": False, "chat_template_kwargs": {"enable_thinking": False}})
+        out = []
+        async for ev in self.llm.stream_chat(body):
+            for choice in ev.get("choices", []):
+                out.append(choice.get("delta", {}).get("content") or "")
+        return THINK.sub("", "".join(out)).strip()
 
     async def one_line(self, instruction: str, channel: str = "voice", max_tokens: int = 48) -> str:
         """A single in-character line outside any conversation: not stored in history, background slot so
@@ -233,7 +712,11 @@ class Agent:
         return THINK.sub("", "".join(out)).strip()
 
     def prefill(self, session_id: str, partial_text: str, channel: str = "voice") -> None:
-        """SPEC-01/02: warm the slot with the exact prompt the real request will send; newest wins."""
+        """SPEC-01/02: warm the slot with the exact prompt the real request will send; newest wins.
+        Not on LM Studio: it doesn't abort a request when the client disconnects, so a prefill per interim
+        transcript queued up behind each other and the real reply waited seconds (or stalled) behind them."""
+        if self.cfg.llm.backend == "lmstudio":
+            return
         if self._prefill_task and not self._prefill_task.done():
             self._prefill_task.cancel()
         body = self.request(session_id, channel, partial_text)
@@ -248,18 +731,103 @@ class Agent:
         except Exception as e:
             logger.debug("prefill failed: {}", e)
 
+    def recent(self, session_id: str, n: int = 8, after: int = 0) -> list[tuple[int, str, str]]:
+        """The last `n` user/assistant messages (id, role, text), newer than id `after`: the speech-to-speech
+        testbed starts from them, and catches up on what the agent said in between."""
+        rows = self.db.execute("SELECT id, role, content FROM messages WHERE session_id=? AND id>? AND content != '' "
+                               "AND role IN ('user','assistant') ORDER BY id DESC LIMIT ?",
+                               (self._key(session_id), after, n)).fetchall()
+        return rows[::-1]
+
+    def note(self, session_id: str, role: str, text: str, channel: str = "voice") -> None:
+        """Adds a message to a session's history outside a run (a companion opener the user may answer)."""
+        key = self._key(session_id)
+        self._ensure_session(key, channel)
+        self.db.execute("INSERT INTO messages(session_id, role, content, ts, run_id) VALUES (?,?,?,?,?)",
+                        (key, role, text, time.time(), "note"))
+
     def new_session(self, session_id: str) -> None:
         """"New conversation" (AG-13): this persona's history starts over; persona and memory stay."""
-        self.db.execute("DELETE FROM messages WHERE session_id=?", (self._key(session_id),))
+        key = self._key(session_id)
+        self.db.execute("DELETE FROM messages WHERE session_id=?", (key,))
+        self.db.execute("DELETE FROM summaries WHERE session_id=?", (key,))
         self._system.clear()
+
+    def cleanup(self) -> int:
+        """AG-14: messages past `privacy.transcript_retention_days` are deleted and the database vacuumed."""
+        cutoff = time.time() - self.cfg.privacy.transcript_retention_days * 86400
+        n = self.db.execute("DELETE FROM messages WHERE ts < ?", (cutoff,)).rowcount
+        n += self.db.execute("DELETE FROM traces WHERE ts < ?", (cutoff,)).rowcount
+        if n:
+            self.db.execute("VACUUM")
+        return n
+
+    # --- traces (HAR-01) ----------------------------------------------------------------------------
+    def _trace(self, run_id: str, key: str, channel: str, user_text: str, reply: str, used: list, flags: set,
+               t0: float) -> None:
+        if channel in UNTRUSTED_CHANNELS:  # others' words never steer her own rules
+            return
+        if channel in SPOKEN_CHANNELS and len(reply.split()) > 70:
+            flags = flags | {"long"}
+        self.db.execute("INSERT OR REPLACE INTO traces(run_id, session_id, channel, ts, user_text, reply, tools, flags, ms)"
+                        " VALUES (?,?,?,?,?,?,?,?,?)", (run_id, key, channel, time.time(), user_text, reply,
+                                                       json.dumps(used), ",".join(sorted(flags)),
+                                                       round((time.perf_counter() - t0) * 1000)))
+        if bad := flags & PROBLEMS:  # one line with everything needed to look into it later
+            logger.warning("run {} ({}) went wrong: {} | asked: \"{}\" | said: \"{}\" | tools: {}", run_id[:6], channel,
+                           ",".join(sorted(bad)), user_text[:120], reply[:120] or "(nothing)",
+                           [f"{u.get('name')}:{'ok' if u.get('ok') else 'failed'}" for u in used] or "none")
+
+    def issues(self, hours: float = 24) -> dict[str, int]:
+        """How many of the owner's runs went wrong lately, by kind (Settings rail): nothing slips by unnoticed."""
+        out: dict[str, int] = {}
+        for (f,) in self.db.execute("SELECT flags FROM traces WHERE ts > ? AND flags != ''",
+                                    (time.time() - hours * 3600,)):
+            for flag in set(f.split(",")) & PROBLEMS:
+                out[flag] = out.get(flag, 0) + 1
+        return out
+
+    def _react(self, key: str, user_text: str) -> None:
+        """How the user answered the previous reply is the only verdict we get: a correction, or the same thing
+        asked again within two minutes, marks that reply as one that didn't land."""
+        row = self.db.execute("SELECT run_id, user_text, ts FROM traces WHERE session_id=? ORDER BY ts DESC LIMIT 1",
+                              (key,)).fetchone()
+        if not row or time.time() - row[2] > 600:
+            return
+        flag = ("corrected" if CORRECTION.search(user_text) else
+                "repeated" if time.time() - row[2] < 120 and difflib.SequenceMatcher(
+                    None, user_text.lower(), (row[1] or "").lower()).ratio() > 0.8 else "")
+        self.db.execute("UPDATE traces SET next_user=? WHERE run_id=?", (user_text[:300], row[0]))
+        if flag:
+            self.flag(row[0], flag)
+
+    def flag(self, run_id: str, flag: str) -> None:
+        self.db.execute("UPDATE traces SET flags = trim(flags || ',' || ?, ',') WHERE run_id=? AND "
+                        "instr(',' || flags || ',', ',' || ? || ',') = 0", (flag, run_id, flag))
+
+    def flag_last(self, session_id: str, flag: str) -> None:
+        """The newest trace of a session, e.g. "interrupted" when the user talked over the reply."""
+        row = self.db.execute("SELECT run_id FROM traces WHERE session_id=? ORDER BY ts DESC LIMIT 1",
+                              (self._key(session_id),)).fetchone()
+        if row:
+            self.flag(row[0], flag)
 
     def _ensure_session(self, key: str, channel: str) -> None:
         self.db.execute("INSERT OR IGNORE INTO sessions(id, channel, created, title) VALUES (?,?,?,?)",
                         (key, channel, time.time(), ""))
 
 
+def body_cap(cfg: Config, channel: str) -> int:
+    return cfg.agent.voice_max_tokens if channel in SPOKEN_CHANNELS else cfg.agent.max_tokens
+
+
+def day_key(prefix: str) -> str:
+    """AG-13: Telegram and Discord sessions roll over daily at 04:00 local time."""
+    return f"{prefix}:{time.strftime('%Y-%m-%d', time.localtime(time.time() - 4 * 3600))}"
+
+
 def _seed_data(cfg: Config) -> None:
-    """Rules, personas and the memory seed are copied to data/ on first run, then they're the user's (8.1)."""
+    """Rules, skills, personas and the memory seed are copied to data/ on first run, then they're the user's."""
     (DATA / "memory").mkdir(parents=True, exist_ok=True)
     (DATA / "rules").mkdir(exist_ok=True)
     for f in (PERSONA / "rules").glob("*.md"):  # per file, so rules for new channels reach existing installs
@@ -267,19 +835,24 @@ def _seed_data(cfg: Config) -> None:
             shutil.copy(f, DATA / "rules" / f.name)
     if not (DATA / "memory" / "USER.md").exists():
         shutil.copy(PERSONA / "USER.seed.md", DATA / "memory" / "USER.md")
+    skills.seed()
     persona_store.seed()
 
 
-def _log_tool(run_id: str, tool: str, ok: bool, ms: int) -> None:
+def _log(rec: dict) -> None:
     logs = ROOT / "logs"
     logs.mkdir(exist_ok=True)
     with open(logs / f"agent-{time.strftime('%Y-%m-%d')}.jsonl", "a", encoding="utf-8") as f:  # AG-04
-        f.write(json.dumps({"ts": time.time(), "run_id": run_id, "tool": tool, "ok": ok, "ms": ms}) + "\n")
+        f.write(json.dumps({"ts": time.time(), **rec}, ensure_ascii=False) + "\n")
+
+
+def _log_tool(run_id: str, tool: str, ok: bool, ms: int) -> None:
+    _log({"run_id": run_id, "tool": tool, "ok": ok, "ms": ms})
+
+
+def _log_approval(run_id: str, a: Approval, yes: bool) -> None:
+    _log({"run_id": run_id, "approval": a.tool, "summary": a.summary, "channel": a.channel, "approved": yes})
 
 
 def _log_run(run_id: str, session_id: str, channel: str, usage: dict) -> None:
-    logs = ROOT / "logs"
-    logs.mkdir(exist_ok=True)
-    with open(logs / f"agent-{time.strftime('%Y-%m-%d')}.jsonl", "a", encoding="utf-8") as f:  # AG-04
-        f.write(json.dumps({"ts": time.time(), "run_id": run_id, "session": session_id,
-                            "channel": channel, **usage}) + "\n")
+    _log({"run_id": run_id, "session": session_id, "channel": channel, **usage})

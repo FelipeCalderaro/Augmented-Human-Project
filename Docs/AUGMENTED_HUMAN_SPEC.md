@@ -837,6 +837,43 @@ Two windows in `ah-ui`. The **avatar window** renders Ayre and hosts the WebRTC 
 
 **v3: 2D mesh (R&D, Phase 7).** Pipeline to test: `see-through` splits one anime illustration into up to 23 inpainted layers with drawing order and exports a layered PSD (needs 12–16 GB VRAM, 8–10 GB quantized; Apache 2.0; it does not rig). `mesh-avatar-studio` turns one front-facing transparent PNG into an animated 2D mesh avatar (blink, talk, head turn, breathing, hair) with a coding-agent-built first rig and a local WebGL editor (Node.js 22.17+, MIT). The pairing is untested. The asset build runs offline with the LLM unloaded (it doesn't fit next to the Desk model). Go/no-go: renders in WebView2 at 30 fps within the AVT-04 budget, accepts AVT-03 calls for lip sync and emotion, and Felipe likes how it looks. Finished packages go in `models\avatars\mesh2d\` and are selected in the Avatar tab.
 
+### 6.22 Aliveness
+
+What makes a companion feel present rather than reactive: she remembers without being told, follows up on what was left open, keeps a mood that carries across conversations, notices the context she's in, and has a rhythm to her day. Research basis (Oct 2026):
+
+- Generative Agents (Park et al., 2023): periodic reflection over raw conversation.
+- MemGPT/Letta and mem0: write memory in the background, not only on request.
+- MemUse (arXiv 2608.24189) and PM-Bench (2607.12385): prospective memory and proactive recall are the gap in long-lived agents.
+- Inner Thoughts (CHI '25, arXiv 2501.00383) and DiscussLLM (2508.18167): deciding when to speak.
+- Sentipolis (2601.18027), explicit affective dynamics (2601.16087) and Dynamic Persona Coherence (ACL 2026): mood held outside the model, slow-changing, separate from fixed identity.
+- Cross-temporal emotional modeling (2605.15812): tone set by mood plus real-world context such as time and day.
+
+| ID | Requirement |
+|---|---|
+| ALV-01 | **Reflection.** When an owner conversation (voice, text, Telegram) has been quiet for 10 minutes, one background completion reads what was said since the last reflection. It returns new lasting facts, open loops and a mood line as JSON. Facts go through `memory_add`, so AG-16's secret filter and dedup apply. Untrusted channels (Discord, webhook) and background runs are never reflected on. |
+| ALV-02 | **Open loops.** Things to follow up are kept in `data/memory/LOOPS.md`, which the user can edit: `- (YYYY-MM-DD) ask how the interview went`, where the date is when it becomes due. The loops are part of the memory snapshot, and the model can add and close them with the memory tools. |
+| ALV-03 | **Follow-ups.** The companion loop prefers a due loop over a random opener and skips the chance roll for it. A loop raised once is removed. |
+| ALV-04 | **Mood.** Reflection writes one line to `data/memory/MOOD.md` describing how she feels and why. The prompt carries it under "How you feel right now" while it is under 12 hours old. Mood shades tone; it never overrides SOUL.md. (Avatar idle expression from mood: later.) |
+| ALV-05 | **Specific return greetings.** The welcome-back line knows how long it has been since the last conversation and the day and time. |
+| ALV-06 | **Daily rhythm.** `morning-brief` (weekdays 08:30) and `daily-wrapup` (daily 21:00) are seeded as scheduled jobs on first run, like memory-tidy. The user can cancel them with `cancel_job`. |
+| ALV-07 | **Game detection (implements SUP-05).** Every 10 s: a full-screen Direct3D app reported by `SHQueryUserNotificationState`, or a foreground exe in `games.exe_allowlist`, in any Steam/Epic/Xbox library folder or under `games.library_paths`, switches the profile to `game`. It returns to `desk` after `games.hysteresis_s` without a signal. The game's name (`get_presence` → `game`) is read offline: Steam's `appmanifest_*.acf` in the exe's library, then Epic's launcher manifests, then the window title. Discord identifies games by matching process names against its public detectable-applications list; that list is the upgrade path for games from other stores. NVML VRAM trigger: later. |
+| ALV-09 | **Phone location** (`agent/phone.py`). Telegram locations (live location too) and `POST /phone` (webhook token: Home Assistant, iOS Shortcuts, Tasker) write one state: place, coordinates, battery, charging, activity, Wi-Fi, bounded and typed. Older than `phone.stale_minutes` counts as unknown. `notify` away from the PC sends a voice note while driving, sends low urgency silently, and also speaks urgent news at the desk when the phone is home. |
+| ALV-08 | **Later.** Cross-channel "today so far" digest. Backchannels ("mm-hm") during long user turns. Natural resume after barge-in ("as I was saying"). Opt-in active-app awareness. Mood driving the VRM idle expression. A life of her own (things she "did" between conversations). |
+
+---
+
+### 6.23 Self-tuning harness
+
+After Harness² (Xu et al., 2026, arXiv 2610.14224, google-research/harness2): the model stays fixed and the system around it improves, through task-level Propose–Probe–Compose and a persistent improvement memory. Here the "task" is one day of conversations, and the user approves every change.
+
+| ID | Requirement |
+|---|---|
+| HAR-01 | **Traces.** Every owner-channel run (never Discord or webhooks) leaves a trace: request, reply, tools with outcome (and the first 200 characters of a failure), latency and flags. Flags: `claimed` (AG-05 fired), `max_steps`, `tool_failed`, `error`, `long` (spoken, over 70 words), `interrupted` (barge-in), `stopped` (stop word), plus the user's verdict from their next turn: `corrected` (starts with "no,", "I meant"…) or `repeated` (the same request again within 2 minutes). Discarded preemptive runs leave none. Traces follow transcript retention. |
+| HAR-02 | **Propose–Probe–Compose**, nightly at `harness.hour`, never while gaming or talking. Per channel with at least two flagged traces: `harness.candidates` edits to the "## Learned" section of `data/rules/<channel>.md`, each from a different angle (parallel recursion). Probing replays the same requests with today's rules and with each candidate; nothing executes, only the reply text and the tool calls are compared. A candidate counts when it wins at least half the replays in a position-shuffled pairwise judgement, loses fewer, and does no worse on the cheap checks (claims without a tool, length for speech). The winners' edits are composed into one proposal. SOUL.md is never edited. |
+| HAR-03 | **The user decides.** Proposals wait in `data/harness/proposals/`. She mentions them (low-urgency notify); Settings → Self-tuning or her `harness_decide` tool accepts or rejects. Deciding and rolling back are offered only on voice, text and Telegram, never to a background run. Each accepted change keeps the previous rules file (`data/harness/versions/`); `harness_rollback` restores it. |
+| HAR-04 | **Improvement memory.** Every verdict (lost the probe, accepted, rejected, rolled back) goes to `history.jsonl`, which the proposer reads so it doesn't repeat rejected ideas. Tools failing two or more times in a day become up to three lessons in `LESSONS.md`, which reaches the background prompt only (the voice prompt stays small). |
+| HAR-05 | **Subagents and skills.** `delegate` takes a role (researcher, planner, writer) that states its focus up front. `skill_save` keeps a procedure that worked as a new skill (`origin: learned`); it never overwrites the user's or bundled skills. Scripts (Harness²'s eighth component) wait for a sandboxed code tool. |
+
 ---
 
 ## 7. Protocols between UI and core

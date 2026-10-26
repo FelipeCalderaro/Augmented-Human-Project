@@ -122,9 +122,11 @@ async def tts(args) -> None:
 
 
 UTTERANCES = [("en-US", "am_adam", "Hi {name}, how are you doing today?"),
-              ("en-US", "am_adam", "What is the capital of France?"),
+              ("en-US", "am_adam", "What is the capital of France?"),  # inside the conversation window
               ("pt-BR", "pm_alex", "{name}, me conta uma curiosidade rápida."),
-              ("en-US", "am_adam", "Thanks. That's all for now.")]
+              ("en-US", "am_adam", "Thanks. That's all for now."),
+              # After the window closes, speech without her name must get no reply (6.7).
+              ("en-US", "am_adam", "WAIT_WINDOW The game starts at eight tonight, don't forget the snacks.")]
 
 
 async def loop(args) -> None:
@@ -189,6 +191,11 @@ async def loop(args) -> None:
     results = []
     for lang, kvoice, text in UTTERANCES:
         text = text.format(name=persona.name)
+        if text.startswith("WAIT_WINDOW "):
+            text = text.removeprefix("WAIT_WINDOW ")
+            print(f"  (waiting {cfg.addressing.window_s_desk + 2} s for the conversation window to close)")
+            for _ in range(cfg.addressing.window_s_desk + 2):
+                await play(np.zeros(24000, np.float32))
         audio = voice.kokoro.create(text, voice=kvoice, lang=voice.LANG_CODES[lang[:2]])[0]
         while not heard.empty():
             heard.get_nowait()
@@ -217,7 +224,9 @@ async def loop(args) -> None:
                 except asyncio.TimeoutError:
                     pass
         finally:
-            feeder.cancel()
+            feeder.cancel()  # let the cancelled capture settle: the next capture_frame failed with InvalidState
+            await asyncio.gather(feeder, return_exceptions=True)
+            await asyncio.sleep(0.1)
         ms = round((first - t_end) * 1000) if first else None
         results.append(ms)
         print(f"  {ms if ms is not None else 'no reply':>8} ms  {text}   ({frames} frames, peak rms {peak:.3f})")

@@ -34,17 +34,48 @@ export function Panel({ title, index, meta, actions, children }:
   );
 }
 
-type FieldProps = InputHTMLAttributes<HTMLInputElement> & { label?: string; hint?: string; error?: string; prefix?: string; mono?: boolean };
-export function Field({ label, hint, error, prefix, mono, className = "", ...rest }: FieldProps) {
+type FieldProps = InputHTMLAttributes<HTMLInputElement> & { label?: string; hint?: string; error?: string; prefix?: string; suffix?: string; mono?: boolean };
+export function Field({ label, hint, error, prefix, suffix, mono, className = "", ...rest }: FieldProps) {
   return (
     <label className={`iw-field ${error ? "iw-field--error" : ""} ${className}`}>
       {label && <span className="iw-eyebrow">{label}</span>}
       <span className="iw-field__box">
         {prefix && <span className="iw-field__prefix">{prefix}</span>}
         <input className={`iw-field__input ${mono ? "iw-field__input--mono" : ""}`} {...rest} />
+        {suffix && <span className="iw-field__prefix iw-field__suffix">{suffix}</span>}
       </span>
       {(error || hint) && <span className="iw-field__hint">{error ?? hint}</span>}
     </label>
+  );
+}
+
+/** Native <select> (keyboard, screen readers and type-to-find for free) in the field box, with a chevron. */
+export function Select({ label, value, onChange, options, hint, ariaLabel }: {
+  label?: string; value: string; onChange: (v: string) => void; options: [string, string][]; hint?: string; ariaLabel?: string;
+}) {
+  const known = options.some(([v]) => v === value);
+  return (
+    <label className="iw-field">
+      {label && <span className="iw-eyebrow">{label}</span>}
+      <span className="iw-field__box iw-select-box">
+        <select className="iw-field__input iw-select" value={value} aria-label={ariaLabel ?? label}
+          onChange={(e) => onChange(e.target.value)}>
+          {!known && <option value={value}>{value || "—"}</option>}
+          {options.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+        </select>
+      </span>
+      {hint && <span className="iw-field__hint">{hint}</span>}
+    </label>
+  );
+}
+
+/** On/off, as a switch: one control, its state readable at a glance and by screen readers. */
+export function Switch({ checked, onChange, label }: { checked: boolean; onChange: (v: boolean) => void; label: string }) {
+  return (
+    <button type="button" role="switch" aria-checked={checked} aria-label={label} className="iw-switch" onClick={() => onChange(!checked)}>
+      <span className="iw-switch__track"><span className="iw-switch__knob" /></span>
+      <span className="iw-switch__text">{checked ? "On" : "Off"}</span>
+    </button>
   );
 }
 

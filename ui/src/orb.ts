@@ -3,10 +3,16 @@
 // scaled by the canvas transform, so the dots stay crisp at avatar size. Implements AVT-03.
 import { MODE_FRAMES, paintFrame, resolvePreset, type OrbState } from "thinking-orbs/engine";
 
-export type AgentState = "idle" | "listening" | "thinking" | "speaking" | "working" | "approval" | "muted" | "error";
+export type AgentState = "idle" | "listening" | "thinking" | "speaking" | "working" | "approval" | "muted" | "error"
+  | "discord" | "away" | "gaming" | "quiet";
+export const ORB_ANIMATIONS: OrbState[] = ["breathing", "listening", "weaving", "composing", "working", "shaping",
+  "solving", "searching", "connecting"];
+/** avatar.orb in config: per state, any of these; color "" (or missing) = the persona's color. */
+export type OrbLook = { animation?: OrbState; speed?: number; color?: string; opacity?: number };
 
 export interface AvatarRenderer {
   setState(state: AgentState): void;
+  configure(overrides: Record<string, OrbLook>): void;
   setLevel(rms: number): void;
   setViseme(viseme: string, weight: number): void;
   setEmotion(name: string, intensity: number): void;
@@ -21,8 +27,12 @@ const AMBER: RGB = { r: 255, g: 176, b: 32 };
 const MUTED: RGB = { r: 140, g: 136, b: 130 };
 const ERROR: RGB = { r: 255, g: 40, b: 40 };
 
-// The agent's states (6.8) -> orb animation, speed, and whether it wears the persona's color.
-const LOOK: Record<AgentState, { orb: OrbState; speed: number; tint?: RGB; alpha: number }> = {
+const DISCORD: RGB = { r: 88, g: 101, b: 242 };
+
+type Look = { orb: OrbState; speed: number; tint?: RGB; alpha: number };
+// The agent's states (6.8) -> orb animation, speed, and whether it wears the persona's color. The last four are
+// kinds of idle the backend reports (session._resting_state) or the Discord call. Overridable: avatar.orb.
+export const DEFAULT_LOOK: Record<AgentState, Look> = {
   idle: { orb: "breathing", speed: 0.6, alpha: 0.85 },
   listening: { orb: "listening", speed: 1, alpha: 1 },
   thinking: { orb: "weaving", speed: 1, alpha: 1 },
@@ -31,7 +41,28 @@ const LOOK: Record<AgentState, { orb: OrbState; speed: number; tint?: RGB; alpha
   approval: { orb: "shaping", speed: 0.8, tint: AMBER, alpha: 1 },
   muted: { orb: "breathing", speed: 0.25, tint: MUTED, alpha: 0.45 },
   error: { orb: "solving", speed: 1.6, tint: ERROR, alpha: 1 },
+  discord: { orb: "connecting", speed: 0.7, tint: DISCORD, alpha: 0.9 },
+  away: { orb: "breathing", speed: 0.35, alpha: 0.55 },
+  gaming: { orb: "breathing", speed: 0.3, alpha: 0.35 },
+  quiet: { orb: "breathing", speed: 0.15, alpha: 0.3 },
 };
+let LOOK: Record<AgentState, Look> = { ...DEFAULT_LOOK };
+
+/** Defaults with the user's overrides on top; a bad value is ignored, never fatal. */
+export function mergeLooks(overrides: Record<string, OrbLook>): Record<AgentState, Look> {
+  const out = { ...DEFAULT_LOOK };
+  for (const [state, o] of Object.entries(overrides ?? {})) {
+    const d = out[state as AgentState];
+    if (!d || !o) continue;
+    out[state as AgentState] = {
+      orb: o.animation && ORB_ANIMATIONS.includes(o.animation) ? o.animation : d.orb,
+      speed: typeof o.speed === "number" && o.speed >= 0 ? o.speed : d.speed,
+      alpha: typeof o.opacity === "number" ? Math.min(1, Math.max(0.05, o.opacity)) : d.alpha,
+      tint: o.color === "" ? undefined : o.color && /^#[0-9a-f]{6}$/i.test(o.color) ? hexToRgb(o.color) : d.tint,
+    };
+  }
+  return out;
+}
 // Emotion tags (6.11) nudge the persona's color: [hue degrees, lightness points].
 const EMOTION_NUDGE: Record<string, [number, number]> = {
   warm: [6, 4], happy: [10, 8], amused: [12, 6], curious: [-8, 4], concerned: [-14, -4],
@@ -107,7 +138,8 @@ export function createOrb(canvas: HTMLCanvasElement, onCaption: (t?: string) => 
     emotion = nudge(base, dh, dl);
   };
   return {
-    setState: (s) => { state = s; },
+    setState: (s) => { state = LOOK[s] ? s : "idle"; },
+    configure: (overrides) => { LOOK = mergeLooks(overrides); },
     setLevel: (rms) => { level = Math.min(1, rms * 3); },
     setViseme: () => {}, // no mouth on the orb; VRM uses visemes (6.21 v2)
     setEmotion: (name) => { emotionName = name; applyEmotion(); },
