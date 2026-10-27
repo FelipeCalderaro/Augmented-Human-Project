@@ -23,6 +23,21 @@ from ah.config import DATA
 PAUSE = DATA / "autonomy.json"
 ANSWER_WINDOW_S = 15 * 60
 URGENT_MIN = 15  # a calendar event this close goes through cooldown and the game profile
+def spoken(text: str) -> str:
+    """The model's answer → "DO: task", the words to say, or "" (nothing). Only a DO: or SAY: answer counts: Mistral
+    answered with its deliberation ("The user has already been reminded ... it would be noise to ...") and that was
+    read out loud at the PC."""
+    t = text.strip().strip('"').strip()
+    head = t[:4].upper()
+    if head.startswith("DO:"):
+        return "DO: " + t[3:].strip()
+    if head.startswith("SAY:"):
+        return t[4:].strip().strip('"')
+    if t and not t.upper().startswith("NONE"):
+        logger.info("initiative: answer without DO:/SAY: taken as nothing: {}", t[:160])
+    return ""
+
+
 SPOKE = "said != '' AND said NOT LIKE 'DO:%'"  # it interrupted them; DO: is background work (its own daily cap)
 
 
@@ -123,8 +138,9 @@ class Initiative:
                 self.mentioned.add(key)
         for m in getattr(core, "mail", None) or []:
             if (key := f"mail:{m['id']}") not in self.mentioned:
-                out.append(("email", f"new email from {m['from']}: {m['subject']} (unless it's a newsletter or promo, "
-                                     "DO: read it and pull out what they need to know or do)"))
+                out.append(("email", f"new email from {m['from']}: {m['subject']} (id {m['id']}; unless it's a "
+                                     "newsletter, promo or routine notice, DO: read_email it and pull out what they "
+                                     "need to know or do)"))
                 self.mentioned.add(key)
         for ts, ep in getattr(core, "new_episodes", None) or []:
             if (key := f"ep:{ep}") not in self.mentioned:
@@ -321,15 +337,17 @@ class Initiative:
             f"You're deciding on your own what to do about what just happened, for {user}. What's going on: "
             f"{context.now_block(core, now)}\n{goals or 'No goals written down yet.'}\nWhat just happened: "
             f"{happened}.\nChoose one:\n- If you can do useful work on it for them first (read the email and pull out "
-            f"what matters, look something up, compare options, prepare a draft, move one of their goals a step), "
+            f"what matters, look something up, compare options, prepare a draft, move one of their goals a step, "
+            f"or, when what would help needs a capability you don't have, build it with build_capability, which "
+            f"asks them first), "
             f"write DO: then the task, self-contained. You'll do it in the background and tell them the result; "
             f"anything that changes things for them still asks first.\n- If it's simply worth bringing up now (a "
-            f"heads-up, a reminder, a caring word), write the one or two sentences you'd say, in character.\n"
-            f"- If it would just be noise, write exactly: NONE",
+            f"heads-up, a reminder, a caring word), write SAY: then the one or two sentences you'd say, in "
+            f"character, to them.\n- If it would just be noise, write exactly: NONE\nAnswer with only one of those "
+            f"three; no reasoning.",
             channel="background", max_tokens=120)
-        text = text.strip().strip('"')
+        said = spoken(text)
         kinds = ",".join(sorted({k for k, _ in found}))
-        said = "" if not text or text.upper().startswith("NONE") else text
         task = said[3:].strip() if said.upper().startswith("DO:") else ""
         if task and self._today(now, "said LIKE 'DO:%'") >= core.cfg.autonomy.daily_max:
             logger.info("initiative: enough background work today; not starting: {}", task)
@@ -339,6 +357,9 @@ class Initiative:
         core.agent.db.execute("INSERT INTO initiatives(ts, trigger, said, outcome) VALUES (?,?,?,?)",
                               (now, f"{kinds}: {happened}"[:300], said,
                                "delegated" if task else None if said else "none"))
+        for kind, what in found:  # raised once is enough (ALV-03), or judged noise: either way it's dealt with.
+            if kind == "followup":  # It came back every day until it expired, and again after every restart.
+                memory.drop_loop(what.removeprefix("a follow-up is due: "))
         if not said:
             logger.info("initiative: nothing worth saying about: {}", happened)
             flow.emit("agent", "initiative", "not worth saying")

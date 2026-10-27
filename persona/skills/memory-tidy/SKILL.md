@@ -1,9 +1,8 @@
 ---
 name: memory-tidy
-description: Weekly memory review: facts, follow-ups and goals; propose merges and deletions, apply only what the user approves.
+description: Weekly memory review: tidy facts, follow-ups and goals, then tell the user what changed.
 ---
 
-1. memory_read both (user, memory, loops and goals). list_jobs for what's already scheduled.
-2. Find duplicates, facts that contradict each other, things that are clearly out of date, and anything that looks like a secret. In loops: follow-ups already done, already scheduled as a job, or about something that's over. In goals: goals that look finished or abandoned, and next steps that already happened.
-3. Send the user a short numbered list of proposed changes with notify and ask which to apply. Change nothing yet.
-4. When they answer, apply only those with memory_replace.
+1. Call tidy_memory. It deletes repeats, stale facts, finished goals and done follow-ups (with a backup).
+2. memory_read goals. If a goal's next step looks already done or out of date, fix that line with memory_replace.
+3. Notify the user (low urgency) in two or three lines: what was removed or updated, and that the backups are in the memory folder. If nothing changed, notify nothing.

@@ -24,7 +24,9 @@ remembers. Today is {today}. Return only JSON:
  "goals": ["..."],
  "mood": "..."}}
 facts: only new things worth knowing months from now (who {user} is, people, preferences, plans, decisions). \
-Not small talk, not what's already remembered, never passwords or secrets. Usually zero to three.
+Not small talk, not what's already remembered (even in other words), never passwords or secrets. Nothing that's \
+only true today or for a moment: today's schedule, where {user} is right now, what they're doing or about to do \
+("going to bed", "at home"); a time-bound thing worth raising later is a loop. Usually zero to three.
 loops: things {name} should follow up on later (an exam, a trip, something {user} was worried about, a promise \
 {name} made), with the date to bring it up: today or later. Not for things already scheduled, already done, or \
 already over (a birthday that was yesterday is not a follow-up). Usually zero or one.

@@ -16,6 +16,7 @@ import asyncio
 import collections
 import contextlib
 import hashlib
+import re
 import time
 
 import numpy as np
@@ -29,7 +30,11 @@ from ah.speech import notes
 SESSION = DATA / "userbot"
 RATE = 48000  # the call's audio both ways: 48 kHz mono s16le
 FRAME = RATE // 100  # 10 ms, what ntgcalls takes per send_frame
+ASK_S = 45  # quiet this long: it asks whether the call is still needed
 IDLE_HANG_UP_S = 120  # nobody said anything for this long: hang up
+# They ended it themselves: no need to ask before hanging up.
+BYE = re.compile(r"\b(bye|goodbye|that'?s all|that'?s it|hang up|see you|talk later|nothing else|tchau|até mais|"
+                 r"pode desligar|desliga|só isso|valeu)\b", re.I)
 ECHO_TAIL_S = 0.4  # after it speaks, its own voice still comes back over the network for a moment
 
 
@@ -126,6 +131,8 @@ class Userbot:
         self.pending: dict | None = None  # an approval asked out loud in the call, answered by voice
         self.asked: dict | None = None  # an approval asked in the DM, answered by a "yes" / "no" message
         self.hang_up_after = False  # end_call: hang up once the goodbye has been said
+        self.confirm_hangup = False  # it asked "shall I hang up?": their yes ends the call, their no keeps it
+        self.last_text = ""  # what they said last in the call (a goodbye lets end_call hang up without asking)
         self.ring: collections.deque = collections.deque(maxlen=100)  # the last 1 s heard while it spoke
         self.barge_ms, self.barged, self.from_barge = 0, False, False
         self.barge_level = 3 * self.turns.threshold  # louder than plain speech: the phone's echo cancelling isn't perfect
@@ -322,6 +329,13 @@ class Userbot:
         logger.info("Telegram userbot: sent the owner a report ({}{})", "PDF" if pdf else "text", ", voice note" if voice else "")
         return True
 
+    async def send_video(self, path: str, caption: str) -> bool:
+        """An animation (agent/animate.py), playable in the chat."""
+        if not (self.ready() and self.owner):
+            return False
+        await self.tg.send_file(self.owner, path, caption=caption[:1024], supports_streaming=True)
+        return True
+
     async def _send_voice(self, chat, text: str) -> None:
         ogg = await notes.synthesize(self.core, text)
         ogg.name = "reply.ogg"
@@ -450,15 +464,25 @@ class Userbot:
             await asyncio.sleep(30)
 
     async def _idle_hang_up(self) -> None:
+        """Quiet for ASK_S: is the call still needed? Their yes hangs up (_heard). Nothing at all for IDLE_HANG_UP_S:
+        it says so and hangs up."""
         while self.in_call:
             await asyncio.sleep(5)
-            if not self.speaking and time.monotonic() - self.heard_at > IDLE_HANG_UP_S:
+            if self.speaking or self.reply_lock.locked():
+                continue
+            quiet = time.monotonic() - self.heard_at
+            if quiet > IDLE_HANG_UP_S:
                 logger.info("Telegram call: nothing said for {} s; hanging up", IDLE_HANG_UP_S)
+                await self.say("I haven't heard anything for a while, so I'll hang up. Call me if you need me.")
                 await self.hang_up()
+            elif quiet > ASK_S and not self.confirm_hangup and not self.pending:
+                logger.info("Telegram call: quiet for {} s; asking whether it's still needed", ASK_S)
+                self.confirm_hangup = True
+                await self.say("Are we done? Shall I hang up?")
 
     async def hang_up(self) -> None:
         self._log_audio("hanging up")
-        self.in_call, self.hang_up_after, self.pending = False, False, None
+        self.in_call, self.hang_up_after, self.pending, self.confirm_hangup = False, False, None, False
         with contextlib.suppress(Exception):
             await self.calls.leave_call(self.owner)
 
@@ -503,8 +527,20 @@ class Userbot:
         flow.emit("call", "ch:voice", f"heard {pcm.size / RATE:.1f} s, ASR {time.monotonic() - t0:.2f} s", ok=bool(text))
         logger.debug("Telegram call ASR: {!r}", text)  # ADDR-04: what's said is only logged when debugging
         from_barge, self.from_barge = self.from_barge, False
+        from ah.voice.addressing import ALWAYS, approval_answer
+
+        if text:
+            self.last_text = text
+        if text and self.confirm_hangup:  # it asked "shall I hang up?"
+            self.confirm_hangup = False
+            # A short answer only: "no, wait, what about tomorrow?" is a new question, answered below.
+            if len(text.split()) <= 4 and (yes := approval_answer(text)) is not None:
+                logger.info("Telegram call: {} to hanging up", "yes" if yes else "no")
+                await self.say("Okay. Bye." if yes else "Okay, I'm here.")
+                if yes:
+                    await self.hang_up()
+                return
         if text and self.pending:  # it asked for a go-ahead in the call: this answers it
-            from ah.voice.addressing import ALWAYS, approval_answer
 
             if (yes := approval_answer(text)) is not None:
                 pend, self.pending, self.asked = self.pending, None, None  # the DM's copy is answered too
@@ -579,9 +615,14 @@ class Userbot:
             await self.hang_up()
 
     def end_call(self) -> str:
-        """end_call: hangs up after the reply in progress (its goodbye) has been spoken."""
+        """end_call: hangs up after the reply in progress (its goodbye) has been spoken, if they said goodbye;
+        otherwise only with their yes."""
         if not self.in_call:
             return ""
+        if not BYE.search(self.last_text):
+            self.confirm_hangup = True
+            return ("Not hung up yet: they didn't say goodbye. Ask them in this reply whether to hang up (\"Shall I "
+                    "hang up?\"); their yes ends the call.")
         self.hang_up_after = True
         if not self.reply_lock.locked():  # nothing being said: now
             asyncio.ensure_future(self.hang_up())

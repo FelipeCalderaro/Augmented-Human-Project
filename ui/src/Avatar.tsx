@@ -75,6 +75,9 @@ function AgentView() {
   const sphere = useRef<AvatarRenderer | null>(null);
   const [caption, setCaption] = useState<string | undefined>();
   const [muted, setMuted] = useState(false);
+  // Tray → Show / hide avatar veils the window instead of hiding it: a hidden WebView2 stopped sending the mic,
+  // and this window is the only one in the voice room. Transparent and click-through (set by the shell), still live.
+  const [veiled, setVeiled] = useState(false);
   const { agent, audioTrack, state: lkState } = useVoiceAssistant();
   const { attributes } = useParticipantAttributes({ participant: agent });
   const { microphoneTrack } = useLocalParticipant();
@@ -154,12 +157,17 @@ function AgentView() {
         else if (payload.action === "stop") rpc("ah.control", "stop");
         else if (payload.action === "new_conversation") rpc("ah.control", "new_conversation");
         else if (payload.action === "ptt") rpc("ah.ptt", { down: payload.down });
-      }).then((u) => (un = u)));
+        else if (payload.action === "veil") setVeiled(!!payload.down);
+      }).then((u) => {
+        un = u;
+        // The veil may have been set before this listened (Show the avatar at start: off): ask for it.
+        import("@tauri-apps/api/core").then(({ invoke }) => invoke<boolean>("avatar_veiled").then(setVeiled, () => {}));
+      }));
     return () => un?.();
   }, [agent, muted]);
 
   return (
-    <div className="avatar iw-root"
+    <div className="avatar iw-root" style={veiled ? { opacity: 0 } : undefined}
       onMouseMove={(e) => sphere.current?.lookAt((e.clientX / innerWidth) * 2 - 1, (e.clientY / innerHeight) * 2 - 1)}>
       {/* A canvas can't switch from a 2D to a WebGL context: a new element per renderer. */}
       <canvas key={model ? "vrm" : "orb"} ref={canvas} className="sphere" {...dragOrClick(() => rpc("ah.click", {}))} />

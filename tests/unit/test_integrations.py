@@ -271,7 +271,7 @@ def test_approval_answered_by_voice_and_end_call_after_goodbye(tmp_path, monkeyp
     monkeypatch.setattr(ub, "hang_up", hang_up)
     ub.in_call = False
     assert ub.end_call() == ""  # not in a call
-    ub.in_call = True
+    ub.in_call, ub.last_text = True, "Thanks, bye."  # they said goodbye: no need to ask first
 
     async def go():
         async with ub.reply_lock:  # a reply (the goodbye) is being spoken: wait for it
@@ -392,8 +392,9 @@ def test_steam_friends_and_wishlist_sales(monkeypatch):
         if "GetFriendList" in url:
             return {"friendslist": {"friends": [{"steamid": "1"}, {"steamid": "2"}]}}
         if "GetPlayerSummaries" in url:
-            return {"response": {"players": [{"personaname": "Ana", "personastate": 1, "gameextrainfo": "Elden Ring"},
-                                             {"personaname": "Bo", "personastate": 0}]}}
+            return {"response": {"players": [{"steamid": "1", "personaname": "Ana", "personastate": 1,
+                                              "gameextrainfo": "Elden Ring"},
+                                             {"steamid": "2", "personaname": "Bo", "personastate": 0, "lastlogoff": 5}]}}
         if "GetWishlist" in url:
             return {"response": {"items": [{"appid": 10}, {"appid": 20}, {"appid": 30}]}}
         if p.get("filters") == "price_overview":
@@ -404,7 +405,9 @@ def test_steam_friends_and_wishlist_sales(monkeypatch):
 
     monkeypatch.setattr(steam, "_get", get)
     me = "76561197960435530"
-    assert asyncio.run(steam.friends(me)) == [{"name": "Ana", "game": "Elden Ring"}]
+    assert asyncio.run(steam.friends(me)) == [
+        {"id": "1", "name": "Ana", "game": "Elden Ring", "state": "online", "last_seen": 0}]
+    assert [f["state"] for f in asyncio.run(steam.friends(me, everyone=True))] == ["online", "offline"]
     assert asyncio.run(steam.wishlist_sales(me, "br")) == [
         {"appid": 10, "discount": 50, "price": "R$ 10", "name": "Hades"}]
 

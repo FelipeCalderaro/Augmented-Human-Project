@@ -111,6 +111,12 @@ class Agent(BaseModel):
     approval_timeout_s_voice: int = 20
     approval_timeout_min_telegram: int = 30
     game_background: str = "queue"
+    # Conversation history (since the last summary) allowed before it's compacted: past it, older turns become a
+    # summary and only the last `keep_recent` messages stay word for word (0: only the summary). Tokens, estimated
+    # at 4 characters each.
+    voice_history_tokens: int = 2500
+    text_history_tokens: int = 8000
+    keep_recent: int = 0
 
 
 class Llm(BaseModel):
@@ -118,13 +124,17 @@ class Llm(BaseModel):
     url: str = "http://127.0.0.1:8080"  # llama-server router
     lmstudio_url: str = "http://127.0.0.1:1234"  # LM Studio's default port; token: LMSTUDIO_API_KEY in .env
     primary_model: str = "gemma-4-12b-it-qat-q4_0"  # llama backend: preset id from models\llm
+    game_model: str = ""  # while a game holds the GPU (profile "game"): a lighter model; empty keeps the desk one
+    models_dir: str = ""  # where language models live and download to (another SSD, say); empty: models_root\llm
     lmstudio_model: str = "google/gemma-4-12b"  # lmstudio backend: LM Studio model key
     # lmstudio backend, spoken replies only: a smaller model answers sooner (empty: lmstudio_model), and a tiny
     # draft model of the same family speeds generation by speculative decoding (empty: off).
     voice_model: str = ""
     draft_model: str = ""
     worker_model: str = ""
-    primary_ctx: int = 24576
+    # Shared by the slots (kv-unified): each keeps a ~18k-token cached prompt (system + tools + persona + history).
+    # At 24k two of them couldn't both stay, and every turn pushed the other one's cache out.
+    primary_ctx: int = 49152
     worker_ctx: int = 32768
     kv_cache: str = "q8_0"
     # The model is fully on the GPU, so CPU threads only feed it. llama.cpp's defaults (every core, busy-wait
@@ -354,6 +364,10 @@ class Hub(BaseModel):
 
 class Avatar(BaseModel):
     kind: str = "sphere"  # sphere (the orb) | vrm (6.21 v2)
+    # The window the app opens with: avatar (the floating orb) | console. With the console, the avatar still runs,
+    # veiled (transparent, click-through): it's the one in the voice room, holding the mic.
+    start_window: str = "avatar"
+    show_at_start: bool = True  # False: the avatar starts hidden (veiled, still listening); the tray shows it
     active: str = ""  # vrm: a file in models\avatars; empty = the first one there
     hide_in_game: bool = True
     captions: bool = False
@@ -424,6 +438,10 @@ class Config(BaseModel):
     @property
     def models_root(self) -> Path:
         return Path(os.path.expandvars(self.paths.models_root))
+
+    @property
+    def llm_dir(self) -> Path:
+        return Path(os.path.expandvars(self.llm.models_dir)) if self.llm.models_dir else self.models_root / "llm"
 
 
 ENV_PATH = ROOT / ".env"

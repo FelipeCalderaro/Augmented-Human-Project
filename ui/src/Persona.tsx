@@ -5,7 +5,7 @@ import { Button, Field, Panel, Select, Table, Tag, type Tone } from "./ds";
 
 type PersonaT = {
   id: string; name: string; description: string; voice: string; pocket_stock_voice: string;
-  kokoro_voices: Record<string, string>; name_aliases: string[]; color: string; soul?: string;
+  kokoro_voices: Record<string, string>; name_aliases: string[]; color: string; soul?: string; model?: string;
 };
 type Voices = { dir: string; clips: { name: string; seconds: number; cloned: string[] }[]; stock: { pocket: string[]; kokoro: string[] } };
 type Msg = { tone: Tone; text: string } | null;
@@ -87,7 +87,12 @@ function Editor({ id, active, voices, busy, msg, onSave, onDelete, onUploaded, s
     setPic((old) => { if (old) URL.revokeObjectURL(old); return ""; });
     if (res.ok) setPic(URL.createObjectURL(await res.blob()));
   };
+  const [models, setModels] = useState<[string, string][]>([]);
   useEffect(() => { api(`/api/personas/${id}`).then(setP); loadPic(); }, [id]);
+  useEffect(() => {
+    api("/api/models").then((r) => setModels(r.models.filter((m: any) => m.supported)
+      .map((m: any) => [m.id, `${m.name} · ${m.vram_gb.toFixed(1)} GB`] as [string, string])), () => {});
+  }, []);
   if (!p) return null;
   const set = (patch: Partial<PersonaT>) => setP({ ...p, ...patch });
   const clip = voices.clips.find((c) => c.name === p.voice);
@@ -141,6 +146,9 @@ function Editor({ id, active, voices, busy, msg, onSave, onDelete, onUploaded, s
         <Field label="Name aliases" mono hint="How speech recognition mishears the name, comma separated."
           defaultValue={p.name_aliases.join(", ")}
           onBlur={(e) => set({ name_aliases: e.target.value.split(",").map((s) => s.trim()).filter(Boolean) })} />
+        <Select label="Preferred model" value={p.model ?? ""} onChange={(v) => set({ model: v })}
+          options={[["", "The desk model (Settings → Models)"], ...models]}
+          hint="Swapped in while this persona is active at the desk; a game still gets the game model." />
       </div>
 
       <h3 className="iw-eyebrow sub">Voice</h3>

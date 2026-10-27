@@ -92,6 +92,26 @@ class McpHub:
         srv.task = asyncio.create_task(self._serve(srv, spec, ready), name=f"mcp:{name}")
         await self._await_ready(srv, ready, float(spec.get("startup_timeout_s", 30)))
 
+    async def add(self, name: str, spec: dict) -> Server:
+        """Plugs a server in while running (a capability the agent built): saved to config/mcp.json, started (an
+        existing one of that name is restarted with the new spec), indexed, and announced so the Flow view and the
+        console's ring grow a row for it."""
+        raw = json.loads(self.path.read_text("utf-8")) if self.path.exists() else {}
+        raw.setdefault("mcpServers", {})[name] = spec
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(raw, indent=2, ensure_ascii=False), "utf-8")
+        if old := self.servers.get(name):
+            old.stop.set()
+            if old.task:
+                old.task.cancel()
+        await self._launch(name, spec)
+        self._index()
+        from ah import flow
+        srv = self.servers[name]
+        flow.emit("builder", f"mod:{name}", f"plugged in: {len(srv.tools)} tools" if srv.status == "ok" else srv.error,
+                  ok=srv.status == "ok")
+        return srv
+
     def _index(self) -> None:
         # AG-08: a stable order keeps the tool block byte-identical between turns.
         self.tools = {t.llm_name: t for s in sorted(self.servers.values(), key=lambda s: s.name) for t in s.tools}
@@ -193,10 +213,13 @@ class McpHub:
         if srv.status != "ok":
             return False, f"Tool unavailable: the {srv.name} server is not connected ({srv.error})."
         session = srv.session
+        from ah import flow
         try:
             res = await asyncio.wait_for(session.call_tool(tool.name, args), timeout=tool.timeout_s)
         except Exception as e:
+            flow.emit("tools", f"mod:{srv.name}", f"{tool.name}: {type(e).__name__}", ok=False)
             return False, f"Tool error: {type(e).__name__}: {e}"
+        flow.emit("tools", f"mod:{srv.name}", tool.name, ok=not getattr(res, "is_error", False))
         parts = []
         for c in getattr(res, "content", None) or []:
             parts.append(getattr(c, "text", None) or f"[{getattr(c, 'type', 'content')}]")

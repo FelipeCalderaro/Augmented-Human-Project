@@ -7,6 +7,7 @@ use std::fs::{self, OpenOptions};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -440,6 +441,12 @@ fn reveal(path: String) -> Result<(), String> {
     Command::new("explorer").arg(format!("/select,{}", p.display())).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// Settings → "Restart now" after saving something that applies only at start; the same as the tray's Restart ah-core.
+#[tauri::command]
+fn core_restart(sup: tauri::State<Arc<Supervisor>>) {
+    sup.restart("ah-core");
+}
+
 #[tauri::command]
 fn core_info(sup: tauri::State<Arc<Supervisor>>) -> CoreInfo {
     CoreInfo { api: API.into(), token: sup.secrets.api_token.clone() }
@@ -453,16 +460,43 @@ async fn apply_hotkeys(app: AppHandle, hotkeys: HashMap<String, String>) -> Hash
     register_hotkeys(&app, &hotkeys)
 }
 
+/// config/ah.toml as ah-core serves it, or None while it isn't answering.
+fn settings(sup: &Supervisor) -> Option<serde_json::Value> {
+    ureq::get(&format!("{API}/api/settings"))
+        .header("Authorization", &format!("Bearer {}", sup.secrets.api_token))
+        .call()
+        .ok()
+        .and_then(|mut r| r.body_mut().read_to_string().ok())
+        .and_then(|b| serde_json::from_str(&b).ok())
+}
+
+/// Settings → Appearance → Open at start (the console or not) and Show the avatar at start. A hidden avatar still
+/// runs, veiled: it's the one in the voice room, holding the mic; the tray brings it back.
+fn open_start_window(app: &AppHandle, sup: &Supervisor) {
+    let Some(c) = settings(sup) else { return };
+    let console = c["avatar"]["start_window"] == "console";
+    let show = c["avatar"]["show_at_start"].as_bool().unwrap_or(true);
+    if !console && show {
+        return;
+    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if !show {
+            if let Some(w) = handle.get_webview_window("avatar") {
+                veil(&handle, &w, true);
+            }
+        }
+        if console {
+            open_console(&handle);
+        }
+    });
+}
+
 /// Hotkeys from config/ah.toml via ah-core, falling back to the defaults if ah-core isn't answering.
 fn configured_hotkeys(sup: &Supervisor) -> HashMap<String, String> {
     let mut keys: HashMap<String, String> =
         DEFAULT_HOTKEYS.iter().map(|(a, k)| (a.to_string(), k.to_string())).collect();
-    let body = ureq::get(&format!("{API}/api/settings"))
-        .header("Authorization", &format!("Bearer {}", sup.secrets.api_token))
-        .call()
-        .ok()
-        .and_then(|mut r| r.body_mut().read_to_string().ok());
-    if let Some(cfg) = body.and_then(|b| serde_json::from_str::<serde_json::Value>(&b).ok()) {
+    if let Some(cfg) = settings(sup) {
         if let Some(obj) = cfg["hotkeys"].as_object() {
             for (a, v) in obj {
                 if let Some(s) = v.as_str() {
@@ -494,6 +528,7 @@ fn show_avatar(app: &AppHandle) {
     }
     let _ = w.unminimize();
     let _ = w.show();
+    veil(app, &w, false);
     let _ = w.set_focus();
 }
 
@@ -511,9 +546,44 @@ fn open_console(app: &AppHandle) {
         .build();
 }
 
+// Async: on Windows a window built inside a synchronous command deadlocks WebView2, and the new window stays blank
+// white (the console's Settings button did). The tray's menu handler isn't a command, so it never hit this.
 #[tauri::command]
-fn console_open(app: AppHandle) {
+async fn console_open(app: AppHandle) {
     open_console(&app);
+}
+
+#[tauri::command]
+async fn settings_open(app: AppHandle) {
+    open_settings(&app);
+}
+
+/// Tray → Show / hide avatar: veils it when it's up, brings it back (veiled, minimized, hidden or closed) when not.
+/// Veiled, not hidden: the avatar window is the one in the voice room, and a hidden WebView2 stopped sending the
+/// mic (the console was up, the avatar hidden, and nothing it heard arrived). Veiled is transparent and
+/// click-through, and keeps the mic live.
+static VEILED: AtomicBool = AtomicBool::new(false);
+
+fn veil(app: &AppHandle, w: &tauri::WebviewWindow, on: bool) {
+    VEILED.store(on, Ordering::Relaxed);
+    let _ = w.set_ignore_cursor_events(on);
+    let _ = app.emit_to("avatar", "shell", serde_json::json!({ "action": "veil", "down": on }));
+}
+
+/// The avatar page asks once it listens: a veil set at start can come before its listener, and was lost.
+#[tauri::command]
+fn avatar_veiled() -> bool {
+    VEILED.load(Ordering::Relaxed)
+}
+
+fn toggle_avatar(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("avatar") {
+        if w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false) && !VEILED.load(Ordering::Relaxed) {
+            veil(app, &w, true);
+            return;
+        }
+    }
+    show_avatar(app);
 }
 
 fn open_settings(app: &AppHandle) {
@@ -564,7 +634,7 @@ fn main() {
         )
         .manage(sup.clone())
         .manage(Hotkeys(Mutex::new(vec![])))
-        .invoke_handler(tauri::generate_handler![core_info, apply_hotkeys, autostart_get, autostart_set, reveal, console_open])
+        .invoke_handler(tauri::generate_handler![core_info, core_restart, avatar_veiled, apply_hotkeys, autostart_get, autostart_set, reveal, console_open, settings_open])
         .setup({
             let sup = sup.clone();
             move |app| {
@@ -576,7 +646,7 @@ fn main() {
                 &MenuItem::with_id(app, "stop", "Stop speaking", true, None::<&str>)?,
                 &MenuItem::with_id(app, "new", "New conversation", true, None::<&str>)?,
                 &PredefinedMenuItem::separator(app)?,
-                &MenuItem::with_id(app, "avatar", "Show avatar", true, None::<&str>)?,
+                &MenuItem::with_id(app, "avatar", "Show / hide avatar", true, None::<&str>)?,
                 &MenuItem::with_id(app, "console", "Console", true, None::<&str>)?,
                 &MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?,
                 &MenuItem::with_id(app, "logs", "Open logs", true, None::<&str>)?,
@@ -595,7 +665,7 @@ fn main() {
                     "mute" => shell_event(app, "mute_toggle", None),
                     "stop" => shell_event(app, "stop", None),
                     "new" => shell_event(app, "new_conversation", None),
-                    "avatar" => show_avatar(app),
+                    "avatar" => toggle_avatar(app),
                     "settings" => open_settings(app),
                     "console" => open_console(app),
                     "logs" => {
@@ -610,10 +680,22 @@ fn main() {
                 sup.note(&format!("tray icon: {e}"));
             }
 
+            // Show the avatar at start: off. Read from config/ah.toml now, not from ah-core once it answers: until
+            // then (seconds) the avatar sat on screen. ponytail: a line match, not a TOML parse; open_start_window
+            // checks again through ah-core.
+            let hide = fs::read_to_string(sup.root.join("config").join("ah.toml"))
+                .map_or(false, |t| t.lines().any(|l| l.split_whitespace().collect::<String>() == "show_at_start=false"));
+            if hide {
+                if let Some(w) = app.get_webview_window("avatar") {
+                    veil(&handle, &w, true);
+                }
+            }
+
             let sup_bg = sup.clone();
             thread::spawn(move || {
                 sup_bg.start_all();
                 register_hotkeys(&handle, &configured_hotkeys(&sup_bg));
+                open_start_window(&handle, &sup_bg);
                 sup_bg.watch(handle);
             });
             Ok(())

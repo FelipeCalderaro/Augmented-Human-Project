@@ -20,7 +20,7 @@ def test_money_and_sales_trigger_once_and_show_in_now():
     assert {"money", "bill", "sale"} <= set(kinds)
     assert not {"money", "bill", "sale"} & {k for k, _ in ini.triggers([], time.time())}  # already said
     lines = " ".join(context.senses_lines(core, {}, time.time()))
-    assert "R$ 900,00" in lines and "Hades -50%" in lines and "Ana (playing Elden Ring)" in lines
+    assert "R$ 900,00" in lines and "Hades -50%" in lines and "Ana (Elden Ring)" in lines
     assert "can't see it" in lines and "their calendar" in lines  # not connected: it says so, not "a quiet day"
     core.calendar = types.SimpleNamespace(connected=lambda: True)
     assert "their calendar" not in " ".join(context.senses_lines(core, {}, time.time()))

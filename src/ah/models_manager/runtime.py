@@ -99,7 +99,10 @@ class LlamaRuntime:
 
     async def models(self) -> list[dict]:
         models = await asyncio.to_thread(manager.scan, self.cfg)
-        resident = {m for m, s in (await self.status()).items() if s == "loaded"}
+        try:  # the list never depends on the router being up: it's how you pick a model that works
+            resident = {m for m, s in (await self.status()).items() if s == "loaded"}
+        except Exception:
+            resident = set()
         for m in models:
             m["resident"] = m["id"] in resident
             m.pop("kv", None)

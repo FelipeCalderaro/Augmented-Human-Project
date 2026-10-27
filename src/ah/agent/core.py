@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field
 
 from ah import flow
 from ah import persona as persona_store
-from ah.agent import memory, skills
+from ah.agent import llm_client, memory, skills
 from ah.agent.initiative import paused
 from ah.agent.llm_client import LlamaClient
 from ah.agent.tools import NEEDS_APPROVAL, OWNER_CHANNELS, Tool
@@ -37,9 +37,13 @@ PERSONA = ROOT / "persona"
 SPOKEN_CHANNELS = {"voice", "discord_voice"}  # short replies, no thinking, voice tool list
 # Anyone in the server, or whoever can write to a webhook sender: read tools only, no memory (DSC-06, 12.3).
 UNTRUSTED_CHANNELS = {"discord", "discord_voice", "webhook"}
-KEEP_RECENT = 6  # AG-12: never summarized away
-VOICE_HISTORY_TOKENS = 2500  # spoken channels compact past this (AG-11)
 THINK = re.compile(r"<think>.*?(</think>|$)", re.S)
+# Clearing is done in code, not left to the model: "No need, clean up your context" made it redo the old animation
+# request still in the day's history (2026-10-27), and "remind me in 40 min" got "I'll check your anime" instead.
+FRESH = re.compile(r"\b(?:clear|clean(?: up)?|reset|wipe|forget)\s+(?:your|the|this|our)\s+(?:context|conversation|"
+                   r"history|chat)\b|\b(?:fresh start|start (?:over|fresh)|new conversation)\b|"
+                   r"\b(?:limpa|limpe|zera|esquece)\s+(?:o|a|seu|sua|essa|esta)?\s*(?:contexto|conversa|hist[oó]rico)\b",
+                   re.I)
 
 
 class Recall(BaseModel):
@@ -54,7 +58,11 @@ class AutonomyArgs(BaseModel):
 CLAIM = re.compile(
     r"\b(I(?:'ve| have)?\s+(?:just\s+)?(?:deleted|sent|booked|scheduled|created|added|saved|re-?joined|joined|left|"
     r"set up|set|reconnected|"
-    r"cancel+ed|moved|updated|remembered|noted|reminded|fixed|corrected|adjusted|changed)\b"
+    r"cancel+ed|moved|updated|remembered|noted|reminded|fixed|corrected|adjusted|changed|cleaned up|cleared|"
+    r"removed|tidied)\b"
+    # No "I" at all, the clipped style: "Memory cleaned up." with no tool called (2026-10-27), "Reminder set."
+    r"|(?:^|[.!?]\s+)(?:[\w']+\s+){0,3}(?:cleaned(?: up)?|cleared|tidied|deleted|removed|sent|scheduled|saved|"
+    r"updated|fixed|cancel+ed|done)\s*[.!](?:\s|$)"
     r"|I(?:'ll| will| am going to|'m going to)\s+(?:join|leave|send|delete|book|create|add|set|schedule|remind)\b"
     r"[^.!?]{0,40}\bnow\b"
     # "I am fixing the calendar entry right now" / "It is set for fourteen hundred now", with nothing done (the
@@ -72,7 +80,11 @@ STARTED = re.compile(r"\bI(?:'ve| have)?\s+(?:just\s+)?(?:initiated|started|laun
                      r"[^.!?]{0,40}\b(?:background|research|task|report)"
                      # "Mission accepted. Initiating deep research into ..." (no "I", the persona's clipped style)
                      r"|\b(?:initiating|commencing|starting|launching|beginning)\b[^.!?]{0,60}"
-                     r"\b(?:research|task|job|analysis|investigation|report)", re.I)
+                     r"\b(?:research|task|job|analysis|investigation|report)"
+                     # "I will proceed to gather ... immediately", "Please hold on while I prepare the details" (voice,
+                     # 2026-10-27: twice, and no tool called either time)
+                     r"|\bI(?:'ll| will| am going to|'m going to)\s+(?:now\s+)?(?:proceed to|go ahead and)\b"
+                     r"|\b(?:hold on|one moment|bear with me)\b[^.!?]{0,30}\bwhile I\b", re.I)
 WORKERS = {"delegate", "schedule", "ask_claude"}
 # "I have confirmed the block is set correctly", "I have checked the system again", "It is set for fourteen hundred":
 # reports of how things stand, true after a tool read them, false (as here) with no tool called at all.
@@ -167,8 +179,14 @@ most once a day. Never tack one onto a factual answer.
 - `phone_location`: where their phone last reported (street address, home/work/away, how old). Use it whenever
   they ask where they are; the [Now] note may be minutes old.
 - `get_presence`: at the PC or not, playing, muted.
+- `self_check`: "how's your status?", "is everything working?", "how many tokens are you using?": check yourself
+  live (modules, senses, channels, voices, token budget) and answer from it, never from memory. For how you've
+  been *doing* (mistakes, ignored initiatives), `own_record`.
 - `ask_claude`: a much stronger model (the user's Claude subscription) for what's beyond you; it always asks them
   first. It takes minutes: from a voice conversation, `delegate` the task and say you'll report back.
+- `build_capability`: when they need something none of your tools can do (and it isn't a one-off answer), offer
+  to build it: Claude Code writes and tests a module in a sandbox and plugs it into your tools. It asks them first
+  and takes up to 45 min; say it's started, not done, and tell them when it's in.
 - Money, Steam, weather, PC health, anime and the calendar come in the [Now] note when they're set up; the note
   also lists what isn't, and the routes that work right now. Never guess what you can't see."""
 
@@ -259,6 +277,8 @@ class Agent:
         self._locks: dict[str, asyncio.Lock] = {}
         self._prefill_task: asyncio.Task | None = None
         self._compacting: set[str] = set()
+        self._warm_task: asyncio.Task | None = None
+        self.stopped_at = 0.0  # perf_counter of the last Stop: runs started before it end at their next streamed piece
         self.hub = None  # McpHub, set by ah-core once its servers are connected
         if not self.db.execute("SELECT 1 FROM messages_fts LIMIT 1").fetchone():  # first run: index the past too
             self.db.execute("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')")
@@ -350,7 +370,11 @@ class Agent:
         # AG-12: past the budget, summarize the oldest turns in the background for the next turn. Spoken channels
         # keep a much smaller history (AG-11, voice prompt <= 5k tokens): the server's time before the first
         # token grew with the prompt, about 3 s at 14.7k tokens. ponytail: 4 characters per token, not the tokenizer.
-        budget = VOICE_HISTORY_TOKENS if channel in SPOKEN_CHANNELS else 0.6 * self.cfg.llm.primary_ctx
+        # Text: at most agent.text_history_tokens too (Settings → Models). 60% of a 32k context was ~19k tokens of a
+        # day's Telegram talk, and the model got stuck on old details instead of calling the tool the new message needed.
+        a = self.cfg.agent
+        budget = a.voice_history_tokens if channel in SPOKEN_CHANNELS else min(0.6 * self.cfg.llm.primary_ctx,
+                                                                               a.text_history_tokens)
         if sum(len(c or "") for _, _, c in rows) / 4 > budget:
             self._compact_later(key, summary, rows)
         # What is going on right now (agent/context.py): with the newest message, so the cached prefix above stays
@@ -363,13 +387,14 @@ class Agent:
         return [{"role": "system", "content": system}, *history, {"role": "user", "content": user_text}]
 
     def _compact_later(self, key: str, summary: str, rows: list) -> None:
-        if key in self._compacting or len(rows) <= KEEP_RECENT:
+        keep = max(0, self.cfg.agent.keep_recent)  # AG-12: the last few stay word for word; 0 keeps only the summary
+        if key in self._compacting or len(rows) <= keep:
             return
         self._compacting.add(key)
 
         async def compact():
             try:
-                old = rows[:-KEEP_RECENT]
+                old = rows[:len(rows) - keep]
                 transcript = "\n".join(f"{r}: {c}" for _, r, c in old)
                 text = await self.complete(
                     "Summarize this conversation so it can continue later: who said what that still matters, "
@@ -397,11 +422,12 @@ class Agent:
         return mcp + builtin
 
     def request(self, session_id: str, channel: str, user_text: str, messages: list[dict] | None = None,
-                think: bool = True) -> dict:
-        """`think=False`: no hidden reasoning this time (a retry after reasoning used up the whole output cap)."""
+                think: bool = True, cap: int = 0) -> dict:
+        """`think=False`: no hidden reasoning this time (a retry after reasoning used up the whole output cap).
+        `cap`: a bigger output cap for this request (a tool call the usual cap cut short)."""
         voice = channel in SPOKEN_CHANNELS
         body = {"model": self.model, "messages": messages or self.messages(session_id, channel, user_text),
-                "max_tokens": body_cap(self.cfg, channel)}
+                "max_tokens": max(body_cap(self.cfg, channel), cap)}
         if self.cfg.llm.backend == "lmstudio":
             body["stream_options"] = {"include_usage": True}  # token counts for the console's telemetry
             if voice:  # AG-10; LM Studio honours this, not chat_template_kwargs, for thinking models
@@ -416,7 +442,7 @@ class Agent:
             # While a game runs it shares the GPU: Telegram replies took 12 s instead of 6 s (one 43 s). Without
             # thinking they need far fewer tokens. games.think_while_gaming turns it back on.
             think = think and not voice and not (self.gaming() and not self.cfg.games.think_while_gaming)
-            body.update({"id_slot": 0 if channel == "voice" else 1, "cache_prompt": True,  # AG-09
+            body.update({"id_slot": slot(channel), "cache_prompt": True,  # AG-09
                          "chat_template_kwargs": {} if think else {"enable_thinking": False}})  # AG-10
         if tools := self.tool_schemas(channel):  # block [2]: same list every turn (AG-08, SPEC-03)
             body["tools"] = tools
@@ -502,6 +528,11 @@ class Agent:
         pub("run", phase="start", run=run_id, channel=channel, persona=self.persona.name,
             text=user_text[:300] if channel not in UNTRUSTED_CHANNELS else f"(a message on {channel})")
         ended = False
+        spoken = channel in SPOKEN_CHANNELS
+        if spoken:  # background requests wait for it (llm_client), and a re-warm would only compete
+            llm_client.speaking += 1
+            if self._warm_task and not self._warm_task.done():
+                self._warm_task.cancel()
         try:
             async with contextlib.aclosing(self._run(session_id, user_text, channel, run_id, gate)) as events:
                 async for ev in events:
@@ -517,6 +548,13 @@ class Agent:
                     if ev.type != "thinking":
                         yield ev
         finally:
+            if spoken:
+                llm_client.speaking -= 1
+            elif channel in ("background", "webhook"):
+                # A long background run grows past the shared context (voice ~17k + text ~19k + it, up to 30k, in
+                # 49k) and the server drops the idle voice prompt: the next spoken turn re-read 17k tokens, 5.5 s.
+                # Read it back now, while nobody's waiting; a cache hit costs ~0.2 s.
+                self.warm()
             if not ended:  # cancelled (barge-in, a dropped preemptive run) or failed
                 pub("run", phase="end", run=run_id)
 
@@ -531,6 +569,9 @@ class Agent:
         async with lock:  # AG-02: one active run per session
             if self._prefill_task:
                 self._prefill_task.cancel()
+            if channel not in UNTRUSTED_CHANNELS and FRESH.search(user_text):
+                self.new_session(session_id)  # the turn goes on with nothing old to latch onto
+                logger.info("run {}: they asked for a fresh start; history cleared", run_id[:6])
             self._ensure_session(key, channel)
             flow.emit(f"ch:{channel}", "agent", f"turn ({len(user_text)} chars)")
             if self.context and channel not in UNTRUSTED_CHANNELS:
@@ -540,16 +581,20 @@ class Agent:
             max_steps = self.cfg.agent.voice_max_steps if channel in SPOKEN_CHANNELS else self.cfg.agent.background_max_steps
             t0 = time.perf_counter()
             reply, usage, steps, acted, rechecked, think, pieces, gen = [], {}, 0, False, False, True, 0, 0.0
-            used, flags, empties = [], set(), 0  # HAR-01: tools called and what went wrong, for the trace
+            used, flags, empties, cap_boost = [], set(), 0, 0  # HAR-01: tools called and what went wrong, for the trace
+            failure = ""  # the last failed tool and its error, said if the run ends with no words
             try:
                 while True:
                     step_text, calls, hidden, cut, step_u = [], {}, 0, False, {}
                     t_req = time.perf_counter()
                     logger.debug("run {}: request after {:.0f} ms", run_id[:6], (t_req - t0) * 1000)
-                    body = self.request(session_id, channel, user_text, messages, think)
+                    body = self.request(session_id, channel, user_text, messages, think, cap=cap_boost)
                     usage["model"] = body["model"]
                     async for ev in self.llm.stream_chat(body, read_timeout=15 if channel in SPOKEN_CHANNELS else 60,
                                                          source=channel):
+                        if self.stopped_at > t0 and channel != "background":  # Stop: leaving the stream closes the
+                            flags.add("stopped")  # request, so the server stops generating too
+                            break
                         for choice in ev.get("choices", []):
                             if choice.get("finish_reason") == "length":  # hit max_tokens: cut short, not stuck
                                 flags.add("truncated")
@@ -582,6 +627,8 @@ class Agent:
                     for k, v in step_u.items():
                         if isinstance(v, int):
                             usage[k] = usage.get(k, 0) + v
+                    if held := sum(v for v in step_u.values() if isinstance(v, int)):
+                        usage["context"] = held  # the last step's whole prompt + reply: the console's context meter
                     usage["requests"] = usage.get("requests", 0) + 1
                     pieces += len(step_text) + hidden // 4  # ~a token per streamed piece; reasoning ~4 chars a token
                     gen += time.perf_counter() - t_req  # model time only: not tools or a wait for approval
@@ -594,6 +641,9 @@ class Agent:
                         await asyncio.sleep(3 * empties)
                         continue
                     reply += step_text
+                    if "stopped" in flags:  # no more steps or tools; what was said so far is kept
+                        logger.info("run {}: stopped by the user", run_id[:6])
+                        break
                     said = "".join(step_text)
                     if cut:  # what the tokens went to, when a reply came out empty (2026-10-25: one did, unexplained)
                         logger.warning("run {}: hit its output cap ({} tokens): {} chars said, {} chars of hidden "
@@ -602,6 +652,12 @@ class Agent:
                         if not said and not calls and think:  # 2026-10-25: the 20-min vote job reasoned 7.7k chars
                             think = False  # and said nothing; once more without reasoning
                             logger.info("run {}: all reasoning, no answer; retrying without thinking", run_id[:6])
+                            continue
+                        if calls and not cap_boost:  # a tool call cut mid-arguments: the voice cap (a short spoken
+                            # reply) truncated send_to_me's message, "Unterminated string", and nothing was sent
+                            cap_boost = 1024
+                            del reply[len(reply) - len(step_text):]
+                            logger.info("run {}: tool call cut by the output cap; retrying it with room", run_id[:6])
                             continue
                     if not calls:
                         # AG-05: it claimed an action no tool performed. One correction round, then accept.
@@ -624,8 +680,9 @@ class Agent:
                             flags.add("claimed")
                             logger.info("run {}: background work claimed without delegate; asking again", run_id)
                             messages += [{"role": "assistant", "content": said}, {"role": "user", "content": (
-                                "(System note: you said you started that work, but nothing is running: saving a goal "
-                                "doesn't start anything. Call delegate now with a self-contained task. For research "
+                                "(System note: you said you started that work, but nothing is running: saying it or "
+                                "saving a goal doesn't do anything. Call the tools that do it now (for example "
+                                "steam_friends, then send_to_me), or delegate a self-contained task. For research "
                                 "over several days, call schedule instead (kind daily, until the last day), its prompt "
                                 "saying to continue the research in a workspace file and, on the last day, to write the "
                                 "full report. Then tell them in one sentence what is running and when the report comes.)")}]
@@ -727,6 +784,7 @@ class Agent:
                                         yield AgentEvent("approval_request", data={
                                             "id": a.id, "summary": a.summary, "risk": risk, "tool": a.tool,
                                             "channel": channel, "args": a.args,
+                                            "doing": re.sub(r"\s+", " ", user_text).strip()[:160],  # what it's for
                                             "can_trust": risk == "outbound" and not always_ask and self.trust_offer(c["name"])})
                                         decided = await self._await_approval(a)
                                         if decided and a.override is not None:  # approved as edited by the user
@@ -745,6 +803,13 @@ class Agent:
                         ms = round((time.perf_counter() - t_tool) * 1000)
                         _log_tool(run_id, c["name"], ok, ms)
                         used.append({"name": c["name"], "ok": ok, **({} if ok else {"out": str(out)[:200]})})
+                        if not ok:  # the error itself is its last line; the start is often advice to the model
+                            failure = f"{c['name']} failed ({(str(out).strip().splitlines() or [''])[-1][:200]})"
+                        if ok and c["name"] == "fresh_start":  # going in circles, or they asked to start over
+                            self.new_session(session_id)  # history and its summary go; memory, goals, persona stay
+                            last_user = max(i for i, m in enumerate(messages) if m.get("role") == "user")
+                            messages[:] = [messages[0], *messages[last_user:]]  # this turn goes on, unburdened
+                            logger.info("run {}: fresh start ({})", run_id[:6], args.get("reason", ""))
                         flow.emit("agent", "tools", c["name"] + ("" if ok else ": failed"), ok=ok)
                         if not ok:
                             flags.add("tool_failed")
@@ -757,6 +822,11 @@ class Agent:
                 yield AgentEvent("error", data={"kind": type(e).__name__, "message": str(e)})
                 return
             text = THINK.sub("", "".join(reply)).strip()
+            if not text and "stopped" not in flags and failure:
+                # Three failed renders and then nothing: Telegram got an empty reply (2026-10-27). Never silence.
+                text = f"I couldn't finish that: {failure}."
+                reply.append(text)
+                yield AgentEvent("text_delta", text)
             now = time.time()
             self.db.execute("BEGIN")  # the pair goes in together, released at once: nothing held across awaits
             self.db.executemany(
@@ -826,9 +896,10 @@ class Agent:
         if self.cfg.llm.backend == "lmstudio":
             body["reasoning_effort"] = "none"
         else:
-            body.update({"id_slot": 1, "cache_prompt": False, "chat_template_kwargs": {"enable_thinking": False}})
+            body.update({"id_slot": slot("background"), "cache_prompt": False, "chat_template_kwargs": {"enable_thinking": False}})
         out = []
-        async for ev in self.llm.stream_chat(body, source=source):
+        # Nobody waits on these: 30 s of silence (its prompt queued behind a cache warm-up) failed the memory tidy.
+        async for ev in self.llm.stream_chat(body, read_timeout=180, source=source):
             for choice in ev.get("choices", []):
                 out.append(choice.get("delta", {}).get("content") or "")
         return THINK.sub("", "".join(out)).strip()
@@ -842,12 +913,35 @@ class Agent:
         if self.cfg.llm.backend == "lmstudio":
             body["reasoning_effort"] = "none"
         else:
-            body.update({"id_slot": 1, "cache_prompt": True, "chat_template_kwargs": {"enable_thinking": False}})
+            body.update({"id_slot": slot("background"), "cache_prompt": True, "chat_template_kwargs": {"enable_thinking": False}})
         out = []
         async for ev in self.llm.stream_chat(body, source=f"line:{channel}"):  # initiative, summaries, greetings
             for choice in ev.get("choices", []):
                 out.append(choice.get("delta", {}).get("content") or "")
         return THINK.sub("", "".join(out)).strip()
+
+    def warm(self) -> asyncio.Task:
+        """One warm at a time, the newest: clicking through five personas started ten at once, each reading ~36k
+        tokens, and a voice reply waited 61 s behind them. Cancelling one closes its request, which stops the server."""
+        if self._warm_task and not self._warm_task.done():
+            self._warm_task.cancel()
+        self._warm_task = asyncio.get_running_loop().create_task(self._warm(), name="warm")
+        return self._warm_task
+
+    async def _warm(self) -> None:
+        """Right after a model loads (or the persona changes): read the fixed part of the voice and text prompts once
+        (system, persona, tools, the history so far), so the first turn hits the cache instead of reading ~18k tokens
+        while they wait. Embedded llama-server only; one request per slot, nothing generated."""
+        await asyncio.sleep(1)  # a burst (persona clicks, a run ending as another starts) settles into one warm
+        if self.cfg.llm.backend == "lmstudio":
+            return
+        t0 = time.perf_counter()
+        for session, channel in (("desktop-voice", "voice"), ("desktop-text", "text")):
+            try:
+                await self.llm.prefill(self.request(session, channel, ""), max_tokens=0)
+            except Exception as e:  # a cold first turn, not a failure
+                logger.debug("warm {}: {}", channel, e)
+        logger.info("prompt cache warmed for voice and text in {:.1f} s", time.perf_counter() - t0)
 
     def prefill(self, session_id: str, partial_text: str, channel: str = "voice") -> None:
         """SPEC-01/02: warm the slot with the exact prompt the real request will send; newest wins.
@@ -884,17 +978,37 @@ class Agent:
         self.db.execute("INSERT INTO messages(session_id, role, content, ts, run_id) VALUES (?,?,?,?,?)",
                         (key, role, text, time.time(), "note"))
 
+    def _delete_messages(self, where: str, args: tuple) -> int:
+        """Every delete of history goes here. A search index out of step with the messages (2026-10-27: 1,713
+        indexed of 2,769) makes the delete trigger fail with "database disk image is malformed"; the index is
+        rebuilt from the messages and the delete tried again."""
+        try:
+            return self.db.execute(f"DELETE FROM messages WHERE {where}", args).rowcount
+        except sqlite3.DatabaseError as e:
+            logger.warning("message search index out of step ({}); rebuilding it", e)
+            self.db.execute("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')")
+            return self.db.execute(f"DELETE FROM messages WHERE {where}", args).rowcount
+
     def new_session(self, session_id: str) -> None:
         """"New conversation" (AG-13): this persona's history starts over; persona and memory stay."""
         key = self._key(session_id)
-        self.db.execute("DELETE FROM messages WHERE session_id=?", (key,))
+        self._delete_messages("session_id=?", (key,))
         self.db.execute("DELETE FROM summaries WHERE session_id=?", (key,))
         self._system.clear()
+
+    def clear_context(self) -> int:
+        """Settings → Clear context: every conversation of this persona (voice, console, Telegram…) starts over.
+        Memory, goals, the board and the persona stay. Returns how many messages went."""
+        like = f"{self.persona.id}:%"
+        n = self._delete_messages("session_id LIKE ?", (like,))
+        self.db.execute("DELETE FROM summaries WHERE session_id LIKE ?", (like,))
+        self._system.clear()
+        return n
 
     def cleanup(self) -> int:
         """AG-14: messages past `privacy.transcript_retention_days` are deleted and the database vacuumed."""
         cutoff = time.time() - self.cfg.privacy.transcript_retention_days * 86400
-        n = self.db.execute("DELETE FROM messages WHERE ts < ?", (cutoff,)).rowcount
+        n = self._delete_messages("ts < ?", (cutoff,))
         n += self.db.execute("DELETE FROM traces WHERE ts < ?", (cutoff,)).rowcount
         if n:
             self.db.execute("VACUUM")
@@ -953,6 +1067,13 @@ class Agent:
     def _ensure_session(self, key: str, channel: str) -> None:
         self.db.execute("INSERT OR IGNORE INTO sessions(id, channel, created, title) VALUES (?,?,?,?)",
                         (key, channel, time.time(), ""))
+
+
+def slot(channel: str) -> int:
+    """llama-server slot per role, each keeping its own cached prompt (system + tools + persona + its history):
+    voice 0, conversations 1, background work and one-off calls 2. Background runs used to share the
+    conversations' slot and pushed its cache out (models_manager.SLOTS sets how many there are)."""
+    return 0 if channel in ("voice", "discord_voice") else 2 if channel in ("background", "webhook") else 1
 
 
 def body_cap(cfg: Config, channel: str) -> int:

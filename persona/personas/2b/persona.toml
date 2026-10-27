@@ -9,7 +9,7 @@ pocket_stock_voice = "fantine"
 # Kokoro voice per language (the always-available fallback engine).
 kokoro_voices = { "en-US" = "af_nicole", "pt-BR" = "pf_dora" }
 # How speech recognition tends to mishear the name; mapped back to the name when vocative.
-name_aliases = ["two b", "two-b", "2 b", "two bee", "tubi", "toobee", "tu bi", "yorha", "yorha 2b"]
+name_aliases = ["two b", "two-b", "2 b", "two bee", "tubi", "toobee", "tu bi", "yorha", "yorha 2b", "dois b", "dois bê", "doisbê", "dois be"]
 # Avatar tint.
 color = "#cfc9bb"
 # Manner of speech for engines with emotion control (IndexTTS-2): a baseline mix of happy, angry, sad, afraid, disgusted, melancholic, surprised, calm (0-1), and intensity (0-1). Each reply's emotion is blended over it.

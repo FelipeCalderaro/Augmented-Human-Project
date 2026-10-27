@@ -56,7 +56,48 @@ def sample(core) -> dict[str, str]:
         out["media"] = desk.now_playing() or "none"
     d = getattr(core, "discord", None)
     out["call"] = f"#{d.vc.channel.name}" if d and d.in_call() else "none"
+    if (fr := getattr(core, "friends", None)) is not None:  # watched Steam friends: alerts, and their habits
+        from ah.agent import steam
+        by_id = {f["id"]: f for f in fr}
+        for w in steam.watches():
+            out[f"friend:{w['name']}"] = steam.status(by_id.get(w["id"]))
     return out
+
+
+async def friend_alert(core, name: str, value: str) -> None:
+    """A watched Steam friend changed: tell the user if they started the game the watch is for. Not on the first
+    sight after a watch is set (already playing isn't "just started"), nor for staying in the same game."""
+    from ah import flow
+    from ah.agent import steam
+
+    rows = core.agent.db.execute("SELECT value FROM events WHERE kind=? ORDER BY id DESC LIMIT 2",
+                                 (f"friend:{name}",)).fetchall()
+    if len(rows) < 2:
+        return
+    ws = steam.watches()
+    for w in ws:
+        if w["name"] == name and steam.matches(w, value) and not steam.matches(w, rows[1][0]):
+            text = f"{name} just started playing {value} on Steam."
+            flow.emit("signal:friend", "notify", text)
+            await core.notify(text, "normal")
+            if w["once"]:
+                steam._save([x for x in ws if x is not w])
+
+
+def record_night(db, ph: dict) -> bool:
+    """Health Connect reports a night as a session after it ends (slept_h, woke), never a live asleep/awake, so the
+    sleep signal had no events and bedtime and waking could never become habits. Logged once, at its real times."""
+    try:
+        woke = time.mktime(time.strptime(str(ph.get("woke", "")), "%Y-%m-%d %H:%M"))
+        slept = float(ph["slept_h"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    if slept <= 0 or db.execute("SELECT 1 FROM events WHERE kind='sleep' AND value='awake' AND abs(ts - ?) < 1800",
+                                (woke,)).fetchone():
+        return False
+    db.executemany("INSERT INTO events(ts, kind, value, data) VALUES (?, 'sleep', ?, NULL)",
+                   [(woke - slept * 3600, "asleep"), (woke, "awake")])
+    return True
 
 
 def _for(db, kind: str, now: float, before: str = " ", after: str = "") -> str:
@@ -103,6 +144,8 @@ def say(kind: str, value: str) -> str:
         return f"phone at {value}"
     if kind == "game":
         return "not gaming" if value == "none" else f"playing {value}"
+    if kind.startswith("friend:"):
+        return f"{kind[7:]} {value}" if value in ("online", "offline") else f"{kind[7:]} playing {value}"
     return SAYS.get(kind, {}).get(value, value)
 
 
@@ -225,7 +268,9 @@ def now_block(core, now: float | None = None) -> str:
         lines.append("Usually next: " + "; ".join(nxt) + ".")
     lines += senses_lines(core, ph, now)
     if loops := memory.due_loops():
-        lines.append("Due follow-ups: " + "; ".join(loops[:3]))
+        # Background, not a script: it brought them up in reply after reply, done ones too.
+        lines.append("Open follow-ups (bring one up only if it fits the conversation; if it's done or they said "
+                     "drop it, delete it with memory_replace): " + "; ".join(loops[:3]))
     if jobs := running_jobs(db):  # it said "I can't repeat that" while its own 20-min job was running
         lines.append("Your scheduled jobs (change one with edit_job): " + "; ".join(jobs) + ".")
     if mine := own_status(core, db):  # "what are you up to?" got "on duty, keeping track of everything"
@@ -396,9 +441,11 @@ def senses_lines(core, ph: dict, now: float) -> list[str]:
         from ah.agent.money import money
         out.append("Money: " + "; ".join(m["accounts"]) + f"; spent this month {money(m['spent_month'])}"
                    + "".join(f"; {b['card']} bill {money(b['amount'])} due {b['due']}" for b in m["bills_due"]) + ".")
-    if fr := getattr(core, "friends", None):
-        out.append("Steam friends online: " + "; ".join(
-            f["name"] + (f" (playing {f['game']})" if f["game"] else "") for f in fr[:6]) + ".")
+    if fr := getattr(core, "friends", None):  # was the first 6 names only: "who's online?" got 6 of 27
+        playing = [f for f in fr if f["game"]]
+        out.append(f"Steam: {len(fr)} friends online, {len(playing)} in a game"
+                   + (": " + "; ".join(f"{f['name']} ({f['game']})" for f in playing[:12]) if playing else "")
+                   + ". steam_friends has everyone.")
     if sales := getattr(core, "sales", None):
         out.append("Wishlist on sale: " + "; ".join(f"{x['name']} -{x['discount']}% {x['price']}" for x in sales[:3]) + ".")
     if isinstance(ph.get("hrv"), int) and ph.get("hrv_base") and ph["hrv"] < 0.7 * ph["hrv_base"]:
@@ -575,10 +622,16 @@ async def watch(core) -> None:
         try:
             changed = [(k, v) for k, v in sample(core).items() if record(db, k, v)]
             from ah import flow
+            from ah.agent import phone
 
+            record_night(db, phone.state(core.cfg))
             for kind, value in changed:
                 logger.debug("event {} = {}", kind, value)
+                if kind.startswith("friend:"):  # asked for: straight to them, not weighed by initiative
+                    await friend_alert(core, kind[7:], value)
+                    continue
                 flow.emit(f"signal:{kind}", "initiative", f"{kind}: {value}")
+            changed = [(k, v) for k, v in changed if not k.startswith("friend:")]
             if changed and getattr(core, "initiative", None):
                 core.initiative.nudge(changed)  # something happened: maybe worth acting on
         except Exception as e:

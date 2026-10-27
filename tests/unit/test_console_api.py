@@ -179,3 +179,50 @@ def test_the_budget_counts_every_request_the_client_makes(tmp_path, monkeypatch)
     s = budget.summary(1, now)
     assert s["totals"]["input"] == 1000 and s["totals"]["runs"] == 1 and s["cache_hit_pct"] == 80
     assert list(s["by_runtime"]) == ["embedded llama-server"] and "upkeep" in " ".join(s["by_source"])
+
+
+def test_fresh_start_clears_the_conversation_and_the_turn_goes_on_without_it():
+    """"It gets stuck on minor things": it (or the user) can clear the channel's history; memory stays."""
+    from ah.agent import doctor
+    fresh = doctor.tools(None)[0]
+    assert fresh.name == "fresh_start"
+
+    class Watch(Script):
+        async def stream_chat(self, body, read_timeout=None, source=None):
+            self.seen = getattr(self, "seen", []) + [[m.get("content") for m in body["messages"]]]
+            async for ev in super().stream_chat(body, read_timeout):
+                yield ev
+    s = Watch(("fresh_start", {"reason": "stuck on the old weather question"}), "Okay, fresh start. Booking it now.")
+    a = agent(s, fresh)
+    a.note("s", "user", "what's the weather in Lisbon?", "text")
+    a.note("s", "assistant", "Lisbon is sunny.", "text")
+    asyncio.run(run(a, "forget that, book the dentist", "text"))
+    assert any("Lisbon" in str(c) for c in s.seen[0])  # before: the old talk was in the prompt
+    assert not any("Lisbon" in str(c) for c in s.seen[-1])  # after the tool: gone, this turn goes on
+    left = [r[1] for r in a.db.execute("SELECT role, content FROM messages WHERE session_id=?", (a._key("s"),))]
+    assert not any("Lisbon" in str(c) for c in left)
+
+
+def test_a_tool_call_cut_by_the_voice_cap_is_retried_with_room():
+    """Voice's short output cap truncated send_to_me's message: "Unterminated string", nothing sent."""
+    sent, caps = [], []
+
+    async def send(n):
+        sent.append(n)
+        return "sent"
+
+    class Capped(Script):
+        async def stream_chat(self, body, read_timeout=None, source=None):
+            caps.append(body["max_tokens"])
+            if len(caps) == 1:  # the first try runs out mid-arguments
+                yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {
+                    "name": "send", "arguments": '{"n": 4'}}]}, "finish_reason": "length"}]}
+                return
+            async for ev in super().stream_chat(body, read_timeout):
+                yield ev
+    a = agent(Capped(("send", {"n": 4}), "Sent to your Telegram."), Tool("send", "x", send, N))
+    asyncio.run(run(a, "send my friends list to telegram", "voice"))
+    assert sent == [4] and caps[1] >= 1024 > caps[0]
+    from ah.agent.core import STARTED
+    assert STARTED.search("I will proceed to gather information about your Steam friends and send it immediately.")
+    assert STARTED.search("Please hold on for a moment while I prepare the details.")

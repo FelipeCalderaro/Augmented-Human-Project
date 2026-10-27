@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import os
 import sys
 import time
@@ -20,6 +21,8 @@ from ah import persona as persona_store
 from ah.agent.core import Agent
 from ah.api.server import Events, make_app, make_public_app
 from ah.models_manager.runtime import make_runtime
+
+APPROVAL_ESCALATE_S = 20  # an approval nobody answered (desk, Telegram) in this long: an urgent Telegram call
 
 
 class Core:
@@ -41,7 +44,7 @@ class Core:
         self.tuning: asyncio.Task | None = None  # a nightly tune started from Settings (6.23)
         self.last_opener = time.monotonic()  # companion: no opener in the first min_gap after start
         self.llm_status = "starting"
-        from ah.agent import desk, harness, phone
+        from ah.agent import animate, desk, doctor, harness, phone, steam, tidy
         from ah.agent.calendar import Calendar
         from ah.agent.jobs import Jobs
 
@@ -50,18 +53,22 @@ class Core:
         self.jobs = Jobs(self)
         self.board = Board(self)
         self.calendar = Calendar(self)
-        self.agent.register(*desk.tools(self), *self.jobs.tools(), *self.board.tools(), *phone.tools(self),
-                            *harness.tools(self))
+        self.agent.register(*desk.tools(self), *self.jobs.tools(), *self.board.tools(), *phone.tools(self), *steam.tools(self), *doctor.tools(self),
+                            *harness.tools(self), *animate.tools(self), *tidy.tools(self))
         if cfg.claude.enabled:
-            from ah.agent import claude_code
+            from ah.agent import capabilities, claude_code
 
-            self.agent.register(*claude_code.tools(self))
+            # Self-extension rides on Claude: it builds the new capabilities, so it has to be set up first.
+            self.agent.register(*claude_code.tools(self), *capabilities.tools(self))
         self._calendar_tools()
 
     def _calendar_tools(self) -> None:
         """Calendar tools only once a provider is chosen: unconfigured, they'd only invite failing calls."""
         if self.cfg.calendar.provider and "list_events" not in self.agent.tools:
             self.agent.register(*self.calendar.tools())
+        if self.cfg.calendar.provider == "google" and "read_email" not in self.agent.tools:
+            from ah.agent import senses
+            self.agent.register(senses.mail_tool(self))  # same Google sign-in as the calendar and the email sense
 
     async def notify(self, text: str, urgency: str = "normal") -> str:
         from ah.agent.desk import notify
@@ -69,17 +76,80 @@ class Core:
         return await notify(self, text, urgency)
 
     async def ask_approval(self, approval: dict) -> None:
-        """For runs with nobody to ask in-channel (background, scheduler): the phone when Telegram is set up,
-        else out loud at the PC. Unanswered, it times out and is denied (fails closed)."""
-        if self.userbot and self.userbot.ready() and self.userbot.owner:
-            await self.userbot.ask(approval)
+        """For runs with nobody to ask in-channel (background, scheduler, a Telegram call): out loud at the desk when
+        they're at it, and on Telegram, saying what it's doing and what needs the OK. Neither answered in
+        APPROVAL_ESCALATE_S: an urgent Telegram call, where their yes or no answers it. Unanswered, it times out and
+        is denied (fails closed)."""
+        from ah.agent import desk
+
+        ub = self.userbot if self.userbot and self.userbot.ready() and self.userbot.owner else None
+        doing = (approval.get("doing") or "").removeprefix("(On your own initiative, because:").strip(" )")
+        ask = {**approval, "summary": (f"I'm working on: {doing}. " if doing else "")
+               + f"I need your OK to: {approval.get('summary', 'go ahead')}"}
+        if ub and ub.in_call:  # the call asks out loud itself; the DM keeps a copy to answer
+            await ub.ask(ask)
+            return
+        pres = desk.presence(self)
+        spoken = bool(self.voice and self.voice.session and pres["at_pc"] and not pres["muted"])
+        if spoken:
+            self.voice.ask_approval(ask)
+        if ub:
+            await ub.ask(ask)
         elif self.telegram and self.telegram.ready():
-            await self.telegram.ask(approval)
-        elif self.voice:
-            self.voice.ask_approval(approval)
+            await self.telegram.ask(ask)
+        elif self.voice and not spoken:
+            self.voice.ask_approval(ask)
+        asyncio.create_task(self._escalate(ask, ub))
+
+    async def _escalate(self, ask: dict, ub) -> None:
+        a = self.agent.approvals.get(ask["id"])
+        if not a:
+            return
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(a.future), APPROVAL_ESCALATE_S)
+        if not a.future.done() and ub and not ub.in_call:
+            from ah.agent import desk
+
+            logger.info("approval {}: no answer in {} s; calling on Telegram (urgent)", a.tool, APPROVAL_ESCALATE_S)
+            ub.pending = ask  # their spoken yes / no in the call answers it
+            await desk.call_owner(self, f"Sorry to call, it's urgent. {ask['summary']}. Yes or no?")
+        with contextlib.suppress(Exception):
+            await a.future
+        if self.voice and self.voice.pending and self.voice.pending.approval.get("id") == ask["id"]:
+            self.voice.pending, self.voice.approving = None, False  # answered elsewhere: stop waiting for it here
+            self.voice._set_state()
 
     def voice_joined(self) -> bool:
         return bool(self.voice and self.voice.room and self.voice.room.isconnected())
+
+    async def _persona_model(self) -> None:
+        """After a persona switch: its preferred model (which warms itself), else re-warm: a new persona is a new
+        system prompt, so the old cached prefix is useless."""
+        if not await self.follow_model():
+            self.agent.warm()
+
+    def wanted_model(self) -> str:
+        """The model this moment calls for: the game model while a game holds the GPU, else the active persona's
+        preferred one, else the desk model."""
+        llm = self.cfg.llm
+        if self.profile == "game" and llm.game_model:
+            return llm.game_model
+        return self.persona.model or (llm.lmstudio_model if self.runtime.kind == "lmstudio" else llm.primary_model)
+
+    async def follow_model(self) -> str:
+        """Hot swap to wanted_model() when it isn't loaded (a game started or ended, the persona changed). A model
+        that isn't installed is reported and skipped: the current one keeps serving."""
+        want = self.wanted_model()
+        if not want or want.lower() == str(self.agent.model).lower() or self.llm_status == "switching":
+            return ""
+        known = {m["id"].lower(): m["id"] for m in await self.runtime.models()}
+        if want.lower() not in known:
+            logger.warning("model {} isn't installed; staying on {}", want, self.agent.model)
+            self.events.publish("error", component="llm", message=f"{want} isn't installed (Settings → Models)")
+            return ""
+        logger.info("model: {} → {} ({}, persona {})", self.agent.model, known[want.lower()], self.profile, self.persona.id)
+        await self.switch_model(known[want.lower()])
+        return known[want.lower()]
 
     async def switch_model(self, model: str) -> None:
         self.llm_status = "switching"
@@ -90,6 +160,7 @@ class Core:
         self.agent.model = model
         self.llm_status = "loaded"
         self.events.publish("model_switch", model=model, phase="done")
+        self.agent.warm()  # its prompt cache, before anyone speaks
 
     async def set_backend(self, backend: str, lmstudio_url: str | None = None) -> None:
         """Live switch between ah-core's own llama-server and an LM Studio server."""
@@ -116,6 +187,7 @@ class Core:
     def apply_settings(self) -> None:
         """Settings saved from the UI that matter to the running agent and voice take effect now."""
         self.agent.cfg = self.cfg
+        self.runtime.cfg = self.cfg  # the models folder (llm.models_dir) and the game model
         self.agent._system.clear()  # the language rule lives in the system prompt
         self._calendar_tools()
         if self.voice:
@@ -150,6 +222,7 @@ class Core:
                 logger.exception("voice for persona {}: {}", p.id, e)
                 self.events.publish("error", component="tts", message=str(e))
         self.push_profile(p)
+        asyncio.create_task(self._persona_model(), name="model")  # its own model if it has one; a warm cache either way
         self.events.publish("persona", id=p.id, name=p.name)
         logger.info("persona is now {} ({})", p.name, p.id)
         return p
@@ -177,12 +250,21 @@ class Core:
         asyncio.create_task(self.userbot.run(), name="userbot")
 
     async def control(self, cmd: str) -> dict:
+        if cmd == "clear_context":  # every conversation, not just the voice one; needs no voice session
+            n = self.agent.clear_context()
+            self.events.publish("control", cmd=cmd)
+            self.agent.warm()  # the cache held the old history: rebuild it for the next turn
+            return {"ok": True, "cleared": n}
+        if cmd == "stop":  # the reply being spoken, and every run generating right now (console, Telegram…)
+            self.agent.stopped_at = time.perf_counter()
+            if self.voice and self.voice.session:
+                self.voice.session.interrupt(force=True)  # unforced, LiveKit may let the speech finish
+            self.events.publish("control", cmd=cmd)
+            return {"ok": True}
         if not self.voice:
             return {"ok": False, "error": "voice session not running"}
         if cmd in ("mute", "unmute"):
             self.voice.set_mic(muted=cmd == "mute")
-        elif cmd == "stop" and self.voice.session:
-            self.voice.session.interrupt()
         elif cmd == "new_conversation":
             self.agent.new_session("desktop-voice")
         else:
@@ -230,11 +312,36 @@ async def amain(args) -> None:
         try:  # an unreachable LM Studio or a missing token is reported in Settings, not a crash
             await core.runtime.start()
             await core.runtime.ensure_loaded(core.runtime.model)
+            core.agent.model = core.runtime.model
             core.llm_status = "loaded"
+            if not await core.follow_model():  # the active persona's own model, or the game one (it warms itself)
+                core.agent.warm()
         except Exception as e:
             core.llm_status = f"error: {e}"
             logger.error("LLM ({}): {}", core.runtime.kind, e)
             core.events.publish("error", component="llm", message=str(e))
+            await fallback_llm(str(e))
+
+    async def fallback_llm(why: str) -> None:
+        """The desk model didn't load (moved, deleted, too big): rather than no model at all, the game model or the
+        smallest installed one that does tools. Settings still shows the error, and picking a model fixes it."""
+        if core.runtime.kind != "llama":
+            return
+        try:
+            models = [m for m in await core.runtime.models() if m["supported"] and m["tools_ok"] and m["id"] != core.runtime.model]
+        except Exception:
+            return
+        pick = next((m for m in models if m["id"] == core.cfg.llm.game_model.lower()), None) or \
+            min(models, key=lambda m: m["size_gb"], default=None)
+        if not pick:
+            return
+        try:
+            await core.runtime.restart()  # a router stuck on the failed load answers nothing else
+            await core.runtime.ensure_loaded(pick["id"])
+            core.agent.model, core.llm_status = pick["id"], f"loaded {pick['id']} (fallback: {why[:120]})"
+            logger.warning("LLM: fell back to {} because {}", pick["id"], why)
+        except Exception as e2:
+            logger.error("LLM fallback to {} failed too: {}", pick["id"], e2)
 
     # The model load (~30 s) and the MCP servers (up to 30 s each when one hangs) run while the voices load:
     # at sign-in, voice used to wait ~100 s behind them. Tools appear in the agent as their servers answer.

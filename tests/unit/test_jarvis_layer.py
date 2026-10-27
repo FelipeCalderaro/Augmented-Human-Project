@@ -86,7 +86,11 @@ def test_a_done_followup_is_not_raised_again_after_a_restart(tmp_path, monkeypat
 def test_ritual_missed_earlier_today_runs_late():
     """The weekday morning brief had never run: the PC was off at 08:30, so it was marked missed every day."""
     jobs, _ = make()
-    morning = datetime.now().replace(second=0, microsecond=0) - timedelta(minutes=90)
+    import pytest
+    now = datetime.now().replace(second=0, microsecond=0)
+    if now.hour < 2:  # "missed earlier today, past the grace period" can't exist yet just after midnight
+        pytest.skip("needs the day to be at least 2 h old")
+    morning = now - timedelta(minutes=90)
     jobs.db.execute("UPDATE jobs SET next_run=?, kind='daily' WHERE id='morning'", (morning.timestamp(),))
     jobs._catch_up()
     nxt, missed = jobs.db.execute("SELECT next_run, missed FROM jobs WHERE id='morning'").fetchone()
@@ -371,7 +375,7 @@ def test_voice_says_no_stale_ack_and_no_back_to_back_fillers():
 
     cfg = Config()
     cfg.agent.ack_delay_ms, cfg.agent.filler_ms = 100, 100
-    agent = Agent(cfg, Slow("Sure.", "Done."), Persona(id="v", name="V", soul="x"))
+    agent = Agent(cfg, Slow("Sure.", "Okay."), Persona(id="v", name="V", soul="x"))  # "Done." alone is a claim now
     voice = FakeVoice()
     voice.working, voice.last_tool = True, "list_events"  # left over from a cancelled run
     voice.committed = asyncio.Event()
@@ -384,7 +388,7 @@ def test_voice_says_no_stale_ack_and_no_back_to_back_fillers():
     first = asyncio.run(reply("hello"))
     assert "Checking your calendar" not in first and first.split()[0] in ("Hmm.", "Right.", "Let", "Sure.")
     second = asyncio.run(reply("again"))
-    assert second == "Done."  # a filler 2 minutes ago: no second one
+    assert second == "Okay."  # a filler 2 minutes ago: no second one
 
 
 def test_reflection_learns_goals(tmp_path, monkeypatch):
@@ -417,3 +421,28 @@ def test_background_work_spends_no_interruptions_and_the_phone_counts(tmp_path, 
     kinds = {k: t for k, t in ini.triggers([], now)}
     assert "1.7 h" in kinds["rest"] and "384" in kinds["move"] and "12%" in kinds["battery"]
     assert not ini.triggers([], now + 300)  # once a day
+
+
+def test_initiative_says_only_a_say_or_do_answer_never_its_reasoning():
+    """Mistral answered with its deliberation and it was read out loud at the PC."""
+    from ah.agent.initiative import spoken
+    assert spoken("SAY: Your timesheet is due at 15:30.") == "Your timesheet is due at 15:30."
+    assert spoken("do: read_email abc and summarize") == "DO: read_email abc and summarize"
+    assert spoken("NONE") == "" and spoken("")  == ""
+    assert spoken("The user has already been reminded to fill out their timesheet; it would be noise to bring it up.") == ""
+
+
+def test_initiative_work_that_failed_is_not_announced_and_low_notes_are_not_spoken(monkeypatch):
+    import types as _types
+    told, msgs = [], []
+    voice = _types.SimpleNamespace(session=True, say_proactive=lambda t: told.append(t), muted=False)
+    core = _types.SimpleNamespace(voice=voice, discord=None, userbot=None, profile="desk", telegram=None)
+    monkeypatch.setattr(desk, "presence", lambda c: {"at_pc": True, "muted": False, "phone": {}})
+
+    async def message(c, text, voice=False, silent=False):
+        msgs.append((text, silent))
+        return "Telegram"
+    monkeypatch.setattr(desk, "message_owner", message)
+    asyncio.run(desk._notify(core, "browseros-neo is down", "low"))
+    asyncio.run(desk._notify(core, "Your call is in 5 minutes", "normal"))
+    assert told == ["Your call is in 5 minutes"] and msgs == [("browseros-neo is down", True)]

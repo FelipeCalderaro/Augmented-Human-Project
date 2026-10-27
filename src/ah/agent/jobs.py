@@ -73,6 +73,7 @@ class Delegate(BaseModel):
 
 
 # HAR-05: subagent roles, after Harness²'s subagents component: one focus each, stated up front.
+INITIATIVE = "(On your own initiative, because:"  # how initiative.py frames the work it starts by itself
 ROLES = {
     "general": "",
     "researcher": "(Role: researcher. Find the answer with your read tools, check it against a second source when "
@@ -277,6 +278,8 @@ class Jobs:
                 return "That one-off time has passed: give it a new time first."
             self.db.execute("UPDATE jobs SET enabled=?, missed=0" + (", next_run=?" if nxt else "") + " WHERE id=?",
                             (int(on), *( [nxt.timestamp()] if nxt else []), jid))
+            if not on:
+                memory.close_loops(f"[job {jid}]")
         logger.info("job {} edited in Settings ({})", jid, ", ".join(fields))
         return ""
 
@@ -285,6 +288,7 @@ class Jobs:
             self.db.execute("UPDATE jobs SET enabled=0 WHERE id=?", (jid,))
             return "switched off"
         n = self.db.execute("DELETE FROM jobs WHERE id=?", (jid,)).rowcount
+        memory.close_loops(f"[job {jid}]")  # and the follow-up that was waiting on it
         logger.info("job {} deleted in Settings", jid)
         return "deleted" if n else ""
 
@@ -308,6 +312,8 @@ class Jobs:
 
     async def cancel_job(self, id: str) -> tuple[bool, str]:
         n = self.db.execute("UPDATE jobs SET enabled=0 WHERE id=?", (id,)).rowcount
+        if n:  # its follow-up goes too: a cancelled "fill timesheet" kept being brought up
+            memory.close_loops(f"[job {id}]")
         return (True, f"Cancelled job {id}.") if n else (False, f"No job {id}.")
 
     # --- loops ------------------------------------------------------------------------------------
@@ -334,9 +340,20 @@ class Jobs:
             logger.info("job {} missed while the PC was off", jid)
 
     async def _scheduler(self) -> None:
-        last_cleanup = 0.0
+        last_cleanup, started = 0.0, time.time()
+        tidied = memory.path("loops").with_name("TIDIED")  # the day it last tidied, across restarts
         while True:
             now = time.time()
+            today = time.strftime("%Y-%m-%d")
+            # Memory tidy once a day; not in the first 10 min, when the model is warming its cache.
+            if now - started > 600 and (tidied.read_text("utf-8").strip() if tidied.exists() else "") != today:
+                tidied.write_text(today, "utf-8")
+                from ah.agent import tidy
+
+                try:
+                    await tidy.tidy(self.core)
+                except Exception as e:
+                    logger.warning("tidy: {}", e)
             for jid, kind, spec, prompt, skill in self.db.execute(
                     "SELECT id, kind, spec, prompt, skill FROM jobs WHERE enabled=1 AND next_run <= ?", (now,)).fetchall():
                 n = next_run(kind, json.loads(spec), datetime.now())
@@ -381,12 +398,14 @@ class Jobs:
             tid, task, deliver, *rest = await self.queue.get()
             channel = rest[0] if rest else "background"
             self.tasks.setdefault(tid, {"task": task, "state": "queued", "result": ""})["state"] = "running"
-            text, err = [], ""
+            text, err, tools_ok = [], "", []
             try:
                 async with contextlib.aclosing(self.core.agent.run(f"task:{tid}", task, channel)) as events:
                     async for ev in events:
                         if ev.type == "text_delta":
                             text.append(ev.text)
+                        elif ev.type == "tool_completed":
+                            tools_ok.append(bool(ev.data.get("ok")))
                         elif ev.type == "approval_request":
                             asyncio.create_task(self.core.ask_approval(ev.data))
                         elif ev.type == "error":
@@ -418,8 +437,15 @@ class Jobs:
                 logger.info("watch {} came true", deliver[6:])
                 await self.core.notify(watched(result), "high")
             elif deliver == "notify":
-                from ah.agent import report
+                from ah.agent import desk, report
 
+                if INITIATIVE in task:  # its own idea, not something they asked for
+                    if err or (tools_ok and not any(tools_ok)):  # every attempt failed: nothing worth their time
+                        logger.info("initiative work {} failed; not telling them: {}", tid, (err or result)[:160])
+                        continue
+                    if not report.is_report(result):  # a note, not an announcement: never read out at the desk
+                        await desk.message_owner(self.core, result, silent=True)
+                        continue
                 if not err and report.is_report(result):  # a brief, research: spoken summary + PDF on Telegram
                     await report.deliver(self.core, result)
                 else:

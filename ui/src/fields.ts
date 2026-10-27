@@ -24,7 +24,7 @@ export const SECTION_TITLES: Record<string, string> = {
   vad: "Voice detection", bargein: "Interrupting", games: "Game profile", presence: "At the PC",
   telegram: "Telegram", calendar: "Calendar", discord: "Discord", scheduler: "Scheduled jobs",
   companion: "Starting conversations", privacy: "Privacy", avatar: "Avatar", phone: "Phone location", harness: "Nightly review", anilist: "AniList",
-  money: "Money (Open Finance)", steam: "Steam",
+  money: "Money (Open Finance)", steam: "Steam", agent: "Conversation memory and limits",
 };
 
 const SECONDS = (xs: number[]): Opt[] => xs.map((s) => ({ value: s, label: s < 60 ? `${s} s` : `${s / 60} min` }));
@@ -104,6 +104,22 @@ export const FIELDS: Record<string, Meta> = {
   "tts.first_clause": { label: "Start the first sentence at a comma", hint: "Only the reply's first sentence: faster first word, one comma's worth of a sentence-ending tone." },
   "agent.filler_ms": { label: "Say “Hmm.” after a silence of", hint: "When the reply isn't ready yet. 0 turns it off.", unit: "ms",
     options: [0, 1000, 1500, 2000, 3000].map((v) => ({ value: v, label: v ? `${v} ms` : "Off" })) },
+  "agent.voice_history_tokens": { label: "Compact voice conversations past", hint: "Older turns become a short summary so replies stay fast. Spoken prompts are kept small: every token waits before the first word.",
+    options: [1500, 2500, 4000, 6000].map((v) => ({ value: v, label: `${v / 1000}k tokens` })) },
+  "agent.text_history_tokens": { label: "Compact text conversations past", hint: "Console, Telegram and Discord. Lower keeps the model on the current request; higher remembers more word for word.",
+    options: [4000, 8000, 12000, 16000, 24000].map((v) => ({ value: v, label: `${v / 1000}k tokens` })) },
+  "agent.keep_recent": { label: "Keep word for word after compacting", hint: "None leaves only the summary of what you were talking about.",
+    options: [0, 2, 4, 6, 10].map((v) => ({ value: v, label: v ? `Last ${v} messages` : "None, only the summary" })) },
+  "agent.voice_max_tokens": { label: "Longest spoken reply", unit: "tokens", advanced: true },
+  "agent.max_tokens": { label: "Longest text reply per step", unit: "tokens", advanced: true },
+  "agent.voice_max_steps": { label: "Tool steps per spoken request", advanced: true },
+  "agent.background_max_steps": { label: "Tool steps per background task", advanced: true },
+  "agent.ack_delay_ms": { label: "Acknowledge after", unit: "ms", advanced: true },
+  "agent.approval_timeout_s_voice": { label: "Wait for a spoken yes/no", unit: "s", advanced: true },
+  "agent.approval_timeout_min_telegram": { label: "Wait for a yes/no on Telegram", unit: "min", advanced: true },
+  "agent.game_background": { label: "Background work while gaming", advanced: true },
+  "agent.disabled_tools": { label: "Switched-off tools", hidden: true },  // the console's Tools drawer
+  "avatar.show_at_start": { label: "Show the avatar at start", hint: "Off: it starts hidden but keeps listening (it holds the mic). The tray's Show / hide avatar brings it back." },
   "llm.voice_model": { label: "Voice model (LM Studio)", hint: "A smaller model just for spoken replies answers sooner. Empty: the main model." },
   "llm.draft_model": { label: "Draft model (LM Studio)", hint: "A tiny model of the same family for speculative decoding on spoken replies: faster, same answers. Empty: off." },
   "tts.fishspeech_url": { label: "Fish Speech server", advanced: true },
@@ -209,6 +225,8 @@ export const FIELDS: Record<string, Meta> = {
   "privacy.store_audio": { label: "Save audio recordings", hint: "For debugging only. Off keeps no audio on disk." },
 
   // avatar
+  "avatar.start_window": { label: "Open at start", hint: "The window shown when the app starts. Whether the avatar shows too is the next setting.",
+    options: [{ value: "avatar", label: "Floating avatar" }, { value: "console", label: "Console" }] },
   "avatar.kind": { label: "Avatar", options: [{ value: "sphere", label: "Orb" }, { value: "vrm", label: "3D model (VRM)" }] },
   "avatar.active": { label: "3D model", hint: ".vrm files in models\\avatars.", options: "avatars" },
   "avatar.hide_in_game": { label: "Hide while gaming" },

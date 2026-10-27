@@ -31,12 +31,31 @@ def title_of(text: str) -> str:
     return (m[1] if m else text.strip().split("\n")[0])[:80].strip("*# ") or "Report"
 
 
+LINK = re.compile(r"\[([^\]]+)\]\((https?://[^)\s]+)\)|<(https?://[^>\s]+)>|(https?://[^\s<>()\[\]]+[^\s<>()\[\].,;:!?'\"])")
+
+
+def _short(url: str) -> str:
+    """store.steampowered.com/app/3008130/Dying_Light… : readable, still the real link underneath."""
+    s = re.sub(r"^https?://(www\.)?", "", url).rstrip("/")
+    return s if len(s) <= 60 else s[:57] + "…"
+
+
 def _inline(s: str) -> str:
-    s = html.escape(s)
+    # Links first, out of the way: escaping turned <https://…> (how models write them) into plain text, and the
+    # bold/italic rules mangled URLs with * or _ in them.
+    links: list[str] = []
+
+    def keep(m: re.Match) -> str:
+        url = m[2] or m[3] or m[4]
+        text = _inline(m[1]) if m[1] else html.escape(_short(url))
+        links.append(f'<a href="{html.escape(url, quote=True)}"{"" if m[1] else " class=url"}>{text}</a>')
+        return f"\x00{len(links) - 1}\x00"
+
+    s = html.escape(LINK.sub(keep, s), quote=False)
     s = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s)
-    s = re.sub(r"(?<!\*)\*(?!\s)(.+?)(?<!\s)\*", r"<i>\1</i>", s)
+    s = re.sub(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])", r"<i>\1</i>", s)
     s = re.sub(r"`(.+?)`", r"<code>\1</code>", s)
-    return re.sub(r"\[(.+?)\]\((https?://[^)\s]+)\)", r'<a href="\2">\1</a>', s)
+    return re.sub(r"\x00(\d+)\x00", lambda m: links[int(m[1])], s)
 
 
 def to_html(md: str) -> str:
@@ -65,13 +84,20 @@ def to_html(md: str) -> str:
             if not rows:
                 flush()
             rows.append(s)
+        elif re.fullmatch(r"(-{3,}|\*{3,}|_{3,})", s):
+            flush()
+            out.append("<hr>")
+        elif s.startswith(">"):
+            flush()
+            out.append(f"<blockquote>{_inline(s.lstrip('> '))}</blockquote>")
         elif m := re.match(r"([-*•]|\d+[.)]) +(.+)", s):
             kind = "ol" if m[1][0].isdigit() else "ul"
-            if lst != kind:
+            sub = len(line) - len(line.lstrip()) >= 2  # "  - Link: …" under an item: one level of nesting
+            if lst != kind and not (sub and lst):
                 flush()
                 out.append(f"<{kind}>")
                 lst = kind
-            out.append(f"<li>{_inline(m[2])}</li>")
+            out.append(f"<li{' class=sub' if sub else ''}>{_inline(m[2])}</li>")
         elif not s:
             flush()
         else:
@@ -82,41 +108,68 @@ def to_html(md: str) -> str:
     return "\n".join(out)
 
 
+# Inkwright newsprint: ink on warm paper, one proof-red accent, the persona's color as its mark. Fonts from Google
+# Fonts when online (Edge waits for them), the system's otherwise. Page numbers: @page margin boxes (Chromium 131+).
+FONTS = ("https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900"
+         "&family=IBM+Plex+Mono:wght@400;500;600&display=block")
 CSS = """
-@page { size: A4; margin: 16mm 16mm 18mm; }
+@page { size: A4; margin: 14mm 15mm 18mm; background: #f4f2ec;
+  @bottom-left { content: var(--foot); font: 7pt "IBM Plex Mono", Consolas, monospace; letter-spacing: .08em; color: #8c897f; text-transform: uppercase; }
+  @bottom-right { content: counter(page) " / " counter(pages); font: 7pt "IBM Plex Mono", Consolas, monospace; color: #8c897f; } }
 * { box-sizing: border-box; }
-body { margin: 0; color: #0e0e0d; font: 10.5pt/1.55 "Archivo", "Arial Narrow", Arial, sans-serif;
+html { background: #f4f2ec; }
+body { margin: 0; color: #0e0e0d; font: 10.5pt/1.58 "Archivo", "Arial Narrow", Arial, sans-serif; counter-reset: sec;
   -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-.mast { display: flex; align-items: center; gap: 10px; padding-bottom: 8px; border-bottom: 4px solid #0e0e0d; }
-.sw { width: 18px; height: 18px; background: var(--c); border: 1px solid #0e0e0d; }
-.name { font: 900 24pt/1 "Archivo", "Arial Narrow", Arial, sans-serif; font-stretch: 125%; text-transform: uppercase; letter-spacing: -.01em; }
-.meta, h3, th, .foot { font-family: "IBM Plex Mono", Consolas, monospace; text-transform: uppercase; letter-spacing: .08em; }
-.meta { margin: 6px 0 18px; padding-bottom: 6px; border-bottom: 1px solid #b9b5aa; font-size: 8pt; color: #4f4d46; display: flex; justify-content: space-between; }
-h1 { margin: 0 0 14px; font: 800 22pt/1.08 "Archivo", "Arial Narrow", Arial, sans-serif; font-stretch: 112%; }
-h2 { margin: 22px 0 8px; font: 700 13pt/1.2 "Archivo", Arial, sans-serif; break-after: avoid; }
-h2::before { content: ""; display: block; width: 28px; height: 3px; margin-bottom: 6px; background: #d42a10; }
-h3, h4 { margin: 16px 0 6px; font-size: 8.5pt; color: #4f4d46; break-after: avoid; }
-p { margin: 0 0 8px; } ul, ol { margin: 0 0 10px; padding-left: 18px; } li { margin: 2px 0; }
-ul li::marker { content: "■  "; color: #d42a10; font-size: 7pt; }
-table { width: 100%; border-collapse: collapse; margin: 6px 0 14px; font-size: 9.5pt; break-inside: avoid; }
-th { text-align: left; font-size: 7.5pt; font-weight: 500; color: #4f4d46; padding: 6px 8px; border-bottom: 2px solid #0e0e0d; }
+.mono, .meta, h3, h4, th, .kicker { font-family: "IBM Plex Mono", Consolas, monospace; text-transform: uppercase; letter-spacing: .08em; }
+.mast { display: flex; align-items: stretch; background: #0e0e0d; color: #f4f2ec; }
+.mast .sw { width: 14mm; background: var(--c); }
+.mast .id { flex: 1; padding: 9px 14px 8px; }
+.kicker { font-size: 7pt; color: #a3a097; }
+.name { font: 900 26pt/1 "Archivo", "Arial Narrow", Arial, sans-serif; font-stretch: 125%; text-transform: uppercase; letter-spacing: -.01em; }
+.mast .when { align-self: flex-end; padding: 0 14px 9px; font: 500 7.5pt "IBM Plex Mono", Consolas, monospace; letter-spacing: .08em; text-transform: uppercase; color: #a3a097; text-align: right; }
+.rule { height: 4px; background: #d42a10; margin-bottom: 18px; }
+h1 { margin: 0 0 12px; font: 850 24pt/1.05 "Archivo", "Arial Narrow", Arial, sans-serif; font-stretch: 112%; letter-spacing: -.01em; }
+.lede { font-size: 12.5pt; line-height: 1.5; padding: 2px 0 2px 12px; border-left: 4px solid var(--c); margin: 0 0 16px; }
+h2 { counter-increment: sec; margin: 22px 0 8px; padding-top: 7px; border-top: 2px solid #0e0e0d;
+  font: 750 13.5pt/1.2 "Archivo", Arial, sans-serif; font-stretch: 106%; break-after: avoid; }
+h2::before { content: counter(sec, decimal-leading-zero); font: 600 8pt "IBM Plex Mono", Consolas, monospace; color: #d42a10; margin-right: 8px; vertical-align: 2px; }
+h3, h4 { margin: 16px 0 6px; font-size: 8.5pt; font-weight: 600; color: #4f4d46; break-after: avoid; }
+p { margin: 0 0 8px; orphans: 3; widows: 3; }
+ul, ol { margin: 0 0 10px; padding-left: 18px; } ol { padding-left: 26px; } li { margin: 3px 0; break-inside: avoid; }
+ul > li::marker { content: "■  "; color: var(--c); font-size: 7pt; }
+ol > li::marker { font: 600 8.5pt "IBM Plex Mono", Consolas, monospace; color: #d42a10; }
+li.sub { list-style: none; margin: 0 0 6px 4px; font-size: 9.5pt; color: #4f4d46; }
+li.sub::marker { content: ""; }
+blockquote { margin: 10px 0; padding: 8px 12px; background: #e9e6de; border-left: 3px solid #0e0e0d; font-style: italic; }
+hr { border: 0; border-top: 1px dashed #b9b5aa; margin: 16px 0; }
+table { width: 100%; border-collapse: collapse; margin: 6px 0 14px; font-size: 9.5pt; break-inside: auto; }
+tr { break-inside: avoid; }
+th { text-align: left; font-size: 7pt; font-weight: 600; color: #f4f2ec; background: #0e0e0d; padding: 6px 8px; }
 td { padding: 6px 8px; border-bottom: 1px solid #b9b5aa; vertical-align: top; }
-tr:nth-child(even) td { background: #efede7; }
-code { font: 9pt "IBM Plex Mono", Consolas, monospace; background: #d6d3ca; padding: 0 3px; }
-a { color: #0079ad; }
-.foot { margin-top: 24px; padding-top: 6px; border-top: 1px solid #b9b5aa; font-size: 7pt; color: #8c897f; }
+tr:nth-child(even) td { background: #ebe8e0; }
+code { font: 8.5pt "IBM Plex Mono", Consolas, monospace; background: #dedbd2; padding: 1px 4px; }
+a { color: #0061a0; text-decoration: none; border-bottom: 1px solid #9cc2dc; }
+a.url { font: 8.5pt "IBM Plex Mono", Consolas, monospace; overflow-wrap: anywhere; }
+a::after { content: " ↗"; font-size: .8em; color: #8c897f; }
+b { font-weight: 750; }
 """
 
 
 def page(md: str, persona: str, color: str, when: float | None = None) -> str:
     when = when or time.time()
     body = to_html(md)
+    # The opening paragraph, before any section, reads as the summary.
+    if (p := body.find("<p>")) != -1 and (body.find("<h2") == -1 or p < body.find("<h2")):
+        body = body[:p] + '<p class="lede">' + body[p + 3:]
     stamp = time.strftime("%a %d %b %Y · %H:%M", time.localtime(when))
+    foot = re.sub(r'["\\<>]', "", f"Augmented Human · {persona} · {time.strftime('%d %b %Y', time.localtime(when))}")
+    css = CSS.replace("var(--foot)", f'"{foot}"')  # the page's margin boxes don't see the body's variables
     return (f'<!doctype html><html><head><meta charset="utf-8"><title>{html.escape(title_of(md))}</title>'
-            f"<style>{CSS}</style></head><body style=\"--c:{html.escape(color)}\">"
-            f'<div class="mast"><span class="sw"></span><span class="name">{html.escape(persona)}</span></div>'
-            f'<div class="meta"><span>Report</span><span>{stamp}</span></div>{body}'
-            f'<div class="foot">Augmented Human · {html.escape(persona)} · {stamp}</div></body></html>')
+            f'<link rel="stylesheet" href="{html.escape(FONTS)}"><style>{css}</style></head>'
+            f'<body style="--c:{html.escape(color)}">'
+            f'<div class="mast"><span class="sw"></span><div class="id"><div class="kicker">Report</div>'
+            f'<div class="name">{html.escape(persona)}</div></div><div class="when">{stamp}</div></div>'
+            f'<div class="rule"></div>{body}</body></html>')
 
 
 async def render(md: str, persona: str, color: str) -> Path | None:
@@ -133,7 +186,8 @@ async def render(md: str, persona: str, color: str) -> Path | None:
     with tempfile.TemporaryDirectory() as profile:  # its own profile: never attaches to the user's open Edge
         proc = await asyncio.create_subprocess_exec(
             str(edge), "--headless=new", "--disable-gpu", "--no-first-run", f"--user-data-dir={profile}",
-            "--no-pdf-header-footer", f"--print-to-pdf={pdf}", src.as_uri(),
+            "--no-pdf-header-footer", "--virtual-time-budget=10000",  # time for the web fonts before printing
+            f"--print-to-pdf={pdf}", src.as_uri(),
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
         try:
             await asyncio.wait_for(proc.wait(), 90)

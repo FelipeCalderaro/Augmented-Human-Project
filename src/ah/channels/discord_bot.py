@@ -1226,6 +1226,9 @@ class DiscordBot:
                     asyncio.create_task(self._greet(channel))
 
             logger.info("Discord: joined {}", channel.name)
+            from ah import flow  # the Flow view and the console's ring light the Discord voice rows: connected
+            flow.emit("ch:discord_voice", "agent", f"joined #{channel.name}")
+            flow.emit("agent", "out:discord_voice", f"in #{channel.name}")
 
     async def leave(self) -> None:
         async with self._voice_lock:
@@ -1248,6 +1251,8 @@ class DiscordBot:
                     logger.exception("Failed to disconnect Discord voice client")
 
                 logger.info("Discord: left the call")
+                from ah import flow
+                flow.emit("ch:discord_voice", "agent", "left the call")
 
             with self.lock:
                 self.speech.clear()
@@ -1643,9 +1648,11 @@ class DiscordBot:
 
             # Group-chat suppression has priority over implicit follow-up, but not over an answer to her own last
             # reply. Explicitly addressing the persona always overrides it.
+            from ah import flow  # heard, and why it was held back: visible in the Flow view (never what was said)
             if reply_to_me:
                 logger.info("Discord speech answers the persona's last reply: user={}", _user_name(user))
             elif group_active and not explicit:
+                flow.emit("ch:discord_voice", "gate", f"{_user_name(user)}: group talk, not addressed by name")
                 logger.info(
                     "Discord speech ignored: user={} reason=group_conversation "
                     "explicit={} follow_up={} persona={!r}",
@@ -1657,6 +1664,7 @@ class DiscordBot:
                 return
 
             if not explicit and not follow and not reply_to_me:
+                flow.emit("ch:discord_voice", "gate", f"{_user_name(user)}: not addressed")
                 logger.info(
                     "Discord speech ignored: user={} reason=not_addressed "
                     "persona={!r} follow_up={} group_conversation={} "

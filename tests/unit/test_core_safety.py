@@ -212,7 +212,7 @@ def test_voice_requests_use_the_voice_slot_and_no_thinking():
     asyncio.run(run(a, "hi", "voice"))
     asyncio.run(run(a, "hi", "background", "b"))
     assert s.bodies[0]["id_slot"] == 0 and s.bodies[0]["chat_template_kwargs"] == {"enable_thinking": False}
-    assert s.bodies[1]["id_slot"] == 1
+    assert s.bodies[1]["id_slot"] == 2  # background work has its own slot: it no longer evicts the conversations'
 
 
 def test_problems_are_counted_for_settings():

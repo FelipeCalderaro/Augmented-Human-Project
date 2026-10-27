@@ -1,4 +1,4 @@
-﻿/* App layout on top of inkwright.css (the design system). Square, ruled, type-led. */
+/* App layout on top of inkwright.css (the design system). Square, ruled, type-led. */
 html, body, #root { margin: 0; height: 100%; }
 .settings-body { background: var(--paper-0); }
 .avatar-body { background: transparent; overflow: hidden; }
@@ -15,7 +15,13 @@ html, body, #root { margin: 0; height: 100%; }
 .brand__name { font: 900 40px/0.9 var(--font-sans); font-stretch: 125%; letter-spacing: -0.02em; margin-bottom: var(--space-2); }
 .rail__status { padding: var(--space-3) var(--space-4); display: grid; gap: var(--space-2); border-bottom: var(--stroke-hair) solid var(--rule); }
 .statusline { display: grid; grid-template-columns: 52px auto minmax(0, 1fr); gap: var(--space-2); align-items: center; }
-.statusline__v { font-size: 11px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.statusline__v { font-size: 11px; color: var(--ink-2); overflow-wrap: anywhere; }  /* whole, not "mistral-small…" */
+.statusline { align-items: start; }
+.rail__status-sum { display: flex; align-items: center; gap: var(--space-2); cursor: pointer; list-style: none; font: 500 12px/1.4 var(--font-mono); color: var(--ink); min-height: 28px; }
+.rail__status-sum::-webkit-details-marker { display: none; }
+.rail__status-sum::after { content: "+"; margin-left: auto; color: var(--ink-3); }
+.rail__status[open] > .rail__status-sum::after { content: "−"; }
+.rail__status-sum:focus-visible { outline: var(--stroke-rule) solid var(--plate-cyan); outline-offset: 2px; }
 .rail__search { padding: var(--space-3) var(--space-4) 0; }
 .rail__nav { display: flex; flex-direction: column; padding: var(--space-2) 0 var(--space-4); }
 .navgroup { display: flex; flex-direction: column; }
@@ -56,6 +62,10 @@ html, body, #root { margin: 0; height: 100%; }
 .row__hint { font-size: 13px; line-height: 1.5; color: var(--ink-2); }
 .row__ctl { min-width: 0; }
 .row__state { display: flex; gap: var(--space-2); align-items: center; font: 400 11px/1.3 var(--font-mono); color: var(--ink-2); min-width: 0; }
+.row__reset { background: none; border: 0; padding: var(--space-2) 0; min-height: 32px; cursor: pointer; font: inherit; color: var(--ink-2); text-decoration: underline dotted; text-underline-offset: 3px; }
+.row__reset:hover, .row__reset:focus-visible { color: var(--ink); }
+.restart-bar { position: sticky; top: 0; z-index: 2; padding: var(--space-2) var(--space-3); background: var(--paper-1); border: var(--stroke-hair) solid var(--rule); }
+.restart-bar .iw-btn { margin-left: auto; }
 .advanced { margin-top: var(--space-3); border-top: var(--stroke-hair) dashed var(--rule); }
 .advanced > summary { cursor: pointer; padding: var(--space-3) 0; list-style: none; display: flex; gap: var(--space-2); align-items: center; min-height: 36px; }
 .advanced > summary::before { content: "+"; font: 600 13px/1 var(--font-mono); width: 1em; color: var(--ink); }
@@ -117,7 +127,8 @@ html, body, #root { margin: 0; height: 100%; }
 .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: var(--space-4) var(--space-6); }
 .sub { margin: var(--space-6) 0 var(--space-3); padding-top: var(--space-3); border-top: var(--stroke-hair) solid var(--rule); }
 .color-box input[type="color"] { width: 40px; height: 100%; border: 0; padding: 0; background: none; cursor: pointer; }
-.iw-select { appearance: none; cursor: pointer; background: transparent; padding-right: var(--space-8); }
+.iw-select { appearance: none; cursor: pointer; background: transparent; padding-right: var(--space-8);
+  width: 100%; min-width: 0; text-overflow: ellipsis; }  /* a native select is as wide as its longest option: it pushed out of its column */
 .iw-select option { background: var(--paper-2); color: var(--ink); }
 .iw-select-box { position: relative; }
 .iw-select-box::after { content: ""; position: absolute; right: var(--space-3); top: 50%; width: 7px; height: 7px; margin-top: -6px;
@@ -351,3 +362,7 @@ html, body, #root { margin: 0; height: 100%; }
 .bd-bars .bd-out { fill: var(--proof); }
 .bd-labels { display: flex; margin-top: var(--space-1); font: 500 10px/1 var(--font-mono); color: var(--ink-3); }
 .bd-labels span { flex: 1; text-align: center; overflow: hidden; }
+
+/* Settings → Models (Get models) */
+.row-gap { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.linkish { background: none; border: 0; padding: 0; color: var(--plate-cyan); font: inherit; cursor: pointer; text-decoration: underline; }

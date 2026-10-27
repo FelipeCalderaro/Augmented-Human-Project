@@ -196,6 +196,8 @@ async def watch_games(core) -> None:
                 if profile == "desk":
                     core.game = ""
                 logger.info("profile: {}{}", profile, f" ({core.game})" if core.game else "")
+                if hasattr(core, "follow_model"):  # the game model while gaming, back to the desk one after
+                    asyncio.create_task(core.follow_model(), name="model")
         except Exception as e:
             logger.debug("game detection: {}", e)
 
@@ -286,7 +288,9 @@ async def _notify(core, text: str, urgency: str) -> str:
         await ub.say(text)
         return "said in the Telegram call"
     desk_ok = bool(voice and voice.session and not p["muted"])
-    if p["at_pc"] and desk_ok and (core.profile != "game" or urgency == "high"):
+    # Low urgency (a module down, a heads-up that can wait) is a note to read later, never said out loud over what
+    # they're doing: the doctor's "browseros-neo is down" kept interrupting at the desk.
+    if p["at_pc"] and desk_ok and urgency != "low" and (core.profile != "game" or urgency == "high"):
         voice.say_proactive(text)
         return "spoken at the PC"
     ph = p["phone"]
@@ -385,9 +389,10 @@ def tools(core) -> list[Tool]:
              "when they explicitly ask for a Discord call. Says the reason when they pick up and stays on for a "
              "conversation. If it fails, tell them the reason it gives, word for word: don't guess another.",
              call_user, CallUser),
-        Tool("end_call", "Hang up the voice call you're in (Telegram or Discord). Say a short goodbye in the same "
-             "reply; the call ends after it's spoken. Use it once the call's purpose is done: they answered, approved "
-             "or declined, or said goodbye.", end_call, channels=OWNER_CHANNELS | {"discord_voice"}),
+        Tool("end_call", "Hang up the voice call you're in (Telegram or Discord). When they said goodbye, say a short "
+             "goodbye in the same reply and the call ends after it. Otherwise it doesn't hang up yet: ask whether "
+             "they still need you, and their yes ends it. Use it once the call's purpose looks done.",
+             end_call, channels=OWNER_CHANNELS | {"discord_voice"}),
         Tool("speak", "Say something out loud at the PC later, when nobody is talking (not for replying now).",
              speak, Speak),
         Tool("get_presence", "Is the user at the PC? Last voice and input, profile, game, mute, and where their "

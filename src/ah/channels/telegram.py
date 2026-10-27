@@ -251,6 +251,17 @@ class Telegram:
         await self.call("sendDocument", form, timeout=60)
         return True
 
+    async def send_video(self, path: str, caption: str) -> None:
+        """An animation (agent/animate.py), playable in the chat."""
+        from pathlib import Path
+
+        form = aiohttp.FormData()
+        form.add_field("chat_id", str(self.owner))
+        form.add_field("caption", caption[:1024])
+        form.add_field("supports_streaming", "true")
+        form.add_field("video", Path(path).read_bytes(), filename=Path(path).name, content_type="video/mp4")
+        await self.call("sendVideo", form, timeout=120)
+
     async def _send_voice(self, chat, text: str) -> None:
         ogg = await notes.synthesize(self.core, text)
         form = aiohttp.FormData()

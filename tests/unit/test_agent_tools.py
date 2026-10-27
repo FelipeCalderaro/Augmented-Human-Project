@@ -50,6 +50,69 @@ async def collect(gen, on_approval=None):
     return out
 
 
+def test_stop_ends_a_run_mid_stream_and_background_waits_for_voice():
+    import time
+
+    from ah.agent import llm_client
+
+    class Long(Script):
+        async def stream_chat(self, body, read_timeout=None, source=None):
+            self.bodies.append(body)
+            for i in range(50):
+                if i == 3:
+                    a.stopped_at = time.perf_counter()  # the console's Stop, mid-reply
+                yield {"choices": [{"delta": {"content": f"w{i} "}}]}
+
+    a = agent_with(Long())
+    evs = asyncio.run(collect(a.run("s", "talk", "text")))
+    said = "".join(e.text for e in evs if e.type == "text_delta")
+    assert said == "w0 w1 w2 " and evs[-1].type == "done"  # stopped, and what was said is kept
+
+    async def race():
+        order = []
+        llm_client.speaking = 1
+        waiting = asyncio.create_task(llm_client.LlamaClient("http://x")._yield_to_voice("background"))
+        await asyncio.sleep(0.25)
+        order.append("voice done")
+        llm_client.speaking = 0
+        await waiting
+        order.append("background went")
+        return order
+    assert asyncio.run(race()) == ["voice done", "background went"]
+
+
+def test_asking_for_a_fresh_start_clears_the_history_before_the_model_sees_it():
+    from ah.agent.core import FRESH
+    a = agent_with(Script("Old answer.", "Fresh."))
+    asyncio.run(collect(a.run("s", "make an animation of the anime", "telegram")))
+    asyncio.run(collect(a.run("s", "No need, clean up your context", "telegram")))
+    sent = a.llm.bodies[-1]["messages"]
+    assert not any("animation" in str(m.get("content")) for m in sent)  # the old request is gone
+    assert all(FRESH.search(s) for s in ("clear the context", "let's start over", "limpa o contexto", "fresh start"))
+    assert not any(FRESH.search(s) for s in ("clear the calendar for tomorrow", "clean up my desktop", "reset my password"))
+
+
+def test_clearing_survives_a_search_index_out_of_step():
+    """2026-10-27: the index held 1,713 of 2,769 messages and every delete failed as "malformed"."""
+    a = agent_with(Script("hi"))
+    asyncio.run(collect(a.run("s", "hello there", "text")))
+    a.db.execute("DROP TRIGGER messages_fts_add")  # messages written while nothing indexed them
+    a.db.execute("INSERT INTO messages(session_id, role, content, ts, run_id) VALUES ('t:s', 'user', 'unindexed words', 1, 'x')")
+    a.db.execute("INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', 1, 'something else')")
+    a.new_session("s")  # must not raise
+    assert a.db.execute("SELECT COUNT(*) FROM messages WHERE session_id='t:s'").fetchone()[0] == 0
+
+
+def test_failed_tools_and_no_words_still_tell_the_user():
+    async def render(n):
+        raise RuntimeError("scene.py:20\nTypeError: next_to() got an unexpected keyword argument 'aligned'")
+
+    a = agent_with(Script(("render", {"n": 1}), " "), render=Tool("render", "x", render, Args, risk="write"))
+    evs = asyncio.run(collect(a.run("s", "animate it", "telegram")))
+    said = "".join(e.text for e in evs if e.type == "text_delta")
+    assert said.strip().startswith("I couldn't finish that: render failed") and "aligned" in said
+
+
 def test_destructive_waits_for_approval():
     calls = []
 

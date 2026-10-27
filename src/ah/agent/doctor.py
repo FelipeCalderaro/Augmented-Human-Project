@@ -67,6 +67,89 @@ def problems(core) -> dict[str, str]:
     return out
 
 
+def _age(ts: float | None) -> str:
+    if not ts:
+        return "never"
+    m = round((time.time() - ts) / 60)
+    return "just now" if m < 1 else f"{m} min ago" if m < 120 else f"{m / 60:.0f} h ago"
+
+
+async def self_check(core) -> str:
+    """"How's your status?": the whole system, live, in one report: model, plug-in modules, senses, ways in and out,
+    voices, and the token budget today and this week (with what it would cost on a paid model)."""
+    from ah.agent import budget, context, phone
+
+    cfg, out = core.cfg, []
+    out.append(f"Model: {core.agent.model} on {budget.RUNTIMES.get(cfg.llm.backend, cfg.llm.backend)}"
+               + (f" ({core.llm_status})" if getattr(core, "llm_status", "") else "") + ".")
+    if hub := getattr(core, "hub", None):
+        mods = [f"{s['name']} {'ok, ' + str(len(s['tools'])) + ' tools' if s['status'] == 'ok' else s['status']}"
+                + (f" ({s['error'][:60]})" if s.get("error") else "") for s in hub.status()]
+        out.append(f"Modules (MCP), {sum(s['status'] == 'ok' for s in hub.status())}/{len(mods)} up: " + "; ".join(mods) + ".")
+    out.append(f"Own tools: {len(core.agent.tools)}" + (f", {len(cfg.agent.disabled_tools)} switched off" if cfg.agent.disabled_tools else "") + ".")
+    senses = getattr(core, "sense_status", None) or {}
+    if senses:
+        bad = [f"{n} failing ({s.get('said', '')[:60]})" for n, s in senses.items() if not s.get("ok")]
+        good = [f"{n} ({_age(s.get('at'))})" for n, s in senses.items() if s.get("ok")]
+        out.append(f"Senses: {len(good)} ok" + (f": {', '.join(good)}" if good else "") + (f". Failing: {'; '.join(bad)}" if bad else "") + ".")
+    ph = phone.state(cfg)
+    out.append(f"Phone: {'stale' if ph.get('stale') else 'fresh'}, last report {ph.get('age_min', '?')} min ago, place {ph.get('place')}.")
+    voice = getattr(core, "voice", None)
+    ins = [f"voice {'in the room' if voice and voice.session else 'not connected'}" + (" (muted)" if voice and voice.muted else "")]
+    for k, label in (("userbot", "Telegram account"), ("telegram", "Telegram bot"), ("discord", "Discord")):
+        if x := getattr(core, k, None):
+            ins.append(f"{label} {getattr(x, 'status', '?')}")
+    out.append("Channels: " + "; ".join(ins) + ".")
+    try:
+        tts = voice.engines.describe() if voice else {}
+        out.append("Voices: " + "; ".join(f"{lang}: {d}" for lang, d in tts.items()) + "." if tts else "Voices: none loaded.")
+    except Exception:
+        pass
+    if reach := context.reach_line(core):
+        out.append(reach)
+    try:
+        today, week = budget.summary(1), budget.summary(7)
+        t, w = today["totals"], week["totals"]
+        top = max(today["by_source"].items(), key=lambda kv: kv[1]["input"] + kv[1]["output"], default=(None, None))[0]
+        sonnet = next((p for p in week["paid"] if "Sonnet" in p["model"]), None)
+        out.append(f"Tokens today: {t['input']:,} in, {t['output']:,} out over {t['requests']} requests "
+                   f"({today['cache_hit_pct']}% of input from cache, {t['tok_s']} tok/s)"
+                   + (f"; most went to {top}" if top else "") + f". This week: {w['input']:,} in, {w['output']:,} out. "
+                   f"GPU time today {today['local']['gen_hours']} h."
+                   + (f" On {sonnet['model']} this pace would be about ${sonnet['month']:.2f}/month "
+                      f"(${sonnet['month_cached']:.2f} with caching)." if sonnet else ""))
+    except Exception as e:
+        out.append(f"Budget: couldn't read the usage log ({e}).")
+    found = problems(core)
+    out.append("Problems: " + (" ".join(found.values()) if found else "none found."))
+    return "\n".join(out)
+
+
+def tools(core) -> list:
+    from ah.agent.tools import Tool
+
+    async def run_self_check() -> str:
+        return await self_check(core)
+
+    from pydantic import BaseModel, Field
+
+    class Fresh(BaseModel):
+        reason: str = Field(description="Why: what you were stuck on, or that they asked to start over")
+
+    async def fresh_start(reason: str) -> str:  # the clearing itself happens in the run (core.py): it knows the session
+        return ("Started fresh: the earlier conversation in this channel is cleared (your memory, goals and plans "
+                "stay). Now handle their latest message on its own merits, with the right tool.")
+
+    return [Tool("fresh_start", "Clear this conversation's history and start over (memory, goals, the board and "
+                 "schedules stay). Use it when they ask you to clear or reset your context or start fresh, or when you "
+                 "notice you're going in circles: repeating yourself, stuck on an old detail, or not calling the tool "
+                 "a request plainly needs.", fresh_start, Fresh),
+            Tool("self_check", "A thorough check of yourself, live: the model, every plug-in module (MCP), senses, "
+                 "phone, channels in and out, voices, and token usage today and this week (in/out, cache, what it "
+                 "would cost on a paid model), plus anything broken. Use it whenever they ask how you are, your "
+                 "status, whether everything works, or how many tokens you use.", run_self_check)]
+
+
 class Doctor:
     def __init__(self, core):
         self.core = core

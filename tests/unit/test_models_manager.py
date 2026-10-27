@@ -37,6 +37,6 @@ def test_presets_bound_system_ram_and_keep_two_slots(tmp_path, monkeypatch):
     from ah.config import Config
     monkeypatch.setattr(manager, "PRESETS", tmp_path / "presets.ini")
     text = manager.write_presets(Config(), [{"id": "g", "path": "g.gguf", "supported": True}]).read_text("utf-8")
-    for line in ("parallel = 2", "ctx-checkpoints = 4", "cache-ram = 2048", "cache-reuse = 256", "load-mode = none"):
+    for line in ("parallel = 3", "ctx-checkpoints = 4", "cache-ram = 2048", "cache-reuse = 256", "load-mode = none"):
         assert line in text
     assert "mlock" not in text

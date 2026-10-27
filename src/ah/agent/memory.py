@@ -113,6 +113,20 @@ async def memory_read(file: str) -> str:
     return "\n\n".join(f"## {FILES[f]}\n{path(f).read_text('utf-8') if path(f).exists() else '(empty)'}" for f in files)
 
 
+def _gist(s: str) -> str:
+    """Words only, no date, no punctuation: "(2026-10-27) Follow up on: X." and "Follow up on X" are the same."""
+    return " ".join(re.sub(r"[^\w\s]", " ", re.sub(r"^-?\s*\(\d{4}-\d{2}-\d{2}\)", "", s.strip()).lower()).split())
+
+
+def _near_duplicate(text: str, body: str) -> bool:
+    """The same thing reworded a little: reflection and commitments each wrote the same follow-up again, with a
+    colon or a period more, and both were raised."""
+    import difflib
+
+    g = _gist(text)
+    return any(difflib.SequenceMatcher(None, g, _gist(ln)).ratio() >= 0.85 for ln in body.splitlines() if ln.strip())
+
+
 async def memory_add(file: str, text: str) -> tuple[bool, str]:
     text = " ".join(text.split())
     if SECRET.search(text):
@@ -121,7 +135,9 @@ async def memory_add(file: str, text: str) -> tuple[bool, str]:
     p.parent.mkdir(parents=True, exist_ok=True)
     body = p.read_text("utf-8") if p.exists() else {"loops": "# Things to follow up on (date: when)\n",
                                                      "goals": "# What the user is working towards\n"}.get(file, "")
-    if text.lower() in body.lower():
+    # Reworded repeats: follow-ups and goals (one goal was in GOALS.md four times). Not facts: "weighs 80 kg" →
+    # "82 kg" is news, not a repeat; the daily tidy catches their repeats.
+    if text.lower() in body.lower() or (file in ("loops", "goals") and _near_duplicate(text, body)):
         return True, "Already remembered."
     p.write_text(body.rstrip("\n") + f"\n- {text}\n", "utf-8")
     return True, f"Remembered in {FILES[file]}."

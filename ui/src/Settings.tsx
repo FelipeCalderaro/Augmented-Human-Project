@@ -25,7 +25,7 @@ const TABS: Tab[] = [
   { id: "Voices", group: "Voice", sections: ["tts"], title: "Speech", lede: "Text-to-speech engines. Which voice they speak in belongs to the persona." },
   { id: "Audio", group: "Voice", sections: ["audio", "bargein", "vad"], title: "Audio", lede: "Your voiceprint, echo, and interrupting." },
   { id: "Speak", group: "Voice", title: "Speak", lede: "Type anything and hear it in {name}'s voice, and keep the ones you like as WAV files." },
-  { id: "Models", group: "Brain", title: "Models", lede: "The language model that serves voice and text." },
+  { id: "Models", group: "Brain", sections: ["agent"], title: "Models", lede: "The language model that serves voice and text, and how much of the conversation it keeps." },
   { id: "Tools", group: "Brain", title: "Tools", lede: "Everything {name} can do: its own tools, and those of the MCP servers in config\\mcp.json. It calls them when a request needs them; outbound and destructive ones ask first." },
   { id: "Board", group: "Brain", title: "Board", lede: "What {name} and you are working on, per project: the same cards {name} plans, moves and completes. Drag a card or use its buttons; approvals waiting on you are at the top of Waiting." },
   { id: "Budget", group: "Brain", title: "Budget", lede: "The tokens {name} spends: per day and hour, where they go, the heaviest runs, speed and GPU time, and what the same traffic would cost on paid Claude models." },
@@ -82,18 +82,7 @@ export default function Settings() {
           <div className="iw-eyebrow">active persona · local</div>
           <Button size="sm" variant="primary" onClick={openConsole}>Open console</Button>
         </div>
-        <div className="rail__status">
-          <StatusLine label="core" tone={health ? "ok" : "err"} text={health ? "up" : "down"} />
-          <StatusLine label="llm" tone={health?.llm === "loaded" ? "ok" : health ? "warn" : "idle"}
-            text={health?.model ?? "—"} />
-          <StatusLine label="voice" tone={health?.voice ? "ok" : health ? "warn" : "idle"} text={health?.voice ? "in room" : "not joined"} />
-          {health?.tts && Object.entries(health.tts as Record<string, string>).map(([lang, desc]) => (
-            <StatusLine key={lang} label={`tts ${lang}`} tone={desc.includes("stock") ? "warn" : "ok"} text={desc} />))}
-          {health?.issues && (() => {
-            const items = Object.entries(health.issues as Record<string, number>);
-            return <StatusLine label="issues 24h" tone={items.length ? "warn" : "ok"}
-              text={items.length ? items.map(([k, n]) => `${n} ${k.replace("_", " ")}`).join(", ") + " · see Logs" : "none"} />;
-          })()}        </div>
+        <SystemStatus health={health} />
         <div className="rail__search">
           <Field prefix="/" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Find a setting"
             aria-label="Find a setting" onKeyDown={(e) => e.key === "Escape" && setQuery("")} />
@@ -135,6 +124,37 @@ export default function Settings() {
   );
 }
 
+/** The system at a glance: one summary line ("All systems OK" / "2 warnings"), the details folded under it (open by
+ * itself when something's wrong). It used to fill the top of the rail, cut off ("mistral-small…"), and push the
+ * sections below the fold. */
+function SystemStatus({ health }: { health: any }) {
+  const issues = Object.entries((health?.issues ?? {}) as Record<string, number>);
+  const lines: [string, Tone, string][] = [
+    ["core", health ? "ok" : "err", health ? "up" : "down"],
+    ["llm", health?.llm === "loaded" ? "ok" : health ? "warn" : "idle", health?.model ?? "—"],
+    ["voice", health?.voice ? "ok" : health ? "warn" : "idle", health?.voice ? "in room" : "not joined"],
+    ...Object.entries((health?.tts ?? {}) as Record<string, string>).map(([lang, d]) =>
+      [`tts ${lang}`, d.includes("stock") ? "warn" : "ok", d] as [string, Tone, string]),
+    ...(health?.issues ? [["issues 24h", issues.length ? "warn" : "ok",
+      issues.length ? issues.map(([k, n]) => `${n} ${k.replace("_", " ")}`).join(", ") + " · see Logs" : "none"] as [string, Tone, string]] : []),
+  ];
+  const bad = lines.filter(([, t]) => t === "err").length, warn = lines.filter(([, t]) => t === "warn").length;
+  const [open, setOpen] = useState(() => { try { return localStorage.getItem("settings.status") === "open"; } catch { return false; } });
+  const flip = (e: React.MouseEvent) => {  // only a click is a preference; opening by itself on a failure isn't
+    e.preventDefault();
+    setOpen((o) => { try { localStorage.setItem("settings.status", o ? "" : "open"); } catch { /* */ } return !o; });
+  };
+  return (
+    <details className="rail__status" open={open || (!!health && bad > 0)}>
+      <summary className="rail__status-sum" onClick={flip}>
+        <Tag tone={bad ? "err" : warn ? "warn" : health ? "ok" : "idle"} />
+        <span>{!health ? "Connecting to ah-core…" : bad ? `${bad} down` : warn ? `${warn} warning${warn > 1 ? "s" : ""}` : "All systems OK"}</span>
+      </summary>
+      {lines.map(([label, tone, text]) => <StatusLine key={label} label={label} tone={tone} text={text} />)}
+    </details>
+  );
+}
+
 function StatusLine({ label, tone, text }: { label: string; tone: Tone; text: string }) {
   return <div className="statusline" title={`${label}: ${text}`}><span className="iw-eyebrow">{label}</span><Tag tone={tone} /><span className="iw-mono statusline__v">{text}</span></div>;
 }
@@ -160,46 +180,202 @@ function Models() {
     setBusy(""); load();
   };
 
-  if (!data) return <p className="iw-mono">{msg?.text ?? "loading_"}</p>;
-  const active = data.models.find((m: any) => m.id === data.profiles.desk);
-  const lmstudio = data.backend === "lmstudio";
+  if (!data) return msg?.tone === "err"
+    ? <p className="msg"><Tag tone="err" /> Couldn't read the models: {msg.text} <Button size="sm" onClick={() => { setMsg(null); load(); }}>Retry</Button></p>
+    : <p className="iw-mono">Reading the models folder…</p>;
+  const lmstudio = data.backend === "lmstudio", p = data.profiles;
+  const roles = (id: string) => [id === p.desk && "DESK", id === (p.game || "") && "GAME", id === p.persona?.model && p.persona.name.toUpperCase()]
+    .filter(Boolean) as string[];
   return (
     <div className="stack">
-      <Runtime data={data} busy={!!busy} onSwitched={(t) => { setMsg(t); load(); }} setBusy={setBusy} />
       {data.error && <p className="msg"><Tag tone="err" /> {data.error}</p>}
-      {active && (
-        <Panel title="Active model" index="§01.1" meta={active.id}>
-          <div className="grid2">
-            <Meter label="VRAM vs Game budget · 10 GB" value={active.vram_gb / 10} warnAt={0.9}
-              detail={`${active.vram_gb} GB estimated · ctx ${data.ctx ?? ""}`.replace(" · ctx ", "")} />
-            <Meter label="VRAM vs Desk budget · 22 GB" value={active.vram_gb / 22} warnAt={0.9}
-              detail={`${active.quant} · ${active.arch} · ${active.size_gb} GB weights`} />
-          </div>
-        </Panel>
-      )}
-      <Panel title="Language models" index="§01.2" meta={`${data.models.length} found`}
+      <ModelProfiles data={data} reload={load} />
+      <Panel title="Installed models" index="§01.2" meta={`${data.models.length} found · ${data.dir}`}
         actions={<Button size="sm" onClick={load}>Rescan</Button>}>
         {msg && <p className="msg"><Tag tone={msg.tone} /> {msg.text}</p>}
-        <Table rows={data.models} rowKey={(m: any) => m.id} activeRow={(m: any) => m.id === data.profiles.desk}
+        <Table rows={data.models} rowKey={(m: any) => m.id} activeRow={(m: any) => m.id === p.loaded}
           columns={[
-            { key: "name", label: "Model", render: (m: any) => <><div className="cell-strong">{m.name}</div>
+            { key: "name", label: "Model", render: (m: any) => <><div className="cell-strong">{niceName(m.name)}</div>
               <div className="iw-mono cell-sub">{m.id}{m.label ? ` · ${m.label}` : ""}{!m.supported ? " · not supported by the installed runtime" : ""}</div></> },
-            { key: "arch", label: "Arch", mono: true },
             { key: "quant", label: "Quant", mono: true },
-            { key: "size_gb", label: "Size", align: "num", render: (m: any) => `${m.size_gb.toFixed(2)} GB` },
-            { key: "vram_gb", label: "VRAM", align: "num", render: (m: any) => `${m.vram_gb.toFixed(2)} GB` },
-            { key: "fit", label: "Fit", render: (m: any) => <Tag tone={FIT_TONE[m.fit] ?? "idle"}>{m.fit.toUpperCase()}</Tag> },
-            { key: "act", label: "", render: (m: any) => m.id === data.profiles.desk
-              ? <Tag tone="ok">{m.resident ? "ACTIVE" : "ASSIGNED"}</Tag>
+            { key: "vram_gb", label: "VRAM", align: "num", render: (m: any) => `${m.vram_gb.toFixed(1)} GB` },
+            { key: "fit", label: "Fits", render: (m: any) => <Tag tone={FIT_TONE[m.fit] ?? "idle"}>{m.fit.replace("Fits ", "").toUpperCase()}</Tag> },
+            { key: "role", label: "Used for", render: (m: any) => <span className="row-gap">
+              {m.id === p.loaded && <Tag tone="run">LOADED</Tag>}{roles(m.id).map((r) => <Tag key={r} tone="ok">{r}</Tag>)}</span> },
+            { key: "act", label: "", render: (m: any) => m.id === p.desk ? null
               : <Button size="sm" disabled={!!busy || !m.supported || m.fit === "Too large"}
+                  title={m.fit === "Too large" ? "Needs more VRAM than this GPU has" : "Make it the desk model and load it"}
                   onClick={() => assign(m.id, !m.tools_ok && confirm("Chat only, not for tools. Assign anyway?"))}>
-                  {busy === m.id ? "Loading" : "Use model"}</Button> },
+                  {busy === m.id ? "Loading…" : "Use at desk"}</Button> },
           ]} />
         <p className="iw-body-sm hint-line">{lmstudio
           ? <>Models come from LM Studio. Download them there; using one loads it in LM Studio.</>
-          : <>Drop .gguf files into <span className="iw-mono">models\llm</span>, then Rescan.</>}</p>
+          : <>Download below, or drop .gguf files into the models folder, then Rescan. VRAM is an estimate: weights plus context.</>}</p>
       </Panel>
+      <ClearContext />
+      <SectionEditor sections={["agent"]} />
+      {!lmstudio && <ModelDownloads data={data} reload={load} />}
+      <Runtime data={data} busy={!!busy} onSwitched={(t) => { setMsg(t); load(); }} setBusy={setBusy} />
     </div>
+  );
+}
+
+/** Every conversation of the active persona starts over (voice, console, Telegram, Discord). For when the model got
+ * stuck on old details. Memory, goals, the board and the persona stay. */
+function ClearContext() {
+  const name = useContext(PersonaName);
+  const [msg, setMsg] = useState<{ tone: Tone; text: string } | null>(null);
+  const clear = async () => {
+    if (!confirm(`Clear every conversation with ${name}? Memory, goals and the board stay.`)) return;
+    setMsg({ tone: "run", text: "Clearing." });
+    try {
+      const r = await api("/api/control", { method: "POST", body: JSON.stringify({ cmd: "clear_context" }) });
+      setMsg({ tone: "ok", text: `Cleared ${r.cleared} messages. The next reply starts fresh.` });
+    } catch (e: any) { setMsg({ tone: "err", text: e.message }); }
+  };
+  const tidy = async () => {
+    setMsg({ tone: "run", text: "Tidying memory: repeats, stale facts, finished goals and done follow-ups." });
+    try {
+      const r = await api("/api/memory/tidy", { method: "POST" });
+      setMsg({ tone: "ok", text: r.removed.length ? `Removed ${r.removed.length}: ${r.removed.join(" · ")}` : "Memory is clean: nothing to remove." });
+    } catch (e: any) { setMsg({ tone: "err", text: e.message }); }
+  };
+  return (
+    <Panel title="Current conversation" index="§01.3"
+      actions={<span className="row-gap"><Button size="sm" onClick={tidy}>Tidy memory</Button><Button size="sm" onClick={clear}>Clear context</Button></span>}>
+      <p className="iw-body-sm">Clear context starts every conversation with {name} over: voice, console, Telegram and Discord. What it remembers
+        about you, goals and the board stay. Tidy memory removes repeats, facts that were only true for a day, finished goals and done
+        follow-ups (it also runs by itself once a day; backups stay in the memory folder).</p>
+      {msg && <p className="msg" aria-live="polite"><Tag tone={msg.tone} /> {msg.text}</p>}
+    </Panel>
+  );
+}
+
+/** "Google_Gemma 4 12B It" → "Gemma 4 12B It": the GGUF's own name, without the uploader's org prefix. */
+const niceName = (n: string) => n.replace(/^(google|qwen|mistralai|meta-llama|microsoft|nvidia|deepseek-ai)_/i, "").replaceAll("_", " ");
+
+/** Which model serves when: desk, while gaming (hot swap, frees VRAM for the game), and per persona (Persona tab). */
+function ModelProfiles({ data, reload }: { data: any; reload: () => void }) {
+  const [msg, setMsg] = useState<{ tone: Tone; text: string } | null>(null);
+  const p = data.profiles;
+  const usable = data.models.filter((m: any) => m.supported).map((m: any) => [m.id, `${niceName(m.name)} · ${m.vram_gb.toFixed(1)} GB · ${m.fit}`] as [string, string]);
+  const put = async (profile: string, model: string) => {
+    setMsg({ tone: "run", text: `Setting the ${profile} model.` });
+    try {
+      await api(`/api/profiles/${profile}`, { method: "PUT", body: JSON.stringify({ model, override: true }) });
+      setMsg({ tone: "ok", text: `${profile === "game" ? "While gaming" : "At the desk"}: ${model}.` });
+    } catch (e: any) { setMsg({ tone: "err", text: e.message }); }
+    reload();
+  };
+  const byId = (id: string) => data.models.find((m: any) => m.id === id);
+  const desk = byId(p.desk), game = byId(p.game || p.desk);
+  return (
+    <Panel title="Which model, when" index="§01.1" meta={`now: ${niceName(byId(p.loaded)?.name ?? p.loaded)} · ${p.profile === "game" ? "gaming" : "at the desk"}`}>
+      {msg && <p className="msg"><Tag tone={msg.tone} /> {msg.text}</p>}
+      <div className="form-grid">
+        <Select label="At the desk" value={p.desk} onChange={(v) => put("desk", v)} options={usable}
+          hint="The main model, unless the active persona prefers another." />
+        <Select label="While gaming (hot swap)" value={p.game} onChange={(v) => put("game", v)}
+          options={[["", "Same as the desk model"], ...usable]}
+          hint="Loaded when a game takes the GPU, and swapped back after: pick a lighter one to leave VRAM to the game." />
+      </div>
+      <div className="grid2">  {/* each role against its own budget: the desk model never had to fit next to a game */}
+        {desk && <Meter label={`Desk · ${niceName(desk.name)} · of 22 GB`} value={desk.vram_gb / 22} warnAt={0.9}
+          detail={`${desk.vram_gb.toFixed(1)} GB estimated · ${desk.quant}`} />}
+        {game && <Meter label={`Gaming · ${niceName(game.name)} · of 10 GB`} value={game.vram_gb / 10} warnAt={0.9}
+          detail={game.vram_gb > 10 ? "Too big next to a game: pick a lighter gaming model above." : `${game.vram_gb.toFixed(1)} GB estimated · leaves room for the game`} />}
+      </div>
+      <p className="iw-body-sm hint-line">{p.persona.model
+        ? <>{p.persona.name} prefers <span className="iw-mono">{p.persona.model}</span> (Persona tab), used at the desk.</>
+        : <>Each persona can prefer its own model: Persona tab, “Preferred model”.</>} Right now it wants <span className="iw-mono">{p.wanted}</span>.</p>
+    </Panel>
+  );
+}
+
+const SUGGESTED = [["Mistral Small 3.2 24B", "unsloth/Mistral-Small-3.2-24B-Instruct-2506-GGUF"],
+  ["Qwen 3.6 27B", "unsloth/Qwen3.6-27B-GGUF"], ["Gemma 4 12B", "unsloth/gemma-4-12b-it-GGUF"]];
+const gb = (b: number) => `${(b / 1e9).toFixed(1)} GB`;
+
+/** Hugging Face: search GGUF repos (most downloaded first), pick a file, download it into the models folder. */
+function ModelDownloads({ data, reload }: { data: any; reload: () => void }) {
+  const [q, setQ] = useState("");
+  const [repos, setRepos] = useState<any[]>([]);
+  const [repo, setRepo] = useState("");
+  const [files, setFiles] = useState<any[]>([]);
+  const [dir, setDir] = useState<string>(data.dir);
+  const [msg, setMsg] = useState<{ tone: Tone; text: string } | null>(null);
+  const [downloads, setDownloads] = useState<any[]>(data.downloads ?? []);
+  useEffect(() => {  // progress while anything downloads
+    if (!downloads.some((d) => d.state === "downloading")) return;
+    const t = setInterval(() => api("/api/models").then((r) => {
+      setDownloads(r.downloads);
+      if (!r.downloads.some((d: any) => d.state === "downloading")) reload();
+    }, () => {}), 2000);
+    return () => clearInterval(t);
+  }, [downloads]);
+  const search = async (term: string) => {
+    setMsg({ tone: "run", text: "Searching Hugging Face." }); setRepo(""); setFiles([]);
+    try { setRepos((await api(`/api/models/hf?q=${encodeURIComponent(term)}`)).repos); setMsg(null); }
+    catch (e: any) { setMsg({ tone: "err", text: e.message }); }
+  };
+  const open = async (r: string) => {
+    setRepo(r); setFiles([]); setMsg({ tone: "run", text: `Reading ${r}.` });
+    try { setFiles((await api(`/api/models/hf?repo=${encodeURIComponent(r)}`)).files); setMsg(null); }
+    catch (e: any) { setMsg({ tone: "err", text: e.message }); }
+  };
+  const download = async (file: string, size: number) => {
+    if (!confirm(`Download ${file} (${gb(size)}) from ${repo} into ${data.dir}?`)) return;
+    try {
+      const st = await api("/api/models/download", { method: "POST", body: JSON.stringify({ repo, file }) });
+      setDownloads((ds) => [...ds.filter((d) => d.file !== file), st]);
+    } catch (e: any) { setMsg({ tone: "err", text: e.message }); }
+  };
+  const saveDir = async () => {
+    try {
+      await api("/api/settings", { method: "PATCH", body: JSON.stringify({ llm: { models_dir: dir.trim() } }) });
+      setMsg({ tone: "ok", text: "Models folder saved. Move your .gguf files there, then Rescan." }); reload();
+    } catch (e: any) { setMsg({ tone: "err", text: e.message }); }
+  };
+  return (
+    <Panel title="Get models" index="§01.3" meta="Hugging Face, GGUF"
+      actions={<Button size="sm" onClick={() => api("/api/models/open-folder", { method: "POST" }).catch((e) => setMsg({ tone: "err", text: e.message }))}>Open folder</Button>}>
+      {msg && <p className="msg"><Tag tone={msg.tone} /> {msg.text}</p>}
+      <div className="form-grid">
+        <Field label="Models folder" mono value={dir} onChange={(e) => setDir(e.target.value)}
+          hint="The one place language models live and download to; another SSD is fine. Empty: models\llm beside the installation. Voices, speech and hearing models stay beside the installation."
+          onKeyDown={(e) => e.key === "Enter" && saveDir()} />
+        <label className="iw-field"><span className="iw-eyebrow">&nbsp;</span>
+          <span><Button size="sm" onClick={saveDir} disabled={dir === data.dir}>Save folder</Button></span></label>
+      </div>
+      {downloads.length > 0 && <div className="stack">{downloads.map((d) => (
+        <Meter key={d.file} label={`${d.state === "done" ? "Downloaded" : d.state === "error" ? "Failed" : "Downloading"} · ${d.file}`}
+          value={d.total ? d.done / d.total : 0} warnAt={2}
+          detail={d.state === "error" ? d.error : `${gb(d.done)} of ${gb(d.total)} · ${d.repo}`} />))}</div>}
+      <div className="form-grid">
+        <Field label="Search Hugging Face" value={q} placeholder="e.g. Qwen3.6 27B" onChange={(e) => setQ(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && search(q)} hint="GGUF repos, most downloaded first." />
+        <label className="iw-field"><span className="iw-eyebrow">Suggested</span>
+          <span className="row-gap">{SUGGESTED.map(([label, r]) => <Button key={r} size="sm" onClick={() => open(r)}>{label}</Button>)}</span></label>
+      </div>
+      {repos.length > 0 && !repo && <Table rows={repos} rowKey={(r: any) => r.repo} columns={[
+        { key: "repo", label: "Repository", mono: true },
+        { key: "downloads", label: "Downloads", align: "num", render: (r: any) => r.downloads.toLocaleString() },
+        { key: "likes", label: "Likes", align: "num" },
+        { key: "updated", label: "Updated", mono: true },
+        { key: "go", label: "", render: (r: any) => <Button size="sm" onClick={() => open(r.repo)}>Files</Button> }]} />}
+      {repo && <>
+        <p className="iw-body-sm hint-line"><span className="iw-mono">{repo}</span> · <a href={`https://huggingface.co/${repo}`} target="_blank" rel="noreferrer">model card</a> ·{" "}
+          <button className="linkish" onClick={() => setRepo("")}>back to results</button></p>
+        <Table rows={files} rowKey={(f: any) => f.file} columns={[
+          { key: "file", label: "File", mono: true },
+          { key: "size", label: "Size", align: "num", render: (f: any) => gb(f.size) },
+          { key: "fit", label: "", render: (f: any) => <Tag tone={f.size / 1e9 + 1.5 <= 10 ? "ok" : f.size / 1e9 + 1.5 <= 22 ? "warn" : "err"}>
+            {f.size / 1e9 + 1.5 <= 10 ? "FITS GAME" : f.size / 1e9 + 1.5 <= 22 ? "FITS DESK" : "TOO LARGE"}</Tag> },
+          { key: "go", label: "", render: (f: any) => <Button size="sm" variant="primary"
+            disabled={downloads.some((d) => d.file === f.file && d.state === "downloading")} onClick={() => download(f.file, f.size)}>Download</Button> }]} />
+        <p className="iw-body-sm hint-line">Q4_K_M is the usual sweet spot; the fit tag is a rough guess (weights + 1.5 GB), Rescan shows the real estimate.</p>
+      </>}
+    </Panel>
   );
 }
 
@@ -219,7 +395,7 @@ function Runtime({ data, busy, setBusy, onSwitched }: {
   };
   const changed = backend !== data.backend || (backend === "lmstudio" && url !== data.lmstudio_url);
   return (
-    <Panel title="Runtime" index="§01.0" meta={data.backend === "lmstudio" ? "LM Studio" : "llama.cpp (llama-server, run by ah-core)"}
+    <Panel title="Runtime" index="§01.4" meta={data.backend === "lmstudio" ? "LM Studio" : "llama.cpp (llama-server, run by ah-core)"}
       actions={<Button size="sm" variant="primary" disabled={busy || !changed} onClick={apply}>Apply</Button>}>
       <div className="form-grid">
         <label className="iw-field">
@@ -1109,8 +1285,11 @@ function SectionEditor({ sections, withTheme, withLanguage, filter, onOpen }: {
   const [err, setErr] = useState("");
   const [rows, setRows] = useState<Record<string, RowState>>({});
   const [avatars, setAvatars] = useState<string[]>([]);
+  const [defaults, setDefaults] = useState<any>(null);
+  const [restarting, setRestarting] = useState(false);
   useEffect(() => {
     api("/api/settings").then(setCfg, (e) => setErr(e.message));
+    api("/api/settings?defaults=1").then(setDefaults, () => {});
     if (sections.includes("avatar")) api("/api/avatars").then(setAvatars, () => {});
   }, []);
   if (!cfg) return <p className="iw-mono">{err ? `[ERR] ${err}` : "loading_"}</p>;
@@ -1136,6 +1315,8 @@ function SectionEditor({ sections, withTheme, withLanguage, filter, onOpen }: {
     .filter(([, keys]) => keys.length);
   const row = (s: string, k: string) => {
     const m = meta(s, k), id = `${s}.${k}`, st = rows[id];
+    const def = defaults?.[s]?.[k];
+    const changed = defaults && def !== undefined && JSON.stringify(def) !== JSON.stringify(cfg[s][k]);
     return (
       <div key={k} className="row">
         <div className="row__label">
@@ -1145,12 +1326,25 @@ function SectionEditor({ sections, withTheme, withLanguage, filter, onOpen }: {
         <div className="row__ctl">
           <Value value={cfg[s][k]} m={m} label={m.label} avatars={avatars} onChange={(v) => save(s, k, v)} />
         </div>
-        <div className="row__state" aria-live="polite">{st && <><Tag tone={st.tone} /> <span>{st.text}</span></>}</div>
+        <div className="row__state" aria-live="polite">{st ? <><Tag tone={st.tone} /> <span>{st.text}</span></>
+          : changed && <button className="row__reset" onClick={() => save(s, k, def)}
+              title={`Back to the default: ${typeof def === "object" ? JSON.stringify(def) : String(def) || "empty"}`}>Reset</button>}</div>
       </div>);
+  };
+  // Saved, but only read at start: one place to restart instead of hunting for the tray.
+  const pending = Object.values(rows).some((r) => r.text.includes("after restart"));
+  const restart = async () => {
+    setRestarting(true);
+    try { await invoke("core_restart"); } catch { setRestarting(false); }
   };
 
   return (
     <div className="stack">
+      {pending && (
+        <p className="msg restart-bar" role="status"><Tag tone={restarting ? "run" : "warn"} />{" "}
+          {restarting ? "Restarting ah-core: it's back in about 30 seconds, and the model reloads." : "Some changes apply after ah-core restarts."}
+          {inTauri && !restarting && <Button size="sm" variant="primary" onClick={restart}>Restart now</Button>}
+        </p>)}
       {withLanguage && (
         <Panel title="How you talk to it" index="§lang">
           <div className="form-grid">

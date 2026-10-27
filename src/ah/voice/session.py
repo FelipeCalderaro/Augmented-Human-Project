@@ -761,8 +761,10 @@ class VoiceSession:
             cmd = data.payload.strip().strip('"')
             if cmd in ("mute", "unmute"):
                 self.set_mic(muted=cmd == "mute")
-            elif cmd == "stop" and self.session:  # BRG-05
-                self.session.interrupt(force=True)
+            elif cmd == "stop":  # BRG-05; runs on other channels stop too
+                self.agent.stopped_at = time.perf_counter()
+                if self.session:
+                    self.session.interrupt(force=True)
             elif cmd == "new_conversation":  # AG-13
                 self.agent.new_session(SESSION_ID)
             else:

@@ -5,12 +5,15 @@ the HTTP stream, which stops generation server-side (AG-03).
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import socket
 import time
 from collections.abc import AsyncIterator
 
 import aiohttp
+
+speaking = 0  # spoken turns in progress, counted by the Agent: background requests wait for them
 
 
 class LlamaClient:
@@ -29,6 +32,17 @@ class LlamaClient:
         return self._session
 
     meter = None  # (record) -> None: every request's tokens, for the budget (set by the Agent)
+
+    async def _yield_to_voice(self, source: str) -> None:
+        """Background work waits while someone is being answered out loud: the server batches every slot together,
+        and a 3k-token background prompt alongside a voice reply pushed its first word from 0.2 s to 6 s.
+        ponytail: polls, and gives up after 20 s so a stuck voice turn never starves the rest."""
+        if source in ("voice", "discord_voice", "prefill"):
+            return
+        for _ in range(200):
+            if not speaking:
+                return
+            await asyncio.sleep(0.1)
 
     def _meter(self, source: str, model: str, u: dict, pieces: int, t0: float) -> None:
         """One record per request, whoever made it: chat runs, one-line calls, summaries, tuning, prefill."""
@@ -54,6 +68,7 @@ class LlamaClient:
         """Yields each SSE `data:` JSON object of a streaming chat completion. A server that sends nothing for
         `read_timeout` seconds (a stalled or overloaded LM Studio) raises instead of holding the caller (a voice
         reply LiveKit can't interrupt) for aiohttp's 5-minute default."""
+        await self._yield_to_voice(source)
         body = {"stream_options": {"include_usage": True}, **body, "stream": True}
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=10, sock_read=read_timeout)
         u, pieces, t0 = {}, 0, time.perf_counter()
@@ -93,8 +108,9 @@ class LlamaClient:
             u = {}
         self._meter("prefill", body.get("model", ""), {"output_tokens": 0, **u}, 0, t0)
 
-    async def get(self, path: str) -> dict:
-        async with self.session().get(self.url + path) as resp:
+    async def get(self, path: str, timeout: float = 10) -> dict:
+        # A router stuck loading a model (its file deleted mid-load) left the Models tab waiting forever.
+        async with self.session().get(self.url + path, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
             resp.raise_for_status()
             return await resp.json(content_type=None)
 

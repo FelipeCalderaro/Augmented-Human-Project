@@ -99,3 +99,39 @@ def test_discord_call_rings_then_speaks_when_they_join():
     out = asyncio.run(ring())
     assert joined == ["General"] and "calling you" in dms[0] and ch.jump_url in dms[0]
     assert b.calling == "" and "Calling them" in out  # unanswered: given up after wait_s
+
+
+def test_steam_watch_tells_when_a_friend_starts_a_game_and_learns_it(tmp_path, monkeypatch):
+    """"Tell me when Kairan joins a game": not on first sight (already playing), not for staying in it; their
+    play becomes a habit signal. And a Health Connect night lands in the log at its real times, once."""
+    import asyncio
+    import sqlite3
+    import types
+
+    from ah.agent import context, steam
+    monkeypatch.setattr(steam, "WATCH", tmp_path / "w.json")
+    steam._save([{"id": "7", "name": "Kairan", "game": "counter", "once": False}])
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE events(id INTEGER PRIMARY KEY, ts REAL, kind TEXT, value TEXT, data TEXT)")
+    told = []
+
+    async def notify(text, urgency="normal"):
+        told.append(text)
+    core = types.SimpleNamespace(agent=types.SimpleNamespace(db=db), notify=notify)
+
+    def see(game, state="online"):
+        core.friends = [{"id": "7", "name": "Kairan", "game": game, "state": state, "last_seen": 0}]
+        v = steam.status(core.friends[0])
+        if context.record(db, "friend:Kairan", v):
+            asyncio.run(context.friend_alert(core, "Kairan", v))
+    see("Counter-Strike 2")  # first sight, already playing
+    see("")
+    see("Counter-Strike 2")
+    see("Counter-Strike 2")  # still playing: no repeat
+    see("Dota 2")  # not the game watched
+    assert told == ["Kairan just started playing Counter-Strike 2 on Steam."]
+    assert context.say("friend:Kairan", "Dota 2") == "Kairan playing Dota 2"
+    assert context.record_night(db, {"woke": "2026-10-26 07:30", "slept_h": 7.5})
+    assert not context.record_night(db, {"woke": "2026-10-26 07:30", "slept_h": 7.5})  # once
+    rows = db.execute("SELECT value, time(ts, 'unixepoch', 'localtime') FROM events WHERE kind='sleep' ORDER BY ts").fetchall()
+    assert rows == [("asleep", "00:00:00"), ("awake", "07:30:00")]

@@ -171,7 +171,9 @@ async def events(request: web.Request):
 
 @ROUTES.get("/api/settings")
 async def get_settings(request: web.Request):
-    return web.json_response(request.app["core"].cfg.model_dump())
+    """?defaults=1: the built-in values instead, for Settings' per-row "Reset"."""
+    cfg = config.Config() if request.query.get("defaults") else request.app["core"].cfg
+    return web.json_response(cfg.model_dump())
 
 
 @ROUTES.patch("/api/settings")
@@ -203,8 +205,94 @@ async def list_models(request: web.Request):
     return web.json_response({
         "backend": core.runtime.kind, "lmstudio_url": core.cfg.llm.lmstudio_url, "error": error,
         "models": models,
-        "profiles": {"desk": core.runtime.model, "game": core.runtime.model, "worker": core.cfg.llm.worker_model},
+        "profiles": {"desk": core.cfg.llm.lmstudio_model if core.runtime.kind == "lmstudio" else core.cfg.llm.primary_model,
+                     "game": core.cfg.llm.game_model, "worker": core.cfg.llm.worker_model,
+                     "loaded": core.agent.model, "wanted": core.wanted_model(), "profile": core.profile,
+                     "persona": {"id": core.persona.id, "name": core.persona.name, "model": core.persona.model}},
+        "dir": str(core.cfg.llm_dir), "downloads": list(DOWNLOADS.values()),
     })
+
+
+# --- downloading models from Hugging Face ----------------------------------------------------------------------
+DOWNLOADS: dict[str, dict] = {}  # file -> {repo, file, total, done, state, error}
+
+
+@ROUTES.get("/api/models/hf")
+async def hf_search(request: web.Request):
+    """GGUF repos on Hugging Face for a search, most downloaded first; with `repo`, that repo's .gguf files."""
+    from huggingface_hub import HfApi
+
+    hf, repo = HfApi(), request.query.get("repo", "").strip()
+    if repo:
+        info = await asyncio.to_thread(hf.model_info, repo, files_metadata=True)
+        files = [{"file": s.rfilename, "size": s.size or 0} for s in info.siblings or []
+                 if s.rfilename.endswith(".gguf") and "mmproj" not in s.rfilename.lower()
+                 and ("-of-" not in s.rfilename or "-00001-of-" in s.rfilename)]
+        for f in files:  # a split model: its total size, all shards
+            if "-00001-of-" in f["file"]:
+                prefix = f["file"].split("-00001-of-")[0]
+                f["size"] = sum(s.size or 0 for s in info.siblings if s.rfilename.startswith(prefix + "-"))
+        return web.json_response({"repo": repo, "files": sorted(files, key=lambda f: f["size"])})
+    q = request.query.get("q", "").strip()
+    found = await asyncio.to_thread(lambda: list(hf.list_models(search=q or None, filter="gguf", sort="downloads",
+                                                                 limit=15)))
+    return web.json_response({"repos": [{"repo": m.id, "downloads": m.downloads or 0, "likes": m.likes or 0,
+                                         "updated": str(m.last_modified or "")[:10]} for m in found]})
+
+
+@ROUTES.post("/api/models/download")
+async def hf_download(request: web.Request):
+    """Downloads a .gguf (all shards of a split one) into the models folder, in the background; progress in
+    /api/models (downloads). The user picked the repo and file in Settings → Models."""
+    from huggingface_hub import HfApi, hf_hub_download
+
+    core = request.app["core"]
+    body = await request.json()
+    repo, file = str(body.get("repo", "")).strip(), str(body.get("file", "")).strip()
+    if not repo or not file.endswith(".gguf") or ".." in file:
+        raise web.HTTPBadRequest(reason="pick a .gguf file of a Hugging Face repo")
+    if DOWNLOADS.get(file, {}).get("state") == "downloading":
+        raise web.HTTPConflict(reason="already downloading")
+    info = await asyncio.to_thread(HfApi().model_info, repo, files_metadata=True)
+    prefix = file.split("-00001-of-")[0] + "-" if "-00001-of-" in file else None
+    parts = [s for s in info.siblings or [] if s.rfilename == file or (prefix and s.rfilename.startswith(prefix))]
+    if not parts:
+        raise web.HTTPNotFound(reason="no such file in that repo")
+    dest = core.cfg.llm_dir / repo.split("/")[-1]
+    st = DOWNLOADS[file] = {"repo": repo, "file": file, "total": sum(s.size or 0 for s in parts), "done": 0,
+                            "state": "downloading", "error": "", "dir": str(dest)}
+
+    def run():
+        for s in parts:
+            hf_hub_download(repo, s.rfilename, local_dir=dest)
+
+    async def watch():
+        task = asyncio.create_task(asyncio.to_thread(run))
+        while not task.done():  # progress: what has landed so far, finished files and partial ones
+            st["done"] = sum(p.stat().st_size for p in dest.rglob("*") if p.is_file()) if dest.exists() else 0
+            core.events.publish("model_download", **st)
+            await asyncio.sleep(2)
+        try:
+            task.result()
+            st.update(state="done", done=st["total"])
+            logger.info("model download done: {}/{}", repo, file)
+        except Exception as e:
+            st.update(state="error", error=str(e)[:300])
+            logger.warning("model download failed: {}/{}: {}", repo, file, e)
+        core.events.publish("model_download", **st)
+
+    asyncio.create_task(watch(), name=f"download:{file}")
+    logger.info("model download: {}/{} ({:.1f} GB) to {}", repo, file, st["total"] / 1e9, dest)
+    return web.json_response(st)
+
+
+@ROUTES.post("/api/models/open-folder")
+async def models_open_folder(request: web.Request):
+    """Explorer at the models folder (this PC only: the API listens on 127.0.0.1)."""
+    d = request.app["core"].cfg.llm_dir
+    d.mkdir(parents=True, exist_ok=True)
+    os.startfile(d)  # noqa: S606 (a folder we own, never user input)
+    return web.json_response({"ok": True, "dir": str(d)})
 
 
 @ROUTES.put("/api/llm/backend")
@@ -222,11 +310,16 @@ async def set_backend(request: web.Request):
 
 @ROUTES.put("/api/profiles/{profile:desk|game}")
 async def assign(request: web.Request):
-    """MM-07. One primary serves both profiles (Section 5), so assigning either sets the primary."""
+    """MM-07. Desk sets the primary model; game sets the one loaded while a game holds the GPU (hot swap)."""
     core = request.app["core"]
     body = await request.json()
-    models = {m["id"]: m for m in await core.runtime.models()}
     wanted = str(body.get("model", ""))
+    if request.match_info["profile"] == "game" and not wanted:  # "Same as the desk model": no swap while gaming
+        core.cfg = core.cfg.model_copy(update={"llm": core.cfg.llm.model_copy(update={"game_model": ""})})
+        config.save(core.cfg)
+        await core.follow_model()
+        return web.json_response({"ok": True, "model": "", "profile": "game"})
+    models = {m["id"]: m for m in await core.runtime.models()}
     m = models.get(wanted) or models.get(wanted.lower())
     if not m:
         raise web.HTTPNotFound(reason="unknown model")
@@ -234,6 +327,11 @@ async def assign(request: web.Request):
         raise web.HTTPConflict(
             reason="chat only, not for tools (MM-06); pass override to assign anyway"
         )
+    if request.match_info["profile"] == "game":  # its own model now: loaded while a game holds the GPU
+        core.cfg = core.cfg.model_copy(update={"llm": core.cfg.llm.model_copy(update={"game_model": m["id"]})})
+        config.save(core.cfg)
+        await core.follow_model()
+        return web.json_response({"ok": True, "model": m["id"], "profile": "game"})
     llm = core.cfg.llm.model_copy(
         update={k: body[k] for k in ("primary_ctx", "kv_cache") if k in body}
     )
@@ -607,7 +705,7 @@ async def telemetry(request: web.Request):
                 r = json.loads(line)
                 if "channel" in r and "ms" in r:
                     runs.append({k: r.get(k) for k in ("ts", "channel", "ms", "gen_ms", "prompt_tokens", "output_tokens",
-                                                        "estimated", "kind")})
+                                                        "estimated", "kind", "context")})
     out_today = sum(r.get("output_tokens") or 0 for r in runs)
     in_today = sum(r.get("prompt_tokens") or 0 for r in runs)  # one-line calls count for tokens, not as runs
     runs = [r for r in runs if r.get("kind") != "line"]
@@ -615,6 +713,7 @@ async def telemetry(request: web.Request):
     vm = psutil.virtual_memory()
     return web.json_response({
         "model": core.agent.model, "backend": core.cfg.llm.backend, "llm": getattr(core, "llm_status", ""),
+        "ctx": core.cfg.llm.primary_ctx,
         "runs": runs[-30:], "tokens_today": {"in": in_today, "out": out_today}, "runs_today": len(runs),
         "pc": getattr(core, "pc", {}) or {}, "ram": {"used_pct": vm.percent, "core_mb": round(proc.memory_info().rss / 2**20)},
         "cpu_pct": psutil.cpu_percent(interval=None),
@@ -810,6 +909,14 @@ async def jobs(request: web.Request):
     return web.json_response({"jobs": await core.jobs.list_jobs(), "tasks": await core.jobs.tasks_status()})
 
 
+@ROUTES.post("/api/memory/tidy")
+async def memory_tidy(request: web.Request):
+    """Settings → Tidy memory: the same daily tidy, now. What it removed (files are backed up first)."""
+    from ah.agent import tidy
+
+    return web.json_response({"removed": await tidy.tidy(request.app["core"])})
+
+
 @ROUTES.post("/api/control")
 async def control(request: web.Request):
     """Tray and hotkeys (SUP-03/04) when they don't go through the room: mute, unmute, stop, new_conversation."""
@@ -843,7 +950,7 @@ async def chat(request: web.Request):
 # --- personas and voices --------------------------------------------------------------------------
 
 PERSONA_EDITABLE = ("name", "description", "voice", "pocket_stock_voice", "kokoro_voices", "name_aliases", "color", "soul",
-                    "voice_style")
+                    "voice_style", "model")
 
 
 @ROUTES.get("/api/personas")

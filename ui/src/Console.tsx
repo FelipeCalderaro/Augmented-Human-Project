@@ -6,12 +6,13 @@
 // - Pipeline: senses → initiative → the persona → background worker / Claude → tools → delivery, lit as work moves.
 // - HUD: model, throughput, tokens, GPU, memory, queue.
 // Modes: true fullscreen (the window itself, F) and theater (only the sphere, T; Esc leaves).
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { api, inTauri, listen, sse } from "./api";
 import { Button, Tag } from "./ds";
 import { createOrb, type AgentState, type AvatarRenderer } from "./orb";
 import { applyTheme } from "./Settings";
+import FlowRing from "./FlowRing";
 import "./console.css";
 
 type Step = { k: "think" | "tool" | "ask" | "error"; text?: string; tool?: string; args?: string; out?: string;
@@ -19,7 +20,7 @@ type Step = { k: "think" | "tool" | "ask" | "error"; text?: string; tool?: strin
 type Run = { id: string; channel: string; persona: string; text: string; steps: Step[]; reply: string;
   status: "running" | "done" | "ended"; t0: number; ms?: number; usage?: any };
 type Approval = { id: string; summary: string; tool: string; channel: string; args: any };
-type Tel = { model: string; backend: string; runs: any[]; tokens_today: { in: number; out: number }; runs_today: number;
+type Tel = { model: string; backend: string; ctx: number; runs: any[]; tokens_today: { in: number; out: number }; runs_today: number;
   pc: any; ram: { used_pct: number; core_mb: number }; cpu_pct: number; queue: number; approvals: number };
 
 const STAGES = [["senses", "Senses"], ["initiative", "Initiative"], ["agent", "Persona"], ["worker", "Worker"],
@@ -174,6 +175,8 @@ export default function Console() {
       if ((e.target as HTMLElement)?.closest("input, textarea")) return;
       if (e.key === "f" || e.key === "F") toggleFs();
       else if (e.key === "t" || e.key === "T") setTheater((v) => !v);
+      else if (e.key === "m" || e.key === "M") muteRef.current();
+      else if (e.key === "x" || e.key === "X") control("stop");
       else if (e.key === "s" || e.key === "S") toggle("stream");
       else if (e.key === "c" || e.key === "C") toggle("canvas");
       else if (e.key === "Escape") { setTheater(false); setPanel(""); }
@@ -184,6 +187,11 @@ export default function Console() {
     return () => { removeEventListener("keydown", key); document.removeEventListener("fullscreenchange", fsChange); };
   }, []);
 
+  // Mute and stop go to ah-core like the tray and hotkeys do; the voice state on the bus updates the sphere.
+  const control = (cmd: string) => api("/api/control", { method: "POST", body: JSON.stringify({ cmd }) }).catch(() => {});
+  const muteRef = useRef(() => {});  // the key handler is set once; this always mutes or unmutes per the latest state
+  muteRef.current = () => control(voice === "muted" ? "unmute" : "mute");
+  const openSettings = () => inTauri ? invoke("settings_open").catch(() => {}) : window.open("#settings", "_blank");
   const send = async (text: string) => {
     for await (const _ of sse("/api/chat", { text })) { /* the reply arrives on the live bus with its trace */ }
   };
@@ -211,16 +219,21 @@ export default function Console() {
     <div className={`cx iw-root cx--tab-${mobileTab}`}>
       <header className="cx-top">
         <div className="cx-brand"><span className="swatch" style={{ background: persona.color }} />
-          <span className="cx-brand__name iw-slab">{persona.name}</span><span className="iw-eyebrow cx-brand__sub">console</span><Clock /></div>
-        <Pipeline pulse={pulse} persona={persona.name} handoff={handoff} />
-        <div className="cx-top__actions">
+          <span className="cx-brand__name iw-slab">{persona.name}</span><span className="iw-eyebrow cx-brand__sub">console</span><Clock />
           <div className="cx-views" role="group" aria-label="Show panels">
             {(["stream", "canvas"] as const).map((k) => (
               <button key={k} className={`cx-chip ${shown[k] ? "on" : ""}`} aria-pressed={shown[k]}
                 title={`${shown[k] ? "Hide" : "Show"} ${k} (${k[0].toUpperCase()})`} onClick={() => toggle(k)}>
                 {k === "stream" ? "Stream" : "Canvas"}</button>))}
-          </div>
+          </div></div>
+        <Pipeline pulse={pulse} persona={persona.name} handoff={handoff} />
+        <div className="cx-top__actions">
           <ToolsSummary onOpen={() => setPanel(panel === "tools" ? "" : "tools")} open={panel === "tools"} />
+          <button className={`cx-icon ${voice === "muted" ? "on" : ""}`} aria-pressed={voice === "muted"}
+            aria-label={voice === "muted" ? "Unmute (M)" : "Mute (M)"} title={voice === "muted" ? "Unmute (M)" : "Mute (M)"}
+            onClick={() => control(voice === "muted" ? "unmute" : "mute")}>{voice === "muted" ? <IconMicOff /> : <IconMic />}</button>
+          <button className="cx-icon" aria-label="Stop speaking (X)" title="Stop speaking (X)" onClick={() => control("stop")}><IconStop /></button>
+          <button className="cx-icon" aria-label="Open settings" title="Open settings" onClick={openSettings}><IconGear /></button>
           <button className="cx-icon" aria-label="Theater mode (T)" title="Theater mode (T)" onClick={() => setTheater(true)}><IconTheater /></button>
           <button className="cx-icon" aria-label={fs ? "Exit fullscreen (F)" : "Fullscreen (F)"} title={fs ? "Exit fullscreen (F)" : "Fullscreen (F)"}
             onClick={toggleFs}>{fs ? <IconShrink /> : <IconExpand />}</button>
@@ -239,7 +252,7 @@ export default function Console() {
           <Stream runs={runs} approvals={approvals} onDecide={decide} />
         </section>}
 
-        <section className="cx-stage" aria-label={persona.name}>
+        <section className="cx-stage" aria-label={persona.name}><FlowRing>
           {sphere}
           {!active && !runs.length ? (<>
             {state !== "idle" && <p className="cx-now__state" aria-live="polite">{STATE_WORD[state] ?? state}</p>}
@@ -248,14 +261,17 @@ export default function Console() {
             <div className="cx-now">
               <p className="cx-now__state">{STATE_WORD[state]}{active ? ` · ${CHANNEL[active.channel] ?? active.channel}` : ""}</p>
               {active && <Trace run={active} />}
-              {!active && runs.length > 0 && <p className="cx-now__idle">Idle. Last: {runs[runs.length - 1].text.slice(0, 90)}</p>}
+              {!active && runs.length > 0 && <div className="cx-now__last">
+                <p><b>You</b>{runs[runs.length - 1].text}</p>
+                {runs[runs.length - 1].reply && <p><b>{persona.name}</b>{runs[runs.length - 1].reply}</p>}
+              </div>}
             </div>
           )}
           {approvals.filter((a) => !runs.some((r) => r.steps.some((s) => s.id === a.id))).map((a) => (
             <Gate key={a.id} a={a} onDecide={decide} />))}
-          <Composer onSend={send} canvasTick={canvasTick} />
+          <Composer onSend={send} />
           <PersonaDock active={persona.id} onSwitch={(p) => setPersona(p)} />
-        </section>
+        </FlowRing></section>
 
         {shown.canvas && <section className="cx-canvas cx-glass" aria-label="Canvas">
           <Canvas tick={canvasTick} selected={selected} onSelect={setSelected} />
@@ -423,26 +439,16 @@ function Gate({ a, onDecide }: { a: Approval; onDecide: (a: Approval, yes: boole
 }
 
 // --- composer and suggestions -----------------------------------------------------------------------------------
-function Composer({ onSend, canvasTick }: { onSend: (t: string) => Promise<void>; canvasTick: number }) {
+function Composer({ onSend }: { onSend: (t: string) => Promise<void> }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
-  const [cards, setCards] = useState<any[]>([]);
-  useEffect(() => { api("/api/board").then((b) => setCards(b.cards.filter((c: any) => !["done", "dropped"].includes(c.status))), () => {}); }, [canvasTick]);
   const go = async (t: string) => {
     if (!t.trim() || busy) return;
     setBusy(true); setText("");
     try { await onSend(t.trim()); } finally { setBusy(false); }
   };
-  const ideas = useMemo(() => [
-    ...cards.filter((c) => c.owner === "agent" || c.priority === 1).slice(0, 2).map((c) => ({ k: "card", t: `Let's work on T${c.id}: ${c.title}` })),
-    { k: "plan", t: "How are we looking today?" }, { k: "self", t: "What are you working on?" },
-  ].slice(0, 4), [cards]);
   return (
     <div className="cx-compose">
-      <div className="cx-ideas" role="list">
-        {ideas.map((i) => <button key={i.t} role="listitem" className="cx-idea" onClick={() => go(i.t)}>
-          {i.k === "card" ? <IconCard /> : i.k === "plan" ? <IconSun /> : <IconPulse />}<span>{i.t}</span></button>)}
-      </div>
       <form className="cx-input" onSubmit={(e) => { e.preventDefault(); go(text); }}>
         <input aria-label="Message" placeholder="Ask, or give it something to do" value={text} onChange={(e) => setText(e.target.value)} />
         <button className="cx-send" type="submit" aria-label="Send" disabled={!text.trim() || busy}><IconArrow /></button>
@@ -623,12 +629,16 @@ function Hud({ open, onToggle }: { open: boolean; onToggle: () => void }) {
   const last = [...t.runs].reverse().find((r) => r.output_tokens && (r.gen_ms || r.ms));
   const tps = last ? last.output_tokens / ((last.gen_ms || last.ms) / 1000) : 0;
   const max = Math.max(1, ...t.runs.map((r) => r.ms ?? 0));
+  // Context: the last prompt's size (system + tools + history + message) against the model's context window.
+  const ctxUsed = [...t.runs].reverse().find((r) => r.context)?.context ?? 0;
+  const ctxPct = t.ctx ? (ctxUsed / t.ctx) * 100 : 0;
   return (
     <footer className={`cx-hud ${open ? "open" : ""}`}>
       <button className="cx-hud__bar" aria-expanded={open} onClick={onToggle}>
         <Metric k="model" v={t.model.split("/").pop() ?? t.model} />
         <Metric k="speed" v={tps ? `${last?.estimated ? "~" : ""}${tps.toFixed(1)} tok/s` : "—"} />
-        <Metric k="tokens today" v={`${fmt(t.tokens_today.in)} in · ${fmt(t.tokens_today.out)} out`} />
+        {ctxUsed > 0 && <Metric k="context" v={`${ctxPct.toFixed(0)}% · ${fmt(ctxUsed)} / ${fmt(t.ctx)}`} warn={ctxPct > 80} />}
+        <Metric k="tokens today"v={`${fmt(t.tokens_today.in)} in · ${fmt(t.tokens_today.out)} out`} />
         <Metric k="runs" v={String(t.runs_today)} />
         {t.pc?.gpu_c != null && <Metric k="GPU" v={`${t.pc.gpu_c}°C`} warn={t.pc.gpu_c >= 85} />}
         <Metric k="RAM" v={`${t.ram.used_pct.toFixed(0)}%`} warn={t.ram.used_pct > 90} />
@@ -671,6 +681,7 @@ const IconShrink = () => <I d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" />;
 const IconTheater = () => <I><rect x="3" y="5" width="18" height="14" rx="3" /><circle cx="12" cy="12" r="3.2" /></I>;
 const IconTools = () => <I d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.4-.6-.6-2.4z" />;
 const IconArrow = () => <I d="M12 19V5M5 12l7-7 7 7" />;
-const IconCard = () => <I><rect x="4" y="4" width="16" height="16" rx="3" /><path d="M8 9h8M8 13h5" /></I>;
-const IconSun = () => <I><circle cx="12" cy="12" r="4" /><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" /></I>;
-const IconPulse = () => <I d="M3 12h4l3-8 4 16 3-8h4" />;
+const IconMic = () => <I><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3" /></I>;
+const IconMicOff = () => <I><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5 11a7 7 0 0 0 14 0M12 18v3M3 3l18 18" /></I>;
+const IconStop = () => <I><rect x="6" y="6" width="12" height="12" /></I>;
+const IconGear = () => <I><circle cx="12" cy="12" r="3" /><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1" /></I>;

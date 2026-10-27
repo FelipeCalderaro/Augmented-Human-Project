@@ -39,6 +39,8 @@ FIELDS_DOC = {
     "voice_style": ("Manner of speech for engines with emotion control (IndexTTS-2): a baseline mix of happy, angry, "
                     "sad, afraid, disgusted, melancholic, surprised, calm (0-1), and intensity (0-1). Each reply's "
                     "emotion is blended over it."),
+    "model": ("Preferred language model (its id in Settings -> Models), loaded when this persona is active and no "
+              "game holds the GPU; empty uses the desk model."),
     "pronunciations": ("How to say words the voice gets wrong, as {\"written\" = \"said\"}: whole words, any case "
                        "(\"C.C.\" = \"See See\"). Added to the shared list in Settings -> Speech."),
 }
@@ -55,6 +57,7 @@ class Persona(BaseModel):
     color: str = "#ff4f3a"
     voice_style: dict[str, float] = Field(default_factory=dict)
     pronunciations: dict[str, str] = Field(default_factory=dict)
+    model: str = ""
     soul: str = ""  # SOUL.md, kept beside persona.toml
 
     def toml(self) -> str:

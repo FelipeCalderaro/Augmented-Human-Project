@@ -7,16 +7,16 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { api, listen } from "./api";
 import { Panel, Tag } from "./ds";
 
-type Ev = { src: string; dst: string; what: string; ok: boolean; ts: number };
-type Node = { id: string; title: string; x: number; y: number; w: number; rows?: string[]; hint: string };
+export type Ev = { src: string; dst: string; what: string; ok: boolean; ts: number };
+export type Node = { id: string; title: string; x: number; y: number; w: number; rows?: string[]; hint: string };
 
 const W = 1460, H = 790, HEAD = 28, ROW = 21;
-const SENSES = ["phone", "agenda", "new_events", "mail", "travel", "weather", "pc", "friends", "wishlist", "money", "anime"];
-const SIGNALS = ["pc", "app", "game", "place", "activity", "media", "call", "sleep"];
-const CHANNELS = ["voice", "text", "telegram", "discord", "discord_voice", "background", "webhook"];
-const OUTS = ["voice", "text", "telegram", "userbot", "discord", "discord_voice", "background", "call"];
+export const SENSES = ["phone", "agenda", "new_events", "mail", "travel", "weather", "pc", "friends", "wishlist", "money", "anime"];
+export const SIGNALS = ["pc", "app", "game", "place", "activity", "media", "call", "sleep"];
+export const CHANNELS = ["voice", "text", "telegram", "discord", "discord_voice", "background", "webhook"];
+export const OUTS = ["voice", "text", "telegram", "userbot", "discord", "discord_voice", "background", "call"];
 
-const NODES: Node[] = [
+export const NODES: Node[] = [
   { id: "senses", title: "Senses", x: 20, y: 20, w: 200, rows: SENSES, hint: "Slower senses, each on its own clock" },
   { id: "signals", title: "Signals", x: 20, y: 310, w: 200, rows: SIGNALS, hint: "What changed: PC, app, game, phone…" },
   { id: "inputs", title: "You, talking", x: 20, y: 520, w: 200, rows: CHANNELS, hint: "Turns from each channel" },
@@ -31,10 +31,13 @@ const NODES: Node[] = [
   { id: "call", title: "Phone call", x: 930, y: 470, w: 220, hint: "Telegram calls, both ways" },
   { id: "doctor", title: "Doctor", x: 930, y: 620, w: 220, hint: "Notices what's broken" },
   { id: "outputs", title: "Reaching you", x: 1230, y: 160, w: 210, rows: OUTS, hint: "Replies and messages, by channel" },
+  // Plug-in modules: MCP servers, the ones it built itself included. Rows come live from /api/mcp (useModules).
+  { id: "builder", title: "Builder", x: 1230, y: 470, w: 210, hint: "Builds new capabilities in a sandbox, when you approve" },
+  { id: "modules", title: "Modules", x: 1230, y: 590, w: 210, rows: [], hint: "Plug-in modules (MCP), its own builds included" },
 ];
-const BY_ID = Object.fromEntries(NODES.map((n) => [n.id, n]));
+export const BY_ID = Object.fromEntries(NODES.map((n) => [n.id, n]));
 // The designed wiring, drawn even when idle; flows on other pairs add their own wire.
-const BASE: [string, string][] = [
+export const BASE: [string, string][] = [
   ...SENSES.map((s) => [`sense:${s}`, "context"] as [string, string]),
   ...SIGNALS.map((s) => [`signal:${s}`, "initiative"] as [string, string]),
   ...CHANNELS.map((c) => [`ch:${c}`, "agent"] as [string, string]),
@@ -42,19 +45,86 @@ const BASE: [string, string][] = [
   ...["voice", "telegram", "userbot", "discord", "call"].map((o) => ["notify", `out:${o}`] as [string, string]),
   ["context", "agent"], ["initiative", "agent"], ["initiative", "gate"], ["initiative", "notify"], ["initiative", "call"],
   ["agent", "tools"], ["agent", "commitments"], ["tools", "scheduler"], ["tools", "call"], ["scheduler", "ch:background"],
-  ["call", "ch:voice"], ["doctor", "notify"], ["webhook", "ch:webhook"],
+  ["call", "ch:voice"], ["doctor", "notify"], ["webhook", "ch:webhook"], ["agent", "builder"],
 ];
 
+/** A flow endpoint → [node id, row name] ("" for the node's single port). Shared with the console's flow ring. */
+export function endpoint(id: string, side: "out" | "in"): [string, string] | null {
+  const [kind, name] = id.includes(":") ? id.split(":") as [string, string] : [id, ""];
+  if (kind === "sense") return ["senses", SENSES.includes(name) ? name : SENSES[0]];
+  if (kind === "signal") return ["signals", SIGNALS.includes(name) ? name : SIGNALS[0]];
+  if (kind === "out") return ["outputs", OUTS.includes(name) ? name : OUTS[0]];
+  if (kind === "mod") return ["modules", name];
+  if (kind === "ch") return side === "out" ? ["inputs", name] : ["agent", ""];  // a turn arrives at the agent
+  if (id === "webhook") return ["inputs", "webhook"];
+  return BY_ID[id] ? [id, ""] : null;
+}
 /** A flow endpoint → [node, row] (row = the port's index, -1 for the node's single port). */
 function where(id: string, side: "out" | "in"): [Node, number] | null {
-  const [kind, name] = id.includes(":") ? id.split(":") as [string, string] : [id, ""];
-  const at = (n: string, rows?: string[], r?: string): [Node, number] => [BY_ID[n], rows && r ? Math.max(0, rows.indexOf(r)) : -1];
-  if (kind === "sense") return at("senses", SENSES, name);
-  if (kind === "signal") return at("signals", SIGNALS, name);
-  if (kind === "out") return at("outputs", OUTS, name);
-  if (kind === "ch") return side === "out" ? at("inputs", CHANNELS, name) : at("agent");  // a turn arrives at the agent
-  if (id === "webhook") return at("inputs", CHANNELS, "webhook");
-  return BY_ID[id] ? at(id) : null;
+  const e = endpoint(id, side);
+  if (!e) return null;
+  const n = BY_ID[e[0]];
+  return [n, n.rows && e[1] ? Math.max(0, n.rows.indexOf(e[1])) : -1];
+}
+
+/** The live flow: recent events and each sense's last report, kept current from the bus; `onFlow` sees each one. */
+export function useFlowFeed(onFlow?: (ev: Ev) => void) {
+  const [events, setEvents] = useState<Ev[]>([]);
+  const [senses, setSenses] = useState<Record<string, any>>({});
+  const cb = useRef(onFlow);
+  cb.current = onFlow;
+  useEffect(() => {
+    api("/api/flow").then((r) => { setEvents(r.recent); setSenses(r.senses ?? {}); }, () => {});
+    const stop = new AbortController();
+    listen((ev) => {
+      if (ev.type !== "flow") return;
+      setEvents((es) => [...es.slice(-299), ev]);
+      if (ev.src.startsWith("sense:")) setSenses((s) => ({ ...s, [ev.src.slice(6)]: { ok: ev.ok, said: ev.what, at: ev.ts } }));
+      cb.current?.(ev);
+    }, stop.signal);
+    return () => stop.abort();
+  }, []);
+  return { events, senses };
+}
+
+/** The plug-in modules (MCP servers) as the Modules node's rows, refreshed when one is plugged in. The rows live on
+ * the shared node so ports and heights see them. ponytail: a module-level mutation; props if a third view needs it. */
+export function useModules() {
+  const [mods, setMods] = useState<{ name: string; status: string }[]>([]);
+  useEffect(() => {
+    const load = () => api("/api/mcp").then((r) => {
+      const list = (r.servers ?? []).filter((s: any) => s.status !== "disabled");
+      BY_ID.modules.rows = list.map((s: any) => s.name);
+      setMods(list);
+    }, () => {});
+    load();
+    const stop = new AbortController();
+    listen((ev) => { if (ev.type === "mcp" || (ev.type === "flow" && ev.src === "builder" && String(ev.dst).startsWith("mod:"))) load(); },
+      stop.signal);
+    return () => stop.abort();
+  }, []);
+  return mods;
+}
+
+/** Per node: its latest event and how much went through it in 10 min. */
+export function flowStats(events: Ev[]) {
+  const nodeOf = (id: string) => endpoint(id, "out")?.[0] ?? id;
+  const out: Record<string, { last?: Ev; n: number }> = {};
+  const now = Date.now() / 1000;
+  for (const e of events) for (const id of new Set([nodeOf(e.src), e.dst.startsWith("ch:") ? "agent" : nodeOf(e.dst)])) {
+    const s = (out[id] ??= { n: 0 });
+    s.last = e;
+    if (now - e.ts < 600) s.n++;
+  }
+  return out;
+}
+
+/** A row's light: idle, ok, live (in the last 30 s) or err. */
+export function rowTone(node: string, r: string, events: Ev[], senses: Record<string, any>) {
+  if (node === "senses") { const s = senses[r]; return !s ? "idle" : s.ok ? "ok" : "err"; }
+  const prefix = node === "signals" ? "signal:" : node === "inputs" ? "ch:" : node === "modules" ? "mod:" : "out:";
+  const e = [...events].reverse().find((x) => x.src === prefix + r || x.dst === prefix + r);
+  return !e ? "idle" : !e.ok ? "err" : Date.now() / 1000 - e.ts < 30 ? "live" : "ok";
 }
 const height = (n: Node) => HEAD + (n.rows ? n.rows.length * ROW : 2 * ROW) + 8;
 const port = (n: Node, row: number, side: "out" | "in") =>
@@ -67,11 +137,10 @@ function wire(src: string, dst: string): string | null {
   const k = Math.max(60, Math.abs(x2 - x1) / 2);
   return `M ${x1} ${y1} C ${x1 + k} ${y1}, ${x2 - k} ${y2}, ${x2} ${y2}`;
 }
-const ago = (ts: number) => { const s = Math.round(Date.now() / 1000 - ts); return s < 60 ? `${s} s` : s < 3600 ? `${Math.round(s / 60)} min` : `${Math.round(s / 3600)} h`; };
+export const ago = (ts: number) => { const s = Math.round(Date.now() / 1000 - ts); return s < 60 ? `${s} s` : s < 3600 ? `${Math.round(s / 60)} min` : `${Math.round(s / 3600)} h`; };
 
 export default function Flow() {
-  const [events, setEvents] = useState<Ev[]>([]);
-  const [senses, setSenses] = useState<Record<string, any>>({});
+  const modules = useModules();
   const [dots, setDots] = useState<{ key: number; d: string; ok: boolean }[]>([]);
   const [pick, setPick] = useState<string>("agent");
   const [view, setView] = useState({ k: 1, x: 0, y: 0 });  // zoom and pan of the canvas
@@ -108,48 +177,25 @@ export default function Flow() {
     return () => { el.removeEventListener("wheel", wheel); ro.disconnect(); };
   }, []);
 
-  useEffect(() => {
-    api("/api/flow").then((r) => { setEvents(r.recent); setSenses(r.senses ?? {}); }, () => {});
-    const stop = new AbortController();
-    listen((ev) => {
-      if (ev.type !== "flow") return;
-      setEvents((es) => [...es.slice(-299), ev]);
-      if (ev.src.startsWith("sense:")) setSenses((s) => ({ ...s, [ev.src.slice(6)]: { ok: ev.ok, said: ev.what, at: ev.ts } }));
-      const d = wire(ev.src, ev.dst);
-      if (!d) return;
-      const key = ++seq.current;
-      setDots((ds) => [...ds.slice(-40), { key, d, ok: ev.ok }]);
-      setTimeout(() => setDots((ds) => ds.filter((x) => x.key !== key)), 1200);
-    }, stop.signal);
-    return () => stop.abort();
-  }, []);
+  const { events, senses } = useFlowFeed((ev) => {
+    const d = wire(ev.src, ev.dst);
+    if (!d) return;
+    const key = ++seq.current;
+    setDots((ds) => [...ds.slice(-40), { key, d, ok: ev.ok }]);
+    setTimeout(() => setDots((ds) => ds.filter((x) => x.key !== key)), 1200);
+  });
 
   const wires = useMemo(() => {
     const pairs = new Map(BASE.map(([s, d]) => [`${s}>${d}`, [s, d]]));
     for (const e of events) pairs.set(`${e.src}>${e.dst}`, [e.src, e.dst]);
+    for (const m of modules) pairs.set(`tools>mod:${m.name}`, ["tools", `mod:${m.name}`]);  // each module, wired
     return [...pairs.values()].map(([s, d]) => wire(s, d)).filter(Boolean) as string[];
-  }, [events]);
+  }, [events, modules]);
 
   // Per node: its latest event, how much went through it lately, and whether the last thing failed.
-  const nodeOf = (id: string) => { const w = where(id, "out"); return w ? w[0].id : id; };
-  const stats = useMemo(() => {
-    const out: Record<string, { last?: Ev; n: number }> = {};
-    const now = Date.now() / 1000;
-    for (const e of events) for (const id of new Set([nodeOf(e.src), e.dst.startsWith("ch:") ? "agent" : nodeOf(e.dst)])) {
-      const s = (out[id] ??= { n: 0 });
-      s.last = e;
-      if (now - e.ts < 600) s.n++;
-    }
-    return out;
-  }, [events]);
+  const nodeOf = (id: string) => endpoint(id, "out")?.[0] ?? id;
+  const stats = useMemo(() => flowStats(events), [events]);
   const picked = events.filter((e) => nodeOf(e.src) === pick || nodeOf(e.dst) === pick || (pick === "agent" && e.dst.startsWith("ch:"))).slice(-30).reverse();
-
-  const rowTone = (n: Node, r: string) => {
-    if (n.id === "senses") { const s = senses[r]; return !s ? "idle" : s.ok ? "ok" : "err"; }
-    const prefix = n.id === "signals" ? "signal:" : n.id === "inputs" ? "ch:" : "out:";
-    const e = [...events].reverse().find((x) => x.src === prefix + r || x.dst === prefix + r);
-    return !e ? "idle" : !e.ok ? "err" : Date.now() / 1000 - e.ts < 30 ? "live" : "ok";
-  };
 
   return (
     <div className="stack">
@@ -193,7 +239,7 @@ export default function Flow() {
                 title={n.hint} aria-label={`${n.title}: ${s?.last?.what ?? "no activity yet"}`}>
                 <span className="fnode__head"><span>{n.title}</span>{s?.n ? <span className="fnode__n">{s.n}</span> : null}</span>
                 {n.rows ? n.rows.map((r) => (
-                  <span key={r} className="fnode__row"><span className={`fnode__led fnode__led--${rowTone(n, r)}`} />
+                  <span key={r} className="fnode__row"><span className={`fnode__led fnode__led--${rowTone(n.id, r, events, senses)}`} />
                     <span className="fnode__k">{r.replace("_", " ")}</span>
                     {n.id === "senses" && senses[r] && <span className="fnode__v">{senses[r].said}</span>}</span>))
                   : <span className="fnode__body">{s?.last ? <>{s.last.what}<span className="fnode__ago"> · {ago(s.last.ts)}</span></> : <i>{n.hint}</i>}</span>}

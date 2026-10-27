@@ -25,6 +25,15 @@ def test_reports_become_a_pdf_page_and_reminders_stay_messages():
     assert "<script" not in report.page("# x\n<script>alert(1)</script>", "p", "#000")  # escaped
 
 
+def test_report_links_survive_every_way_models_write_them():
+    from ah.agent.report import to_html
+    h = to_html("- Game - 50% off!\n  - Link: <https://s.com/app/1/Dying_Light_The_Beast/>\n"
+                "See [the *store*](https://s.com/?a=1&b=2) or https://s.com/x_y_z.")
+    assert '<a href="https://s.com/app/1/Dying_Light_The_Beast/" class=url>s.com/app/1/Dying_Light_The_Beast</a>' in h
+    assert '<a href="https://s.com/?a=1&amp;b=2"><i>store</i>' not in h and '<a href="https://s.com/?a=1&amp;b=2">the <i>store</i></a>' in h
+    assert 'href="https://s.com/x_y_z"' in h and "<li class=sub>" in h and "&lt;" not in h
+
+
 def test_report_goes_to_telegram_with_a_voice_note_when_away(monkeypatch):
     from ah.agent import desk
     sent, told = [], []
@@ -48,3 +57,29 @@ def test_report_goes_to_telegram_with_a_voice_note_when_away(monkeypatch):
                                  voice=None, discord=None, profile="desk", userbot=Ub(), telegram=None)
     assert "Telegram" in asyncio.run(report.deliver(core, BRIEF))
     assert sent == [("Light day: you barely slept. Full report is on your Telegram.", True)] and not told
+
+
+def test_self_check_reports_modules_senses_channels_and_tokens(monkeypatch, tmp_path):
+    """"How's your status?" gets the live system, budget included, and names what's broken."""
+    import json as _json
+    import time as _t
+
+    from ah import config
+    from ah.agent import doctor, phone
+    from ah.config import Config
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    (tmp_path / "logs").mkdir()
+    (tmp_path / "logs" / f"agent-{_t.strftime('%Y-%m-%d')}.jsonl").write_text(_json.dumps(
+        {"ts": _t.time(), "kind": "call", "source": "voice", "model": "g", "prompt_tokens": 4000, "cached_tokens": 3000,
+         "output_tokens": 50, "ms": 900, "backend": "llama"}), "utf-8")
+    monkeypatch.setattr(phone, "state", lambda cfg, now=None: {"place": "home", "age_min": 3, "stale": False})
+    hub = types.SimpleNamespace(status=lambda: [{"name": "web", "status": "ok", "error": "", "tools": [1, 2]},
+                                                {"name": "notes", "status": "error", "error": "refused", "tools": []}])
+    core = types.SimpleNamespace(cfg=Config(), agent=types.SimpleNamespace(model="gemma", tools={"a": 1}), hub=hub,
+                                 llm_status="", sense_status={"weather": {"ok": True, "said": "20C", "at": _t.time()},
+                                                              "mail": {"ok": False, "said": "401", "fails": 1}},
+                                 voice=None, userbot=types.SimpleNamespace(status="ready", ready=lambda: True),
+                                 telegram=None, discord=None)
+    text = asyncio.run(doctor.self_check(core))
+    assert "1/2 up" in text and "notes error (refused)" in text and "mail failing (401)" in text
+    assert "Tokens today: 4,000 in, 50 out" in text and "75% of input from cache" in text and "Sonnet" in text

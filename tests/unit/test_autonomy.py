@@ -109,7 +109,7 @@ def core_for(a):
 
 
 def test_initiative_gate_decision_and_learning(tmp_path, monkeypatch):
-    a = agent("NONE", "You're home. Want me to start some music?", "Welcome back.", "Hey.", tmp_path=tmp_path,
+    a = agent("NONE", "SAY: You're home. Want me to start some music?", "SAY: Welcome back.", "SAY: Hey.", tmp_path=tmp_path,
               monkeypatch=monkeypatch)
     a.cfg.companion.quiet_hours = ""
     told = []
