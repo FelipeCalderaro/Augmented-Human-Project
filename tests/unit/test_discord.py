@@ -358,7 +358,8 @@ def test_desk_tools_not_on_discord():
         return "joined"
 
     t = Tool("discord_join_call", "Join", join, risk="write")
-    agent = types.SimpleNamespace(tools={t.name: t}, hub=None)
+    from ah.config import Config
+    agent = types.SimpleNamespace(tools={t.name: t}, hub=None, cfg=Config())
     names = lambda ch: [s["function"]["name"] for s in Agent.tool_schemas(agent, ch)]
     assert names("voice") == names("text") == ["discord_join_call"]
     assert names("discord") == [] == names("discord_voice")  # untrusted channels never get desk tools

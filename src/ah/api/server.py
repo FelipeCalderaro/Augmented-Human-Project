@@ -88,6 +88,7 @@ async def health(request: web.Request):
         {
             "ok": True,
             "voice": core.voice_joined(),
+            "voice_state": getattr(core.voice, "_bus_state", None),  # the console's sphere starts in sync
             "model": core.runtime.model,
             "backend": core.runtime.kind,
             "language": core.cfg.general.language,
@@ -256,7 +257,8 @@ async def mcp_status(request: web.Request):
                 "risk": t.risk if isinstance(t.risk, str) else "depends", "channels": sorted(t.channels)}
                for t in core.agent.tools.values()]
     return web.json_response({"config": str(CONFIG), "exists": CONFIG.exists(), "builtin": builtin,
-                              "servers": core.hub.status() if core.hub else []})
+                              "servers": core.hub.status() if core.hub else [],
+                              "disabled": core.cfg.agent.disabled_tools})
 
 
 @ROUTES.post("/api/mcp/reload")
@@ -278,15 +280,19 @@ async def mcp_validate(request: web.Request):
 @ROUTES.get("/api/approvals")
 async def approvals(request: web.Request):
     """Pending approvals (AG-19), so the UI can show Yes/No for any of them."""
-    return web.json_response([{"id": a.id, "summary": a.summary, "risk": a.risk, "tool": a.tool, "channel": a.channel}
+    return web.json_response([{"id": a.id, "summary": a.summary, "risk": a.risk, "tool": a.tool, "channel": a.channel,
+                               "args": a.args}
                               for a in request.app["core"].agent.approvals.values() if not a.future.done()])
 
 
 @ROUTES.post("/api/approvals/{id}")
 async def approve(request: web.Request):
-    """The UI's Yes/No. Bearer-token protected like every route: only the local user's UI can answer."""
-    yes = bool((await request.json()).get("yes"))
-    if not request.app["core"].agent.resolve(request.match_info["id"], yes):
+    """The UI's Yes/No, or yes with edited arguments ({"yes": true, "args": {...}}: the console's Edit & Override).
+    Bearer-token protected like every route: only the local user's UI can answer."""
+    body = await request.json()
+    yes, args = bool(body.get("yes")), body.get("args")
+    if not request.app["core"].agent.resolve(request.match_info["id"], yes,
+                                             args=args if isinstance(args, dict) else None):
         raise web.HTTPNotFound(reason="no pending approval with that id (already decided or expired)")
     return web.json_response({"ok": True})
 
@@ -524,6 +530,105 @@ async def jobs_delete(request: web.Request):
     if not request.app["core"].jobs.delete_job(request.match_info["id"]):
         raise web.HTTPNotFound(reason="no such job")
     return web.json_response(request.app["core"].jobs.all_jobs())
+
+
+@ROUTES.get("/api/board")
+async def board_list(request: web.Request):
+    """Settings → Board: every card, plus the approvals waiting on the user (they belong in "waiting")."""
+    core = request.app["core"]
+    return web.json_response({"cards": core.board.cards(),
+                              "approvals": [{"id": a.id, "summary": a.summary, "tool": a.tool, "channel": a.channel}
+                                            for a in core.agent.approvals.values() if not a.future.done()]})
+
+
+@ROUTES.post("/api/board")
+async def board_add(request: web.Request):
+    body = await request.json()
+    if not str(body.get("title", "")).strip():
+        raise web.HTTPBadRequest(reason="give the card a title")
+    try:
+        request.app["core"].board.add(str(body["title"]), str(body.get("project", "")), str(body.get("notes", "")),
+                                      body.get("status", "todo"), body.get("owner", "user"), str(body.get("due", "")),
+                                      int(body.get("priority", 2)), body.get("parent") or None)
+    except ValueError as e:
+        raise web.HTTPBadRequest(reason=str(e)) from e
+    return await board_list(request)
+
+
+@ROUTES.patch("/api/board/{id}")
+async def board_update(request: web.Request):
+    from ah.agent.board import FIELDS
+
+    body = await request.json()
+    if err := request.app["core"].board.update(request.match_info["id"], **{k: body[k] for k in FIELDS if k in body}):
+        raise web.HTTPBadRequest(reason=err)
+    return await board_list(request)
+
+
+def _workspace(core) -> Path:
+    return Path(os.path.expandvars(str(core.cfg.paths.workspace))).resolve()
+
+
+@ROUTES.get("/api/workspace")
+async def workspace_list(request: web.Request):
+    """The console's canvas: files the agent wrote in the workspace (projects/...), newest first."""
+    root = _workspace(request.app["core"])
+    files = [p for p in root.rglob("*") if p.is_file() and not any(x.startswith(".") for x in p.relative_to(root).parts)] \
+        if root.exists() else []
+    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return web.json_response([{"path": p.relative_to(root).as_posix(), "size": p.stat().st_size,
+                               "mtime": p.stat().st_mtime} for p in files[:300]])
+
+
+@ROUTES.get("/api/workspace/file")
+async def workspace_file(request: web.Request):
+    """One workspace file's text, read-only. Only inside the workspace folder; text up to 512 KB."""
+    root = _workspace(request.app["core"])
+    p = (root / request.query.get("path", "")).resolve()
+    if not p.is_relative_to(root) or not p.is_file():
+        raise web.HTTPNotFound(reason="no such file in the workspace")
+    if p.stat().st_size > 512 * 1024:
+        raise web.HTTPBadRequest(reason="too big to show here (over 512 KB)")
+    return web.json_response({"path": p.relative_to(root).as_posix(), "mtime": p.stat().st_mtime,
+                              "text": p.read_text("utf-8", errors="replace")})
+
+
+@ROUTES.get("/api/telemetry")
+async def telemetry(request: web.Request):
+    """The console's HUD: the model, recent runs (time, tokens, throughput), tokens today, the PC, the process."""
+    import psutil
+
+    core = request.app["core"]
+    runs = []
+    log = config.ROOT / "logs" / f"agent-{time.strftime('%Y-%m-%d')}.jsonl"
+    if log.exists():
+        for line in log.read_text("utf-8").splitlines()[-400:]:
+            with contextlib.suppress(ValueError):
+                r = json.loads(line)
+                if "channel" in r and "ms" in r:
+                    runs.append({k: r.get(k) for k in ("ts", "channel", "ms", "gen_ms", "prompt_tokens", "output_tokens",
+                                                        "estimated", "kind")})
+    out_today = sum(r.get("output_tokens") or 0 for r in runs)
+    in_today = sum(r.get("prompt_tokens") or 0 for r in runs)  # one-line calls count for tokens, not as runs
+    runs = [r for r in runs if r.get("kind") != "line"]
+    proc = psutil.Process()
+    vm = psutil.virtual_memory()
+    return web.json_response({
+        "model": core.agent.model, "backend": core.cfg.llm.backend, "llm": getattr(core, "llm_status", ""),
+        "runs": runs[-30:], "tokens_today": {"in": in_today, "out": out_today}, "runs_today": len(runs),
+        "pc": getattr(core, "pc", {}) or {}, "ram": {"used_pct": vm.percent, "core_mb": round(proc.memory_info().rss / 2**20)},
+        "cpu_pct": psutil.cpu_percent(interval=None),
+        "queue": sum(1 for t in core.jobs.tasks.values() if t.get("state") != "done"),
+        "approvals": sum(1 for a in core.agent.approvals.values() if not a.future.done())})
+
+
+@ROUTES.get("/api/budget")
+async def budget(request: web.Request):
+    """Settings → Budget: tokens spent, where, how fast, and what it would cost on paid models."""
+    from ah.agent import budget as b
+
+    days = max(1, min(int(request.query.get("days", "30") or 30), 365))
+    return web.json_response(await asyncio.to_thread(b.summary, days))
 
 
 @ROUTES.get("/api/awareness")

@@ -308,6 +308,20 @@ class Userbot:
         logger.info("Telegram userbot: sent the owner a message ({} chars{})", len(text), ", voice note" if voice else "")
         return True
 
+    async def send_report(self, summary: str, pdf, text: str, voice: bool) -> bool:
+        """A report (report.deliver): the summary as a voice note when they're away from the desk, then the PDF
+        with the summary as its caption, or the whole text when there's no PDF."""
+        if not (self.ready() and self.owner):
+            return False
+        if voice and self.core.voice:
+            await self._send_voice(self.owner, summary)
+        if pdf:
+            await self.tg.send_file(self.owner, str(pdf), caption=summary[:1024], force_document=True)
+        else:
+            await self.tg.send_message(self.owner, f"{summary}\n\n{text}"[:4096])
+        logger.info("Telegram userbot: sent the owner a report ({}{})", "PDF" if pdf else "text", ", voice note" if voice else "")
+        return True
+
     async def _send_voice(self, chat, text: str) -> None:
         ogg = await notes.synthesize(self.core, text)
         ogg.name = "reply.ogg"

@@ -291,7 +291,43 @@ def tools(core) -> list[Tool]:
                     f"address {'found' if ',' in p['address'] else 'not found'}" if p["known"] else "no location yet")
         return p
 
-    return [Tool("phone_set_place", "Remember the user's last shared phone location as home or work.",
+    async def phone_health() -> dict:
+        """Everything the phone knows about their body and day, however old (the age says it)."""
+        s = load()
+        keys = HEALTH | {"activity", "battery", "charging", "screen_time_min"}
+        out = {k: s[k] for k in keys if k in s and not k.endswith("_buckets")}
+        if not out:
+            return {"known": False, "why": "No health data has arrived from the phone yet (Health Connect/OwnTracks)."}
+        out["minutes_old"] = round((time.time() - s.get("health_ts", s.get("ts", 0))) / 60)
+        return out
+
+    async def weather_forecast() -> dict:
+        """The next 12 hours and the next 2 days where the phone is (else home), with the agent's own reading."""
+        from ah.agent import weather
+
+        loc = weather.where(core.cfg, state(core.cfg))
+        if not loc:
+            return {"known": False, "why": "No location: set home in Settings → Phone, or share a location."}
+        w = await weather.fetch(*loc)
+        h, d = w.get("hourly", {}), w.get("daily", {})
+        i0 = next((i for i, t in enumerate(h.get("time", [])) if t >= time.strftime("%Y-%m-%dT%H:00")), 0)
+        hours = [{"at": h["time"][i][11:16], "temp_c": h["temperature_2m"][i], "rain_pct": h["precipitation_probability"][i],
+                  "sky": weather.CODES.get(h["weather_code"][i], "?"), "uv": h["uv_index"][i]}
+                 for i in range(i0, min(i0 + 12, len(h.get("time", []))))]
+        days = [{"day": t, "min_c": d["temperature_2m_min"][i], "max_c": d["temperature_2m_max"][i],
+                 "rain_pct": d["precipitation_probability_max"][i], "uv_max": d["uv_index_max"][i]}
+                for i, t in enumerate(d.get("time", []))]
+        return {**weather.analyze(w), "hours": hours, "days": days}
+
+    return [Tool("phone_health", "The user's health and activity from their phone: sleep last night (slept_h, woke), "
+                 "steps and distance today and yesterday, active calories, heart rate, HRV against their baseline, the "
+                 "last workout, current activity, screen time. Use it for any question about their health, sleep, "
+                 "fitness or how active they've been, and in briefs and wrap-ups.", phone_health),
+            Tool("weather_forecast", "The forecast where the user is: now, hour by hour for 12 hours (temperature, "
+                 "rain chance, sky, UV) and the next 2 days, plus alerts (rain coming, storms, heat, UV, air quality). "
+                 "Use it for weather questions and to plan around it (training outside, leaving, laundry).",
+                 weather_forecast),
+            Tool("phone_set_place", "Remember the user's last shared phone location as home or work.",
                  phone_set_place, Place, risk="write"),
             Tool("phone_location", "Where the user's phone last reported being (OwnTracks, or a location sent on "
                  "Telegram): the street address, home/work/away, how many minutes ago, and from which app. Use it "

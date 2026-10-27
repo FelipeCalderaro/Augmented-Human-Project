@@ -497,6 +497,25 @@ fn show_avatar(app: &AppHandle) {
     let _ = w.set_focus();
 }
 
+/// The console: the persona's sphere with the live trace, approvals, tools, canvas and telemetry around it.
+fn open_console(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("console") {
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
+    }
+    let _ = WebviewWindowBuilder::new(app, "console", WebviewUrl::App("index.html#console".into()))
+        .title("Augmented Human — Console")
+        .inner_size(1360.0, 860.0)
+        .min_inner_size(380.0, 560.0)
+        .build();
+}
+
+#[tauri::command]
+fn console_open(app: AppHandle) {
+    open_console(&app);
+}
+
 fn open_settings(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("settings") {
         let _ = w.show();
@@ -545,7 +564,7 @@ fn main() {
         )
         .manage(sup.clone())
         .manage(Hotkeys(Mutex::new(vec![])))
-        .invoke_handler(tauri::generate_handler![core_info, apply_hotkeys, autostart_get, autostart_set, reveal])
+        .invoke_handler(tauri::generate_handler![core_info, apply_hotkeys, autostart_get, autostart_set, reveal, console_open])
         .setup({
             let sup = sup.clone();
             move |app| {
@@ -558,6 +577,7 @@ fn main() {
                 &MenuItem::with_id(app, "new", "New conversation", true, None::<&str>)?,
                 &PredefinedMenuItem::separator(app)?,
                 &MenuItem::with_id(app, "avatar", "Show avatar", true, None::<&str>)?,
+                &MenuItem::with_id(app, "console", "Console", true, None::<&str>)?,
                 &MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?,
                 &MenuItem::with_id(app, "logs", "Open logs", true, None::<&str>)?,
                 &MenuItem::with_id(app, "restart", "Restart ah-core", true, None::<&str>)?,
@@ -577,6 +597,7 @@ fn main() {
                     "new" => shell_event(app, "new_conversation", None),
                     "avatar" => show_avatar(app),
                     "settings" => open_settings(app),
+                    "console" => open_console(app),
                     "logs" => {
                         let _ = Command::new("explorer").arg(&sup_menu.logs).spawn();
                     }

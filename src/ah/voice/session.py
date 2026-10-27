@@ -149,6 +149,9 @@ class VoiceSession:
         self.pending: PendingApproval | None = None
         self.profile = "desk"  # mirrors Core.profile (conversation window length)
         self.phone_ask = None  # set by ah-core when Telegram is up: async (approval) -> None (APR-06)
+        # (kind, **data) -> the live bus, set by ah-core: the console's sphere follows the voice state and events
+        # (listening, speaking, emotion, captions) like the floating avatar does over LiveKit.
+        self.publish = None
         self.enrolling: dict | None = None
         self._recording: list[np.ndarray] | None = None  # echo test capture
         self._interim = ""
@@ -721,6 +724,9 @@ class VoiceSession:
                  else "working" if self.working
                  else "thinking" if self.agent_state == "thinking"
                  else "listening" if self.user_speaking else self._resting_state())
+        if self.publish and state != getattr(self, "_bus_state", None):
+            self._bus_state = state
+            self.publish("voice_state", state=state)
         if self.room and self.room.isconnected() and state != getattr(self, "_shown_state", None):
             self._shown_state = state
             asyncio.ensure_future(self.room.local_participant.set_attributes({"ah.state": state}))
@@ -741,7 +747,9 @@ class VoiceSession:
         self._set_state()
 
     def event(self, kind: str, **payload) -> None:
-        """One JSON line on the `ah.events` text stream (7.1)."""
+        """One JSON line on the `ah.events` text stream (7.1), and the same on the live bus for the console."""
+        if self.publish:
+            self.publish("voice_event", event=kind, **payload)  # not kind=: publish's own first parameter
         if self.room and self.room.isconnected():
             asyncio.ensure_future(self.room.local_participant.send_text(
                 json.dumps({"type": kind, **payload}), topic="ah.events"))

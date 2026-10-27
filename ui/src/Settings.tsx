@@ -8,6 +8,9 @@ import { DEFAULT_LOOK, mergeLooks, ORB_ANIMATIONS, type AgentState, type OrbLook
 import Hotkeys from "./Hotkeys";
 import PersonaTab from "./Persona";
 import Flow from "./Flow";
+import Board from "./Board";
+import Budget from "./Budget";
+import { openConsole } from "./Console";
 
 /** The active persona's name: the system is generic, the persona is who it talks as. */
 const PersonaName = createContext("the persona");
@@ -24,6 +27,8 @@ const TABS: Tab[] = [
   { id: "Speak", group: "Voice", title: "Speak", lede: "Type anything and hear it in {name}'s voice, and keep the ones you like as WAV files." },
   { id: "Models", group: "Brain", title: "Models", lede: "The language model that serves voice and text." },
   { id: "Tools", group: "Brain", title: "Tools", lede: "Everything {name} can do: its own tools, and those of the MCP servers in config\\mcp.json. It calls them when a request needs them; outbound and destructive ones ask first." },
+  { id: "Board", group: "Brain", title: "Board", lede: "What {name} and you are working on, per project: the same cards {name} plans, moves and completes. Drag a card or use its buttons; approvals waiting on you are at the top of Waiting." },
+  { id: "Budget", group: "Brain", title: "Budget", lede: "The tokens {name} spends: per day and hour, where they go, the heaviest runs, speed and GPU time, and what the same traffic would cost on paid Claude models." },
   { id: "Flow", group: "Brain", title: "Flow", lede: "{name}'s parts at work, live: senses, decisions, tools and messages moving between them. A quiet node is idle; a red one just failed." },
   { id: "Schedule", group: "Brain", title: "Schedule", lede: "Everything {name} does at a set time: your reminders and calls, and its own daily rhythm. Create, change, switch off or delete them here." },
   { id: "Tuning", group: "Brain", sections: ["harness"], title: "Self-tuning", lede: "Each night {name} replays the replies that missed, tests better rules for them, and proposes the winners. Nothing changes until you accept." },
@@ -75,6 +80,7 @@ export default function Settings() {
             {health?.persona?.name ?? "—"}
           </div>
           <div className="iw-eyebrow">active persona · local</div>
+          <Button size="sm" variant="primary" onClick={openConsole}>Open console</Button>
         </div>
         <div className="rail__status">
           <StatusLine label="core" tone={health ? "ok" : "err"} text={health ? "up" : "down"} />
@@ -116,7 +122,7 @@ export default function Settings() {
           </header>
           {tab === "Persona" ? <PersonaTab onChanged={poll} /> : tab === "Models" ? <Models /> : tab === "Chat" ? <Chat />
             : tab === "Tools" ? <Tools /> : tab === "Hotkeys" ? <Hotkeys />
-            : tab === "Speak" ? <Speak /> : tab === "Logs" ? <Logs /> : tab === "Awareness" ? <Awareness health={health} /> : tab === "Schedule" ? <Schedule /> : tab === "Flow" ? <Flow />
+            : tab === "Speak" ? <Speak /> : tab === "Logs" ? <Logs /> : tab === "Awareness" ? <Awareness health={health} /> : tab === "Schedule" ? <Schedule /> : tab === "Flow" ? <Flow /> : tab === "Board" ? <Board name={name} /> : tab === "Budget" ? <Budget name={name} />
             : tab === "Integrations" ? <><Connections health={health} onChanged={poll} />
               <h2 className="group-h iw-eyebrow">Options</h2><SectionEditor key={tab} sections={current.sections!} /></>
             : tab === "Audio" ? <><VoiceChecks /><SectionEditor key={tab} sections={current.sections!} /></>

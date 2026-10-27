@@ -42,6 +42,9 @@ ACKS = {  # ACK-01: said when a tool is slow and nothing has been said yet in th
 EMPTY = {"en": "Sorry, I lost that. Could you say it again?", "pt": "Desculpa, me perdi. Pode repetir?"}
 # Said when a committed turn has no reply text after agent.filler_ms: silence past ~1 s reads as not heard.
 FILLERS = {"en": ["Hmm.", "Right.", "Let me see."], "pt": ["Hmm.", "Certo.", "Deixa eu ver."]}
+# At most one filler or ACK this often: 50 of 531 replies opened with one (24-26 Oct), 37 of them with no tool, just
+# a reply landing near its 1.4 s median; turn after turn it became a tic. A rare slow reply still gets one.
+STOCK_GAP_S = 120
 CALENDAR_TOOLS ={"list_events", "get_event", "find_free_slots", "create_event", "update_event", "delete_event"}
 
 
@@ -73,6 +76,7 @@ class AgentBridgeLLM(llm.LLM):
         self.on_tool: Callable[[str, dict], None] = lambda kind, data: None
         self.pending_note = ""  # BR-02: what the user heard before they cut in
         self.tools_used: list[str] = []
+        self.last_stock = -1e9  # when a filler or ACK was last said (STOCK_GAP_S)
 
     def _lang(self) -> str:
         return (getattr(self.voice, "lang", "en") or "en").split("-")[0]
@@ -82,6 +86,8 @@ class AgentBridgeLLM(llm.LLM):
         acknowledgement for a slow tool (ACK-01/02), and approvals spoken or sent to the phone (BR-05, APR-06)."""
         strip = TagStripper(self.on_emotion)
         self.tools_used = []  # for the turn log
+        if self.voice:  # a run cancelled mid-tool never sent tool_completed: "Checking your calendar." with no tool
+            self.voice.working = False
         gate = self.voice.gate() if self.voice else None
         events = self.agent.run(self.session_id, text, "voice", run_id=rid, gate=gate).__aiter__()
         said, acked = False, False
@@ -92,7 +98,8 @@ class AgentBridgeLLM(llm.LLM):
                 nxt = asyncio.ensure_future(events.__anext__())
                 waiting = time.monotonic()
                 while True:  # nothing said yet: a filler once the turn is committed, an ACK when a tool is slow
-                    quiet = self.voice and not said and not acked
+                    quiet = (self.voice and not said and not acked
+                             and time.monotonic() - self.last_stock >= STOCK_GAP_S)
                     done, _ = await asyncio.wait({nxt}, timeout=0.05 if quiet else None)
                     if done:
                         break
@@ -107,6 +114,7 @@ class AgentBridgeLLM(llm.LLM):
                     else:
                         continue
                     acked = said = True
+                    self.last_stock = now
                     yield line + " "
                 try:
                     ev = nxt.result()
@@ -123,6 +131,8 @@ class AgentBridgeLLM(llm.LLM):
                         said = said or bool(out.strip())
                         yield out
         finally:  # LiveKit cancelled the reply (barge-in, rejected preemption): stop the run too (AG-03)
+            if self.voice:
+                self.voice.working = False
             if nxt is not None and not nxt.done():
                 nxt.cancel()
                 with contextlib.suppress(BaseException):
@@ -152,7 +162,12 @@ class AgentBridgeLLM(llm.LLM):
         if ev.type == "done":
             self.pending_note = ""
             return [strip.flush()]
-        return [strip.flush() or "Sorry, something went wrong on my side."]
+        if ev.type == "error":
+            return [strip.flush() or "Sorry, something went wrong on my side."]
+        # Anything else (retract: already spoken; thinking: for the screen) says nothing. Every unknown type used
+        # to be read as an error: since `retract` existed, a corrected voice reply ended in "Sorry, something went
+        # wrong on my side."
+        return []
 
     def continuation(self, inner: AsyncIterator[str | Hold]) -> AsyncIterator[str]:
         """The rest of a run after an approval, as plain text for session.say(); another approval holds again."""

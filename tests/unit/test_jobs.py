@@ -14,14 +14,15 @@ class Script:
     def __init__(self, *steps):
         self.steps, self.bodies = list(steps), []
 
-    async def stream_chat(self, body, read_timeout=None):
+    async def stream_chat(self, body, read_timeout=None, source=None):
         self.bodies.append(body)
         yield {"choices": [{"delta": {"content": self.steps.pop(0)}}]}
 
 
 def make(*replies):
     agent = Agent(Config(), Script(*replies), Persona(id="t", name="T", soul="You are T."))
-    agent.db.execute("DROP TABLE IF EXISTS jobs")
+    for table in ("jobs", "work", "cards"):  # the test database is shared: start each from empty
+        agent.db.execute(f"DROP TABLE IF EXISTS {table}")
     sent = []
 
     async def notify(text, urgency="normal"):

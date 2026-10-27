@@ -147,7 +147,7 @@ async def respond(agent, channel: str, rules_text: str, user: str) -> dict:
     else:  # the background slot: the voice slot's cache stays warm
         body.update({"id_slot": 1, "cache_prompt": False, "chat_template_kwargs": {"enable_thinking": False}})
     text, calls = [], set()
-    async for ev in agent.llm.stream_chat(body, read_timeout=60):
+    async for ev in agent.llm.stream_chat(body, read_timeout=60, source="tuning"):
         for choice in ev.get("choices", []):
             d = choice.get("delta", {})
             text.append(d.get("content") or "")
@@ -171,7 +171,7 @@ async def judge(agent, channel: str, t: dict, base: dict, cand: dict) -> str:
     ans = (await agent.complete(JUDGE.format(
         user=t["user"], flags=", ".join(t["flags"]), next=f"; then the user said \"{t['next']}\"" if t["next"] else "",
         a=show(a), b=show(b), spoken=", short enough to say out loud" if channel in SPOKEN_CHANNELS else ""),
-        max_tokens=4)).strip().upper()[:1]
+        max_tokens=4, source="tuning")).strip().upper()[:1]
     if ans not in ("A", "B"):
         return "same"
     return "cand" if (ans == "A") == flip else "base"
@@ -191,7 +191,7 @@ async def tune_channel(agent, cfg, channel: str, since: float) -> dict | None:
     for i in range(cfg.harness.candidates):
         out = _json(await agent.complete(PROPOSE.format(
             name=agent.persona.name, channel=channel, angle=ANGLES[i % len(ANGLES)], evidence=evidence,
-            rules=rules, tried=tried), max_tokens=300))
+            rules=rules, tried=tried), max_tokens=300, source="tuning"))
         add = [ln for ln in _clean(out.get("add"))[:2] if ln not in current]
         remove = [ln for ln in _clean(out.get("remove")) if ln in current]
         if add or remove:
@@ -261,7 +261,7 @@ async def reflect_lessons(agent, since: float) -> int:
     known = LESSONS.read_text("utf-8") if LESSONS.exists() else ""
     out = _json(await agent.complete(LESSON.format(
         failures="\n".join(f"{k} failed {len(v)}x: " + " | ".join(v[:4]) for k, v in fails.items()),
-        known=known or "(none)"), max_tokens=250))
+        known=known or "(none)"), max_tokens=250, source="tuning"))
     new = [ln for ln in _clean(out.get("lessons"))[:3] if ln.lower() not in known.lower()]
     if new:
         lines = [ln for ln in known.splitlines() if ln.startswith("- ")] + [f"- {ln}" for ln in new]
@@ -334,6 +334,35 @@ class SaveSkill(BaseModel):
     steps: str = Field(description="The procedure that worked, as numbered steps naming the tools")
 
 
+class Days(BaseModel):
+    days: int = Field(1, ge=1, le=30)
+
+
+def record(db, days: int = 1) -> str:
+    """The agent's own record over `days`: self-review material, from tables the system already keeps."""
+    since = time.time() - days * 86400
+    runs = db.execute("SELECT COUNT(*) FROM traces WHERE ts > ?", (since,)).fetchone()[0]
+    flags: dict[str, int] = {}
+    for (f,) in db.execute("SELECT flags FROM traces WHERE ts > ? AND flags != ''", (since,)):
+        for x in f.split(","):
+            flags[x] = flags.get(x, 0) + 1
+    failed = [n for (t,) in db.execute("SELECT tools FROM traces WHERE ts > ? AND instr(flags, 'tool_failed')", (since,))
+              for n in [x["name"] for x in json.loads(t or "[]") if not x.get("ok")]]
+    ignored = [s for (s,) in db.execute("SELECT said FROM initiatives WHERE ts > ? AND outcome='ignored'", (since,))]
+    refused = [t for (t,) in db.execute("SELECT tool FROM approvals_log WHERE ts > ? AND yes=0", (since,))]
+    out = [f"{runs} runs in the last {days} day(s); went wrong: "
+           + (", ".join(f"{k} {v}x" for k, v in sorted(flags.items(), key=lambda kv: -kv[1])) or "none")]
+    if failed:
+        out.append("failed tools: " + ", ".join(sorted(set(failed))))
+    if ignored:
+        out.append(f"{len(ignored)} of your initiatives went unanswered, e.g. \"{ignored[0][:100]}\"")
+    if refused:
+        out.append("approvals refused: " + ", ".join(sorted(set(refused))))
+    if ps := pending():
+        out.append(f"{len(ps)} rule proposal(s) waiting for the user")
+    return "; ".join(out) + "."
+
+
 async def harness_proposals() -> str:
     ps = pending()
     return "\n\n".join(
@@ -388,8 +417,14 @@ def tools(core) -> list[Tool]:
         core.agent._system.clear()
         return True, f"Saved the {slug} skill; it's listed from the next conversation."
 
+    async def own_record(days: int = 1) -> str:
+        return record(core.agent.db, days)
+
     chat = frozenset({"voice", "text", "telegram"})  # deciding about her own rules is the user's, never a background run's
     return [
+        Tool("own_record", "How you've been doing: runs that went wrong and how, failed tools, initiatives they "
+             "ignored, approvals refused, pending rule proposals. For the evening review and \"how are you doing?\".",
+             own_record, Days),
         Tool("harness_proposals", "List your pending ideas for improving your own rules (from the nightly review).",
              harness_proposals),
         Tool("harness_decide", "Apply or discard one of your rule proposals, only as the user says.", harness_decide,

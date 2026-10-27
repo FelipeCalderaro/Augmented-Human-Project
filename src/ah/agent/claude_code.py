@@ -4,7 +4,9 @@ subscription's usage, never API credits: an ANTHROPIC_API_KEY in the environment
 
 Every use asks first, every time: the task (and any files it reads) leave this PC, and it uses the subscription's
 limits. The tool is never offered "always" (meta always_ask). Without files it only answers; with files it may read
-and edit inside the workspace folder, never run commands.
+and edit inside the workspace folder, never run commands. The one exception is the user's own setting,
+claude.think_in_background (off by default): background runs then use it for thinking without asking, no files,
+within a daily budget.
 """
 from __future__ import annotations
 
@@ -73,8 +75,20 @@ async def ask(cfg, task: str, files: bool = False) -> tuple[bool, str]:
     return True, str(r.get("result", ""))[:8000]
 
 
+USES: dict[str, int] = {}  # date -> calls today, for the background budget
+
+
+def standing(cfg, channel: str, args: dict) -> bool:
+    """claude.think_in_background (off by default; the user turns it on): background runs may ask Claude without
+    asking the user, read-only (no workspace files), up to claude.background_daily_max calls a day."""
+    return (cfg.claude.think_in_background and channel == "background" and not args.get("files")
+            and USES.get(time.strftime("%Y-%m-%d"), 0) < cfg.claude.background_daily_max)
+
+
 def tools(core) -> list[Tool]:
     async def ask_claude(task: str, files: bool) -> tuple[bool, str]:
+        day = time.strftime("%Y-%m-%d")
+        USES[day] = USES.get(day, 0) + 1
         return await ask(core.cfg, task, files)
 
     return [Tool(
@@ -85,4 +99,4 @@ def tools(core) -> list[Tool]:
         channels=frozenset({"text", "telegram", "background"}),  # minutes of work: from voice, delegate it
         summary=lambda a: f"Send to Claude (cloud, your subscription){' with workspace files' if a.get('files') else ''}: "
                           f"{a.get('task', '')[:140]}",
-        meta={"always_ask": True})]
+        meta={"always_ask": True, "standing": lambda channel, args: standing(core.cfg, channel, args)})]

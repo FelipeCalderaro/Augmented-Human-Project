@@ -136,6 +136,8 @@ export const FIELDS: Record<string, Meta> = {
   "games.exe_allowlist": { label: "Also count as games", hint: "Program names, comma-separated, e.g. eldenring.exe. Steam, Epic and Xbox games are found by themselves." },
   "games.library_paths": { label: "Extra game folders", hint: "Comma-separated folders.", advanced: true },
   "games.vram_trigger_gb": { label: "VRAM trigger", unit: "GB", advanced: true },
+  "claude.think_in_background": { label: "Let Claude think in the background", hint: "Your standing yes: the morning plan, evening review and work on your goals may ask Claude (your subscription) without asking you each time. Read-only, no workspace files, at most the daily limit below. Off: every use asks." },
+  "claude.background_daily_max": { label: "Background Claude calls per day", min: 0, max: 50 },
   "games.think_while_gaming": { label: "Think before replying while gaming", hint: "Off: Telegram and chat replies skip the model's thinking while a game shares the GPU, so they come about twice as fast. Voice never thinks." },
   "games.hysteresis_s": { label: "Back to Desk after the game for", options: SECONDS([30, 60, 120, 300, 600]) },
   "presence.away_after_s": { label: "Away after no input for", hint: "Then messages go to your phone instead of being spoken.",

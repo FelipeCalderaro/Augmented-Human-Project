@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import socket
+import time
 from collections.abc import AsyncIterator
 
 import aiohttp
@@ -27,35 +28,70 @@ class LlamaClient:
                                                   auto_decompress=False, trust_env=False)
         return self._session
 
-    async def stream_chat(self, body: dict, read_timeout: float = 30) -> AsyncIterator[dict]:
+    meter = None  # (record) -> None: every request's tokens, for the budget (set by the Agent)
+
+    def _meter(self, source: str, model: str, u: dict, pieces: int, t0: float) -> None:
+        """One record per request, whoever made it: chat runs, one-line calls, summaries, tuning, prefill."""
+        if not self.meter:
+            return
+        rec = {"kind": "call", "source": source, "model": model, "ms": round((time.perf_counter() - t0) * 1000)}
+        rec.update({k: v for k, v in u.items() if isinstance(v, int)})
+        if "output_tokens" not in rec:  # the server didn't count: about a token per streamed piece
+            rec.update(output_tokens=pieces, estimated=True)
+        self.meter(rec)
+
+    @staticmethod
+    def _usage(ev: dict) -> dict:
+        """llama-server's timings (with its KV-cache hits) or OpenAI-style usage (LM Studio, hosted APIs)."""
+        if t := ev.get("timings"):
+            return {"prompt_tokens": t.get("prompt_n"), "cached_tokens": t.get("cache_n"), "output_tokens": t.get("predicted_n")}
+        if u := ev.get("usage"):
+            return {"prompt_tokens": u.get("prompt_tokens"), "output_tokens": u.get("completion_tokens"),
+                    "cached_tokens": (u.get("prompt_tokens_details") or {}).get("cached_tokens")}
+        return {}
+
+    async def stream_chat(self, body: dict, read_timeout: float = 30, source: str = "other") -> AsyncIterator[dict]:
         """Yields each SSE `data:` JSON object of a streaming chat completion. A server that sends nothing for
         `read_timeout` seconds (a stalled or overloaded LM Studio) raises instead of holding the caller (a voice
         reply LiveKit can't interrupt) for aiohttp's 5-minute default."""
-        body = {**body, "stream": True}
+        body = {"stream_options": {"include_usage": True}, **body, "stream": True}
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=10, sock_read=read_timeout)
-        async with self.session().post(self.url + "/v1/chat/completions", json=body, timeout=timeout) as resp:
-            if resp.status != 200:
-                raise RuntimeError(f"llama-server {resp.status}: {(await resp.text())[:300]}")
-            buf = b""
-            async for data in resp.content.iter_any():
-                buf += data
-                while b"\n\n" in buf:
-                    event, buf = buf.split(b"\n\n", 1)
-                    for line in event.split(b"\n"):
-                        if not line.startswith(b"data:"):
-                            continue
-                        payload = line[5:].strip()
-                        if payload == b"[DONE]":
-                            return
-                        yield json.loads(payload)
+        u, pieces, t0 = {}, 0, time.perf_counter()
+        try:
+            async with self.session().post(self.url + "/v1/chat/completions", json=body, timeout=timeout) as resp:
+                if resp.status != 200:
+                    raise RuntimeError(f"llama-server {resp.status}: {(await resp.text())[:300]}")
+                buf = b""
+                async for data in resp.content.iter_any():
+                    buf += data
+                    while b"\n\n" in buf:
+                        event, buf = buf.split(b"\n\n", 1)
+                        for line in event.split(b"\n"):
+                            if not line.startswith(b"data:"):
+                                continue
+                            payload = line[5:].strip()
+                            if payload == b"[DONE]":
+                                return
+                            ev = json.loads(payload)
+                            u = self._usage(ev) or u
+                            pieces += sum(1 for c in ev.get("choices", []) if (c.get("delta") or {}).get("content"))
+                            yield ev
+        finally:  # cancelled mid-reply (barge-in) still used the prompt
+            self._meter(source, body.get("model", ""), u, pieces, t0)
 
     async def prefill(self, body: dict, max_tokens: int = 0) -> None:
         """Prompt-only request (SPEC-01): warms the KV cache, generates nothing (or one discarded token)."""
         body = {**body, "stream": False, "max_tokens": max_tokens}
         if max_tokens == 0:
             body["n_predict"] = 0
+        t0 = time.perf_counter()
         async with self.session().post(self.url + "/v1/chat/completions", json=body) as resp:
-            await resp.read()
+            raw = await resp.read()
+        try:
+            u = self._usage(json.loads(raw))
+        except ValueError:
+            u = {}
+        self._meter("prefill", body.get("model", ""), {"output_tokens": 0, **u}, 0, t0)
 
     async def get(self, path: str) -> dict:
         async with self.session().get(self.url + path) as resp:

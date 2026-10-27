@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import re
 import secrets
 import time
 import webbrowser
@@ -50,6 +51,12 @@ def parse(s: str) -> datetime:
     """ISO 8601; a time without an offset is the PC's local time (CAL-02)."""
     dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
     return dt if dt.tzinfo else dt.astimezone()
+
+
+def parse_local(s: str) -> datetime:
+    """A time from the model: the user's local time. The "Z" (or +00:00) it adds by habit is dropped: "14:00Z" put the
+    14:00 workshop call at 11:00 (GMT-3) while the confirmation still said 14:00. A real other offset is kept."""
+    return parse(re.sub(r"(?:Z|[+-]00:?00)$", "", s.strip()))
 
 
 def free_slots(busy: list[tuple[datetime, datetime]], start: datetime, end: datetime, minutes: int,
@@ -262,12 +269,12 @@ class Calendar:
 
     def _body(self, f: dict) -> dict:
         """Provider body from our fields (title, start, end, attendees, location, description, reminders)."""
-        utc = lambda s: {"dateTime": parse(s).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"), "timeZone": "UTC"}
+        utc = lambda s: {"dateTime": parse_local(s).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"), "timeZone": "UTC"}
         if self.cfg.provider == "google":
             b = {"summary": f.get("title"), "location": f.get("location"), "description": f.get("description"),
                  # RFC 3339 with seconds: "17:00-03:00" (local_iso's minutes) is a bare 400 Bad Request from Google
-                 "start": {"dateTime": parse(f["start"]).astimezone().isoformat(timespec="seconds")} if f.get("start") else None,
-                 "end": {"dateTime": parse(f["end"]).astimezone().isoformat(timespec="seconds")} if f.get("end") else None,
+                 "start": {"dateTime": parse_local(f["start"]).astimezone().isoformat(timespec="seconds")} if f.get("start") else None,
+                 "end": {"dateTime": parse_local(f["end"]).astimezone().isoformat(timespec="seconds")} if f.get("end") else None,
                  "attendees": [{"email": a} for a in f["attendees"]] if f.get("attendees") is not None else None,
                  "reminders": {"useDefault": False, "overrides": [{"method": "popup", "minutes": m} for m in f["reminders"]]}
                  if f.get("reminders") else None}
@@ -297,7 +304,7 @@ class Calendar:
 
     async def list_events(self, start: str, end: str) -> list[dict]:
         """Events from every connected account, merged in time order; each says which account it's from."""
-        s, e = parse(start), parse(end)
+        s, e = parse_local(start), parse_local(end)
         if self.cfg.provider == "google":
             from urllib.parse import quote
 
@@ -329,7 +336,9 @@ class Calendar:
         """Unread emails matching a Gmail search, in every connected Google account, marked as read (at most 50
         per account). Needs the gmail.modify permission: accounts connected before it say to reconnect."""
         base = "https://gmail.googleapis.com/gmail/v1/users/me/messages"
-        q = f"is:unread ({query.strip() or 'is:important'})"
+        from ah.agent.senses import MAIL_Q
+
+        q = f"is:unread ({query.strip() or MAIL_Q})"
         done, refused, total = [], [], 0
         for account in self.accounts():
             try:
@@ -410,21 +419,21 @@ class Calendar:
         events = await self.list_events(window_start, window_end)
         busy = [(parse(e["start"]), parse(e["end"])) for e in events if "T" in e["start"]]
         return [{"start": local_iso(a), "end": local_iso(b)}
-                for a, b in free_slots(busy, parse(window_start), parse(window_end), duration_min)]
+                for a, b in free_slots(busy, parse_local(window_start), parse_local(window_end), duration_min)]
 
     # --- tools -------------------------------------------------------------------------------------
     def tools(self) -> list[Tool]:
         def when(a):
             try:
-                return parse(a["start"]).strftime("%a %d %b at %H:%M")
+                return parse_local(a["start"]).astimezone().strftime("%a %d %b at %H:%M")  # what will be saved
             except Exception:
                 return a.get("start", "")
 
         mail_tools = [Tool(
             "mark_emails_read", "Mark unread emails as read, in every connected Google account, chosen by a Gmail "
-            "search: 'from:ana', 'subject:invoice', 'newer_than:2d', or 'is:important' for the ones in the Now note. "
+            "search: 'from:ana', 'subject:invoice', 'newer_than:2d', or empty for the ones in the Now note. "
             "Only when the user asks.", self.mark_emails_read, MarkRead, risk="write",
-            summary=lambda a: f"Mark as read: {a.get('query') or 'important unread'}")] if self.cfg.provider == "google" else []
+            summary=lambda a: f"Mark as read: {a.get('query') or 'the unread ones in your inbox'}")] if self.cfg.provider == "google" else []
         return mail_tools + [
             Tool("list_events", "List calendar events between two ISO 8601 times, from every connected account "
                  "(each says which account when there are several).", self.list_events, Window),
@@ -445,8 +454,8 @@ class Calendar:
 
 
 class MarkRead(BaseModel):
-    query: str = Field("is:important", description="A Gmail search for which unread emails, e.g. 'from:ana' or "
-                                                   "'subject:invoice'; 'is:important' = the important unread ones")
+    query: str = Field("", description="A Gmail search for which unread emails, e.g. 'from:ana' or "
+                                       "'subject:invoice'; empty = the unread ones in the Now note")
 
 
 class Window(BaseModel):

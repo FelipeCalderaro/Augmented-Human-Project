@@ -14,7 +14,7 @@ class Script:
     def __init__(self, *steps):
         self.steps = list(steps)
 
-    async def stream_chat(self, body, read_timeout=None):
+    async def stream_chat(self, body, read_timeout=None, source=None):
         step = self.steps.pop(0)
         if isinstance(step, str):
             yield {"choices": [{"delta": {"content": step}}]}
@@ -93,7 +93,7 @@ def test_filler_only_for_a_committed_turn_that_is_still_silent():
     import time
 
     class Slow(Script):
-        async def stream_chat(self, body, read_timeout=None):
+        async def stream_chat(self, body, read_timeout=None, source=None):
             await asyncio.sleep(self.delay)
             yield {"choices": [{"delta": {"content": "I am here."}}]}
 
@@ -124,7 +124,7 @@ def test_an_empty_reply_asks_again_instead_of_silence():
     from ah.voice.bridge_llm import EMPTY
 
     class Nothing(Script):
-        async def stream_chat(self, body, read_timeout=None):
+        async def stream_chat(self, body, read_timeout=None, source=None):
             yield {"choices": [{"delta": {}, "finish_reason": "length"}]}
 
     agent = Agent(Config(), Nothing(), Persona(id="v", name="V", soul="x"))

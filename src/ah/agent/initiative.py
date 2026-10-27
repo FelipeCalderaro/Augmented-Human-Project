@@ -23,6 +23,7 @@ from ah.config import DATA
 PAUSE = DATA / "autonomy.json"
 ANSWER_WINDOW_S = 15 * 60
 URGENT_MIN = 15  # a calendar event this close goes through cooldown and the game profile
+SPOKE = "said != '' AND said NOT LIKE 'DO:%'"  # it interrupted them; DO: is background work (its own daily cap)
 
 
 def paused(now: float | None = None) -> bool:
@@ -74,6 +75,7 @@ class Initiative:
         from ah.agent import memory, phone
 
         out, self.urgent = [], False
+        before = set(self.mentioned)  # what this round marks as handled; given back if the gate holds it (consider)
         for kind, value in changed:
             if kind == "place" and value not in ("unknown",):
                 out.append(("place", f"their phone is now at {value}"))
@@ -89,6 +91,11 @@ class Initiative:
             except ValueError:
                 continue
             mins = (start - now) / 60
+            if 90 <= mins <= 180 and (key := f"prep:{e.get('id')}") not in self.mentioned:  # time to get ready
+                out.append(("prep", f"in about {round(mins / 60, 1)} h: {e.get('title', 'an event')}"
+                            + (f" at {e['location']}" if e.get("location") else "")
+                            + ": anything to prepare or look up for it beforehand?"))
+                self.mentioned.add(key)
             if 0 < mins <= 60 and (key := f"cal:{e.get('id')}") not in self.mentioned:
                 out.append(("calendar", f"calendar: {e.get('title', 'an event')} starts in {round(mins)} min"
                             + (f" at {e['location']}" if e.get("location") else "")))
@@ -116,7 +123,8 @@ class Initiative:
                 self.mentioned.add(key)
         for m in getattr(core, "mail", None) or []:
             if (key := f"mail:{m['id']}") not in self.mentioned:
-                out.append(("email", f"new important email from {m['from']}: {m['subject']}"))
+                out.append(("email", f"new email from {m['from']}: {m['subject']} (unless it's a newsletter or promo, "
+                                     "DO: read it and pull out what they need to know or do)"))
                 self.mentioned.add(key)
         for ts, ep in getattr(core, "new_episodes", None) or []:
             if (key := f"ep:{ep}") not in self.mentioned:
@@ -153,6 +161,26 @@ class Initiative:
             out.append(("stress", f"their heart-rate variability is well below usual ({ph['hrv']} vs "
                                   f"{round(ph['hrv_base'])} ms): maybe stressed or worn out"))
             self.mentioned.add(key)
+        # The phone knew they slept 1.7 h and walked 384 steps by 17:00, and nothing came of it. Once a day each.
+        hour = time.localtime(now).tm_hour
+        if isinstance(ph.get("slept_h"), (int, float)) and ph["slept_h"] < 5 and str(ph.get("woke", ""))[:10] == day \
+                and (key := f"rest:{day}") not in self.mentioned:
+            out.append(("rest", f"they slept only {ph['slept_h']} h last night (woke {str(ph['woke'])[11:16]})"))
+            self.mentioned.add(key)
+        if isinstance(ph.get("steps"), int) and ph["steps"] < 2000 and hour >= 17 \
+                and now - (ph.get("health_ts") or 0) < 3 * 3600 and (key := f"move:{day}") not in self.mentioned:
+            out.append(("move", f"only {ph['steps']} steps so far today"))
+            self.mentioned.add(key)
+        if isinstance(ph.get("battery"), int) and ph["battery"] <= 15 and not ph.get("charging") \
+                and (key := f"battery:{day}") not in self.mentioned:
+            out.append(("battery", f"their phone battery is at {ph['battery']}% and not charging"
+                        + (" (and they're out)" if away else "")))
+            self.mentioned.add(key)
+        for goal, due in memory.goal_deadlines():
+            left = (datetime.fromisoformat(due).date() - datetime.fromtimestamp(now).date()).days  # calendar days
+            if 0 <= left <= 3 and (key := f"deadline:{day}:{goal[:60]}") not in self.mentioned:  # daily, last 3 days
+                out.append(("deadline", f"a goal is due {due} ({'today' if not left else f'{left} days left'}): {goal}"))
+                self.mentioned.add(key)
         for loop in memory.due_loops():
             if (key := f"loop:{day}:{loop}") not in self.mentioned:
                 out.append(("followup", f"a follow-up is due: {loop}"))
@@ -167,6 +195,7 @@ class Initiative:
                 out.append(("workout", f"they finished a workout: {w.get('type')}, {w.get('min')} min"))
                 self.mentioned.add(key)
         out += self._situation(now, day)
+        self.added = self.mentioned - before
         return [t for t in out if not self._ignored_lately(t[0], now)
                 and not (t[0] == "followup" and self._handled_today(t[1], now))]
 
@@ -209,7 +238,7 @@ class Initiative:
     def _ignored_lately(self, kind: str, now: float) -> bool:
         rows = self.core.agent.db.execute(  # `trigger` is "kind,kind: what happened"
             "SELECT outcome FROM initiatives WHERE ',' || substr(trigger, 1, instr(trigger, ':') - 1) || ',' LIKE ? "
-            "AND ts > ? AND outcome IN ('answered', 'ignored') ORDER BY ts DESC LIMIT 4",
+            f"AND ts > ? AND outcome IN ('answered', 'ignored') AND {SPOKE} ORDER BY ts DESC LIMIT 4",
             (f"%,{kind},%", now - 7 * 86400)).fetchall()
         return sum(o == "ignored" for (o,) in rows) >= 3
 
@@ -226,12 +255,11 @@ class Initiative:
         if quiet(core.cfg.companion.quiet_hours, time.localtime(now).tm_hour):
             return "quiet hours"
         db = core.agent.db
-        last = db.execute("SELECT MAX(ts) FROM initiatives WHERE said != ''").fetchone()[0] or 0
+        # Only what interrupted them counts: background work (DO:) used up all 8 by 14:00 and then nothing at all.
+        last = db.execute(f"SELECT MAX(ts) FROM initiatives WHERE {SPOKE}").fetchone()[0] or 0
         if now - last < cfg.cooldown_min * 60 and not urgent:
             return "cooldown"
-        today = time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
-        if db.execute("SELECT COUNT(*) FROM initiatives WHERE said != '' AND ts >= ?", (today,)).fetchone()[0] \
-                >= cfg.daily_max:
+        if self._today(now, SPOKE) >= cfg.daily_max:
             return "daily max"
         voice = getattr(core, "voice", None)
         if voice and (voice.user_speaking or voice.window_open() or voice.agent_state not in ("idle", "listening")):
@@ -247,11 +275,17 @@ class Initiative:
             return "gaming"  # except "still up at 3 AM": the game is exactly what's keeping them up
         return ""
 
+    def _today(self, now: float, where: str) -> int:
+        today = time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
+        return self.core.agent.db.execute(f"SELECT COUNT(*) FROM initiatives WHERE {where} AND ts >= ?",
+                                          (today,)).fetchone()[0]
+
     # --- outcomes: did it land? ---------------------------------------------------------------------------------
     def settle(self, now: float) -> None:
-        """Initiatives older than ANSWER_WINDOW_S: answered (the user said anything to the agent) or ignored."""
+        """Spoken initiatives older than ANSWER_WINDOW_S: answered (the user said anything to the agent) or ignored.
+        Not background work: its result comes later than the window, so it read as "ignored" and muted its kind."""
         db = self.core.agent.db
-        for iid, ts in db.execute("SELECT id, ts FROM initiatives WHERE outcome IS NULL AND said != '' AND ts < ?",
+        for iid, ts in db.execute(f"SELECT id, ts FROM initiatives WHERE outcome IS NULL AND {SPOKE} AND ts < ?",
                                   (now - ANSWER_WINDOW_S,)).fetchall():
             db.execute("UPDATE initiatives SET outcome=? WHERE id=?",
                        ("answered" if self.answered(ts, ts + ANSWER_WINDOW_S) else "ignored", iid))
@@ -270,6 +304,10 @@ class Initiative:
         urgent = self.urgent
         kinds_seen = ", ".join(sorted({k for k, _ in found}))
         if why := self.blocked(now, urgent, {k for k, _ in found}):
+            # Held back, not handled: these come up again at the next round past the gate. An email that arrived
+            # during the cooldown was marked handled and never acted on.
+            self.mentioned -= getattr(self, "added", set())
+            self.pending += changed
             logger.debug("initiative: {} ({})", why, "; ".join(t for _, t in found))
             flow.emit("initiative", "gate", f"held back ({why}): {kinds_seen}")  # by design, not a failure
             return why
@@ -293,8 +331,14 @@ class Initiative:
         kinds = ",".join(sorted({k for k, _ in found}))
         said = "" if not text or text.upper().startswith("NONE") else text
         task = said[3:].strip() if said.upper().startswith("DO:") else ""
+        if task and self._today(now, "said LIKE 'DO:%'") >= core.cfg.autonomy.daily_max:
+            logger.info("initiative: enough background work today; not starting: {}", task)
+            return "daily max (work)"
+        if task:
+            said = "DO: " + task  # the prefix SPOKE looks for, however the model cased it
         core.agent.db.execute("INSERT INTO initiatives(ts, trigger, said, outcome) VALUES (?,?,?,?)",
-                              (now, f"{kinds}: {happened}"[:300], said, None if said else "none"))
+                              (now, f"{kinds}: {happened}"[:300], said,
+                               "delegated" if task else None if said else "none"))
         if not said:
             logger.info("initiative: nothing worth saying about: {}", happened)
             flow.emit("agent", "initiative", "not worth saying")

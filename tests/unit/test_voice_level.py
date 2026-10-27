@@ -71,6 +71,24 @@ def test_orb_resting_states_and_discord():
     assert v._resting_state() == "quiet"
 
 
+def test_console_follows_the_voice_state_like_the_floating_sphere():
+    """The console isn't in the LiveKit room: listening/talking reach it on the live bus, once per change."""
+    from ah.voice.session import VoiceSession
+    v = object.__new__(VoiceSession)
+    v.cfg, v.room, v.muted, v.in_discord, v.approving, v.working = Config(), None, False, False, False, False
+    v.agent_state, v.user_speaking, v.profile = "idle", False, "desk"
+    v.cfg.companion.quiet_hours = ""
+    v.away = lambda: False
+    bus = []
+    v.publish = lambda kind, **d: bus.append((kind, d))
+    v._set_state(user="speaking")
+    v._set_state(user="speaking")  # no change: not published again
+    v._set_state(agent="speaking", user="silent")
+    v.event("emotion", name="happy", intensity=1)
+    assert bus == [("voice_state", {"state": "listening"}), ("voice_state", {"state": "speaking"}),
+                   ("voice_event", {"event": "emotion", "name": "happy", "intensity": 1})]
+
+
 def test_send_to_me_and_leave_the_call():
     from ah.agent import desk
     from ah.channels.discord_bot import LEAVE

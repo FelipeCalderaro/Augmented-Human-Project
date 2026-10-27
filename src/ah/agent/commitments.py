@@ -66,6 +66,12 @@ async def consider(core, user_text: str, used: list[str]) -> str:
     if not c:
         return ""
     day, tag = c["when"][:10] or now.date().isoformat(), ""
+    db = getattr(core.jobs, "db", None)
+    if c["when"] and db and db.execute(  # said twice in other words: two "call the workshop" at 14:00
+            "SELECT 1 FROM jobs WHERE enabled=1 AND kind='at' AND json_extract(spec, '$.at') = ?",
+            (c["when"][:16],)).fetchone():
+        logger.info("commitment already has a reminder at {}: {}", c["when"], c["what"])
+        return ""
     saved = f"follow-up ({day}): {c['what']}"
     if "T" in c["when"] and datetime.fromisoformat(c["when"]) > now:  # a time: a reminder then, wherever they are
         ok, out = await core.jobs.schedule(f"Remind the user (notify): {c['what']}", "at", at=c["when"])

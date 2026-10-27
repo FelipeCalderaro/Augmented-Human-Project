@@ -7,7 +7,7 @@ import os
 import tomllib
 from pathlib import Path
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 ROOT = Path(__file__).resolve().parents[2]
 # User data (personas, memory, history, presets). AH_DATA points a second, isolated instance elsewhere.
@@ -106,6 +106,8 @@ class Agent(BaseModel):
     # 0 turns it off. Not 700: the first words usually come at ~700 ms, so it fired on nearly every turn and
     # read as a verbal tic ("Let me see. Acknowledged.", 2026-10-24); only a genuinely slow reply needs one.
     filler_ms: int = 1500
+    # Tools switched off in the console (built-in or MCP, by name): never offered to the model until switched back on.
+    disabled_tools: list[str] = []
     approval_timeout_s_voice: int = 20
     approval_timeout_min_telegram: int = 30
     game_background: str = "queue"
@@ -328,13 +330,26 @@ class Claude(BaseModel):
     path: str = "claude"  # the Claude Code CLI: on PATH, or its full path
     model: str = "opus"  # an alias (opus, sonnet) or a full model id; "" for the CLI's default
     timeout_min: int = 10
+    # Your standing yes for background thinking (morning plan, evening review, work on a goal): read-only, no
+    # workspace files, at most background_daily_max calls a day. Off: every use asks, as before.
+    think_in_background: bool = False
+    background_daily_max: int = 5
 
 
 class Hub(BaseModel):
     """The always-on endpoints a phone reaches from anywhere (Docs/JARVIS.md §5): for now the PC, through a
     Cloudflare Tunnel to this port; later a VPS."""
-    public_port: int = 0  # 127.0.0.1:<port> with /phone and /webhook/* only, for the tunnel; 0: off
+    public_port: int = Field(0, ge=0, le=65535)  # 127.0.0.1:<port>, /phone and /webhook/* only, for the tunnel; 0: off
     public_url: str = ""  # the tunnel's address (https://...), for services that call back: Pluggy's webhook
+
+    @field_validator("public_url")
+    @classmethod
+    def _origin(cls, v: str) -> str:
+        """Just the address: "https://x.dev/phone" (the OwnTracks URL, pasted here) broke every callback built on it."""
+        from urllib.parse import urlsplit
+
+        u = urlsplit(v.strip())
+        return f"{u.scheme}://{u.netloc}" if u.scheme and u.netloc else v.strip()
 
 
 class Avatar(BaseModel):

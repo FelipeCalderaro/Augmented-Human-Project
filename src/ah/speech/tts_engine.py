@@ -792,6 +792,8 @@ class _Leveled:
         return getattr(self._e, name)
 
     async def stream(self, text: str, lang: str) -> AsyncIterator[np.ndarray]:
+        if not text.strip():  # a chunk that was only a tag or whitespace: Pocket raised "Text prompt cannot be empty"
+            return
         cfg, key = self._t.cfg.tts, (self._e.name, self._t.persona_id)
         kept = []
         async for chunk in self._e.stream(text, lang):

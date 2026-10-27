@@ -20,7 +20,7 @@ class Script:
     def __init__(self, *steps):
         self.steps, self.bodies = list(steps), []
 
-    async def stream_chat(self, body, read_timeout=None):
+    async def stream_chat(self, body, read_timeout=None, source=None):
         self.bodies.append(body)
         step = self.steps.pop(0)
         if isinstance(step, str):

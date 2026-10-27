@@ -193,6 +193,8 @@ def now_block(core, now: float | None = None) -> str:
         d = core.discord
         lines.append(f"In a Discord call in {s['call']} with {', '.join(d.roster()) or 'nobody else'}"
                      f"{_for(db, 'call', now)}.")
+    elif getattr(getattr(core, "discord", None), "status", "") == "ready":  # else "I'm in the channel" from history
+        lines.append("Not in a Discord call (discord_join_call joins the user's).")
     if agenda := upcoming(getattr(core, "agenda", []), now):
         lines.append("Calendar: " + "; ".join(agenda) + ".")
     w = getattr(core, "weather", None)
@@ -228,13 +230,15 @@ def now_block(core, now: float | None = None) -> str:
         lines.append("Your scheduled jobs (change one with edit_job): " + "; ".join(jobs) + ".")
     if mine := own_status(core, db):  # "what are you up to?" got "on duty, keeping track of everything"
         lines.append(mine)
+    if (board := getattr(core, "board", None)) and (b := board.summary()):
+        lines.append(b)
     return " ".join(lines)
 
 
 def own_status(core, db) -> str:
     """What the agent itself has coming, running and just did, so it can say so."""
     try:
-        nxt = db.execute("SELECT skill, prompt, next_run FROM jobs WHERE enabled=1 ORDER BY next_run LIMIT 3").fetchall()
+        nxt = db.execute("SELECT id, skill, prompt, next_run FROM jobs WHERE enabled=1 ORDER BY next_run LIMIT 3").fetchall()
         last = db.execute("SELECT ts, reply FROM traces WHERE channel='background' AND reply != '' "
                           "ORDER BY ts DESC LIMIT 1").fetchone()
     except sqlite3.OperationalError:
@@ -243,8 +247,9 @@ def own_status(core, db) -> str:
     busy = [t["task"][:60] for t in (getattr(jobs, "tasks", None) or {}).values() if t.get("state") != "done"]
     bits = []
     if nxt:
-        bits.append("next up " + ", ".join(f"{s or ' '.join(p.split()[:6])} {time.strftime('%a %H:%M', time.localtime(n))}"
-                                           for s, p, n in nxt))
+        # With the job id: "move my morning brief" called edit_job("morning-brief"), failed, and made a duplicate.
+        bits.append("next up " + ", ".join(f"{s or ' '.join(p.split()[:6])} (job {j}) "
+                                           f"{time.strftime('%a %H:%M', time.localtime(n))}" for j, s, p, n in nxt))
     if busy:
         bits.append("working on " + "; ".join(busy[:2]))
     if last:
@@ -378,7 +383,7 @@ def senses_lines(core, ph: dict, now: float) -> list[str]:
             f"{e['title']} ({e['start'][:16].replace('T', ' ')}{', ' + e['account'] if e.get('account') else ''})"
             for e in new[:3]) + ".")
     if mail := getattr(core, "mail", None):
-        out.append("Unread important email: " + "; ".join(f"{m['from']}: {m['subject']}" for m in mail[:3]) + ".")
+        out.append("Unread email: " + "; ".join(f"{m['from']}: {m['subject']}" for m in mail[:3]) + ".")
     if eps := [e for ts, e in getattr(core, "new_episodes", []) if now - ts < 86400]:
         out.append("New episodes: " + "; ".join(eps[:3]) + ".")
     if pc := getattr(core, "pc", None):
@@ -469,7 +474,7 @@ async def _mail(core):
     cal = getattr(core, "calendar", None)
     if core.cfg.senses.email and cal and cal.connected() and core.cfg.calendar.provider == "google":
         core.mail = await senses.important_mail(cal)
-        return f"{len(core.mail)} important unread"
+        return f"{len(core.mail)} unread"
 
 
 async def _anime(core):

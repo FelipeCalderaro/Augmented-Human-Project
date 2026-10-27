@@ -45,9 +45,13 @@ class Core:
         from ah.agent.calendar import Calendar
         from ah.agent.jobs import Jobs
 
+        from ah.agent.board import Board
+
         self.jobs = Jobs(self)
+        self.board = Board(self)
         self.calendar = Calendar(self)
-        self.agent.register(*desk.tools(self), *self.jobs.tools(), *phone.tools(self), *harness.tools(self))
+        self.agent.register(*desk.tools(self), *self.jobs.tools(), *self.board.tools(), *phone.tools(self),
+                            *harness.tools(self))
         if cfg.claude.enabled:
             from ah.agent import claude_code
 
@@ -289,6 +293,9 @@ async def amain(args) -> None:
     from ah.agent import commitments, doctor
 
     flow.connect(core.events.publish)  # Settings → Flow: information moving between the parts, live
+    core.agent.publish = core.events.publish  # the console's trace: every run's steps, live
+    if core.voice:  # the console's sphere: listening / speaking / emotion, like the floating avatar
+        core.voice.publish = core.events.publish
 
     core.agent.on_turn = lambda text, used: commitments.consider(core, text, used)  # "I'll pay it Friday"
     core.agent.gaming = lambda: core.profile == "game"  # replies get lighter while a game holds the GPU

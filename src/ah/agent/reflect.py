@@ -90,7 +90,7 @@ async def reflect_once(agent, now: float | None = None) -> None:
         out = parse(await agent.complete(PROMPT.format(
             name=agent.persona.name, user=user, today=time.strftime("%A %Y-%m-%d"), transcript=transcript,
             known=(memory.snapshot() or "(nothing yet)") + "\n\n# Already scheduled\n"
-            + ("\n".join(context.running_jobs(agent.db)) or "(nothing)")), max_tokens=400))
+            + ("\n".join(context.running_jobs(agent.db)) or "(nothing)")), max_tokens=400, source="reflect"))
         n = await apply(out, mood_ok=key.startswith(agent.persona.id + ":"))
         agent._system.clear()  # AG-08: the next session start carries the new snapshot
         logger.info("reflected on {}: {} messages, {} new memories, mood: {}", key, len(msgs), n, out.get("mood", ""))

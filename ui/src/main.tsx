@@ -2,6 +2,7 @@ import { Component, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import Avatar from "./Avatar";
 import Settings from "./Settings";
+import Console from "./Console";
 import "./inkwright.css";
 import "./styles.css";
 
@@ -21,7 +22,8 @@ class Boundary extends Component<{ children: ReactNode }, { error?: Error }> {
   }
 }
 
-// One bundle, two windows: the shell opens index.html#avatar and index.html#settings.
-const settings = location.hash === "#settings";
-document.body.className = settings ? "settings-body" : "avatar-body";
-createRoot(document.getElementById("root")!).render(<Boundary>{settings ? <Settings /> : <Avatar />}</Boundary>);
+// One bundle, three windows: the shell opens index.html#avatar, #settings and #console.
+const view = location.hash.slice(1);
+document.body.className = view === "settings" ? "settings-body" : view === "console" ? "console-body" : "avatar-body";
+createRoot(document.getElementById("root")!).render(
+  <Boundary>{view === "settings" ? <Settings /> : view === "console" ? <Console /> : <Avatar />}</Boundary>);

@@ -8,6 +8,7 @@ Prompt blocks (6.9.3), most stable first so the server's prefix cache covers the
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import difflib
 import json
 import re
@@ -51,11 +52,33 @@ class AutonomyArgs(BaseModel):
 # AG-05: a reply that says it did (or is doing right now) something only a tool can do. # ponytail: phrase list;
 # a false positive costs one extra model call, a miss is the old behaviour.
 CLAIM = re.compile(
-    r"\b(I(?:'ve| have)?\s+(?:just\s+)?(?:deleted|sent|booked|scheduled|created|added|saved|joined|left|set up|set|"
-    r"cancel+ed|moved|updated|remembered|noted|reminded)\b"
+    r"\b(I(?:'ve| have)?\s+(?:just\s+)?(?:deleted|sent|booked|scheduled|created|added|saved|re-?joined|joined|left|"
+    r"set up|set|reconnected|"
+    r"cancel+ed|moved|updated|remembered|noted|reminded|fixed|corrected|adjusted|changed)\b"
     r"|I(?:'ll| will| am going to|'m going to)\s+(?:join|leave|send|delete|book|create|add|set|schedule|remind)\b"
     r"[^.!?]{0,40}\bnow\b"
+    # "I am fixing the calendar entry right now" / "It is set for fourteen hundred now", with nothing done (the
+    # workshop call stayed at 11:00 through four such replies)
+    r"|I(?:'m| am)\s+(?:now\s+)?(?:fixing|updating|adding|changing|moving|setting|creating|correcting|adjusting)\b"
+    # "I am currently in the Discord voice channel" when it wasn't (2026-10-26: three replies, no discord_join_call)
+    r"|I(?:'m| am)\s+(?:now\s+|currently\s+|already\s+|still\s+)?(?:in|connected to|on)\s+(?:the\s+|your\s+)?"
+    r"(?:discord|voice (?:channel|call)|call)\b"
     r"|(?:apaguei|enviei|mandei|marquei|agendei|criei|salvei|entrei|cancelei|anotei|lembrei)\b)", re.I)
+# "I have initiated the background research task" after only memory_add (2026-10-26: the relocation research never
+# ran): background work exists only once delegate (or schedule, for work over days) has been called.
+STARTED = re.compile(r"\bI(?:'ve| have)?\s+(?:just\s+)?(?:initiated|started|launched|begun|kicked off|queued|"
+                     r"set (?:it|that|this) (?:up|going|in motion))\b"
+                     r"|\bI(?:'m| am)\s+(?:now\s+)?(?:starting|launching|beginning|running|working on|researching)\b"
+                     r"[^.!?]{0,40}\b(?:background|research|task|report)"
+                     # "Mission accepted. Initiating deep research into ..." (no "I", the persona's clipped style)
+                     r"|\b(?:initiating|commencing|starting|launching|beginning)\b[^.!?]{0,60}"
+                     r"\b(?:research|task|job|analysis|investigation|report)", re.I)
+WORKERS = {"delegate", "schedule", "ask_claude"}
+# "I have confirmed the block is set correctly", "I have checked the system again", "It is set for fourteen hundred":
+# reports of how things stand, true after a tool read them, false (as here) with no tool called at all.
+VERIFIED = re.compile(r"\bI(?:'ve| have)?\s+(?:just\s+)?(?:double-)?(?:confirmed|checked|verified|looked)\b"
+                      r"|\b(?:it|that)(?:'s| is)\s+(?:now\s+)?(?:set|scheduled|fixed|updated|corrected|moved)\s+(?:for|to)\b",
+                      re.I)
 # A promise about later ("I'll update you every 20 minutes", "I'll let you know when it's out"): only a scheduled
 # job makes it happen. "Every 20 min update me" got "I'll send you an update every 20 minutes" and no job.
 PROMISE = re.compile(
@@ -105,6 +128,24 @@ most once a day. Never tack one onto a factual answer.
   it fails, tell them the reason it gives, and how to fix it, in plain words; don't invent one.
 - "Call me 15 min before X": `schedule` a job at that time (X's start minus 15 min) whose prompt says to call
   them with `call_user` and why. A calendar event's `reminders` are only popups on their phone, never a call.
+- The board (task_* tools) is how goal work is planned and tracked, theirs and yours. A goal is a project; break it
+  into cards with task_add, and task_split anything too big for one go. Move cards as work happens (doing when you
+  start, done with task_done and what came of it). When you need their input or decision, task_ask: never guess.
+  Their own to-dos are cards with owner user. Background work you delegate gets a card by itself.
+- Work for a goal (research, comparisons, drafts, plans) is kept, not just messaged: write it with the workspace
+  file tools to projects/<the goal in two or three words>/<date> <what>.md. Before working on a goal, read that
+  folder and continue from it. When you tell them the result, name the file.
+- After you change something (an event, a job, a message), check it with a tool when one can tell you
+  (list_events, list_jobs) before saying it's done.
+- When they're choosing between options, or you are, load the `decide` skill.
+- Working in the background on something that needs real thought (a plan, a decision, a tricky analysis), use
+  `ask_claude` when you have it; if it isn't pre-approved, it asks them, so only for what's worth it.
+- When they mention something from before ("what did I say about...", "the thing we talked about", a name or
+  plan you don't find in memory), search past conversations with `recall` before saying you don't know.
+- When they explicitly ask you to add, set or change something, do it, in that reply. If it repeats something
+  that already exists, say so in a few words while doing it; never argue them out of it or make them ask twice.
+- Times you give tools are their local time, written without "Z" or an offset (2026-10-26T14:00). When they
+  say a time is wrong, read the item back with a tool, fix it with a tool, and only then say it's fixed.
 - Asked about their plans, schedule, what's next or how things stand: check first (list_events, list_jobs,
   memory_read goals and loops), then answer. The calendar wins over a follow-up note; what's over isn't a plan.
 - Asked what you're up to: say concretely, from the "What you're doing yourself" line in the [Now] note.
@@ -162,17 +203,22 @@ class Approval:
     summary: str
     risk: str
     future: asyncio.Future
+    args: dict = field(default_factory=dict)  # what the tool would be called with (shown, and editable, in the console)
+    override: dict | None = None  # approved with edited arguments: the tool runs with these instead
 
 
 class Agent:
     def __init__(self, cfg: Config, llm: LlamaClient, persona: Persona):
         self.cfg = cfg
         self.llm = llm
+        if isinstance(llm, LlamaClient):  # the budget: every request, embedded llama-server or LM Studio or hosted
+            llm.meter = lambda rec: _log({**rec, "backend": self.cfg.llm.backend})
         self.model = cfg.llm.primary_model
         self.persona = persona
         self.context = None  # () -> the Now block (agent/context.py); set by ah-core
         self.on_turn = None  # async (user_text, tools used) after each of the user's turns; set by ah-core
         self.gaming = lambda: False  # () -> a game is running (Game profile); set by ah-core
+        self.publish = None  # (kind, **data) -> the live bus, so the console can trace every run; set by ah-core
         _seed_data(cfg)
         # Autocommit: with Python's implicit transactions, a run cancelled between its first write and its
         # commit (an interruption, a discarded speculative reply) kept the write lock forever, and any other
@@ -341,11 +387,13 @@ class Agent:
         asyncio.get_running_loop().create_task(compact())
 
     def tool_schemas(self, channel: str) -> list[dict]:
-        builtin = [t.schema() for t in self.tools.values() if channel in t.channels]
+        off = set(self.cfg.agent.disabled_tools)  # switched off in the console
+        builtin = [t.schema() for t in self.tools.values() if channel in t.channels and t.name not in off]
         if not self.hub:
             return builtin
         mcp = [s for s in self.hub.schemas("voice" if channel in SPOKEN_CHANNELS else "text")
-               if channel not in UNTRUSTED_CHANNELS or self.hub.tools[s["function"]["name"]].risk == "read"]
+               if s["function"]["name"] not in off
+               and (channel not in UNTRUSTED_CHANNELS or self.hub.tools[s["function"]["name"]].risk == "read")]
         return mcp + builtin
 
     def request(self, session_id: str, channel: str, user_text: str, messages: list[dict] | None = None,
@@ -355,6 +403,7 @@ class Agent:
         body = {"model": self.model, "messages": messages or self.messages(session_id, channel, user_text),
                 "max_tokens": body_cap(self.cfg, channel)}
         if self.cfg.llm.backend == "lmstudio":
+            body["stream_options"] = {"include_usage": True}  # token counts for the console's telemetry
             if voice:  # AG-10; LM Studio honours this, not chat_template_kwargs, for thinking models
                 body["reasoning_effort"] = "none"
                 llm = self.cfg.llm  # sub-second replies: a smaller voice model, speculative decoding
@@ -404,12 +453,15 @@ class Agent:
                "on my own or act without asking."
 
     # --- approvals (6.9.7), trust ledger -------------------------------------------------------------
-    def resolve(self, approval_id: str, yes: bool, always: bool = False) -> bool:
+    def resolve(self, approval_id: str, yes: bool, always: bool = False, args: dict | None = None) -> bool:
         """The owner's answer, from whichever channel collected it. Unknown or already-decided ids: False.
-        `always` (only offered for outbound tools with a clean approval record): stop asking for this tool."""
+        `always` (only offered for outbound tools with a clean approval record): stop asking for this tool.
+        `args`: approved as edited (the console's Edit & Override); the tool validates them like any call."""
         a = self.approvals.get(approval_id)
         if not a or a.future.done():
             return False
+        if yes and isinstance(args, dict):
+            a.override = dict(args)
         if yes and always and a.risk == "outbound":
             self.db.execute("INSERT OR REPLACE INTO trusted(tool, ts) VALUES (?,?)", (a.tool, time.time()))
             logger.info("trust: {} won't ask again (the user said always)", a.tool)
@@ -425,8 +477,11 @@ class Agent:
                                               (tool, n))]
         return len(last) == n and all(last)
 
+    TRUST_DAYS = 30  # trust unused this long lapses: asked again, and earned again
+
     def trusted(self, tool: str) -> bool:
-        return bool(self.db.execute("SELECT 1 FROM trusted WHERE tool=?", (tool,)).fetchone())
+        return bool(self.db.execute("SELECT 1 FROM trusted WHERE tool=? AND ts > ?",
+                                    (tool, time.time() - self.TRUST_DAYS * 86400)).fetchone())
 
     def pending_approval(self, channel: str | None = None) -> Approval | None:
         return next((a for a in self.approvals.values() if not a.future.done()
@@ -440,11 +495,37 @@ class Agent:
     # --- runs (6.9.2) ----------------------------------------------------------------------------
     async def run(self, session_id: str, user_text: str, channel: str = "voice", run_id: str | None = None,
                   gate: Callable[[], Awaitable[None]] | None = None) -> AsyncIterator[AgentEvent]:
+        """_run, with each step also published to the live bus ("run" events) for the console's trace: every
+        channel's runs, the model's reasoning, tool calls with their arguments and results, approvals, the end."""
+        run_id = run_id or uuid.uuid4().hex
+        pub = self.publish or (lambda kind, **d: None)
+        pub("run", phase="start", run=run_id, channel=channel, persona=self.persona.name,
+            text=user_text[:300] if channel not in UNTRUSTED_CHANNELS else f"(a message on {channel})")
+        ended = False
+        try:
+            async with contextlib.aclosing(self._run(session_id, user_text, channel, run_id, gate)) as events:
+                async for ev in events:
+                    if ev.type in ("text_delta", "thinking", "retract"):
+                        pub("run", phase=ev.type, run=run_id, text=ev.text)
+                    elif ev.type in ("tool_started", "tool_completed", "approval_request", "error"):
+                        # an error's "kind" (the exception type) would collide with publish's own first parameter
+                        pub("run", phase=ev.type, run=run_id,
+                            **{("error_kind" if k == "kind" else k): v for k, v in ev.data.items()})
+                    elif ev.type == "done":
+                        ended = True
+                        pub("run", phase="done", run=run_id, **ev.data)
+                    if ev.type != "thinking":
+                        yield ev
+        finally:
+            if not ended:  # cancelled (barge-in, a dropped preemptive run) or failed
+                pub("run", phase="end", run=run_id)
+
+    async def _run(self, session_id: str, user_text: str, channel: str, run_id: str,
+                   gate: Callable[[], Awaitable[None]] | None) -> AsyncIterator[AgentEvent]:
         """Streams the reply, running tool calls in between. History keeps only the user message and the
         final text, written when the run completes, so a cancelled or rejected preemptive run leaves no
         trace (SPEC-06). `gate` is awaited before the first tool with side effects (SPEC-05): the voice
         session passes "the turn was committed", so a preemptive run LiveKit later discards changed nothing."""
-        run_id = run_id or uuid.uuid4().hex
         key = self._key(session_id)  # fixed for the whole run, even if the persona switches meanwhile
         lock = self._locks.setdefault(key, asyncio.Lock())
         async with lock:  # AG-02: one active run per session
@@ -458,21 +539,25 @@ class Agent:
             allowed = {s["function"]["name"] for s in self.tool_schemas(channel)}
             max_steps = self.cfg.agent.voice_max_steps if channel in SPOKEN_CHANNELS else self.cfg.agent.background_max_steps
             t0 = time.perf_counter()
-            reply, usage, steps, acted, rechecked, think = [], {}, 0, False, False, True
-            used, flags = [], set()  # HAR-01: tools called and what went wrong, for the trace
+            reply, usage, steps, acted, rechecked, think, pieces, gen = [], {}, 0, False, False, True, 0, 0.0
+            used, flags, empties = [], set(), 0  # HAR-01: tools called and what went wrong, for the trace
             try:
                 while True:
-                    step_text, calls, hidden, cut = [], {}, 0, False
+                    step_text, calls, hidden, cut, step_u = [], {}, 0, False, {}
                     t_req = time.perf_counter()
                     logger.debug("run {}: request after {:.0f} ms", run_id[:6], (t_req - t0) * 1000)
-                    async for ev in self.llm.stream_chat(self.request(session_id, channel, user_text, messages, think),
-                                                         read_timeout=15 if channel in SPOKEN_CHANNELS else 60):
+                    body = self.request(session_id, channel, user_text, messages, think)
+                    usage["model"] = body["model"]
+                    async for ev in self.llm.stream_chat(body, read_timeout=15 if channel in SPOKEN_CHANNELS else 60,
+                                                         source=channel):
                         for choice in ev.get("choices", []):
                             if choice.get("finish_reason") == "length":  # hit max_tokens: cut short, not stuck
                                 flags.add("truncated")
                                 cut = True
                             d = choice.get("delta", {})
                             hidden += len(d.get("reasoning_content") or "")
+                            if d.get("reasoning_content"):  # never in a reply (CHK-06); shown in the console's trace
+                                yield AgentEvent("thinking", d["reasoning_content"])
                             if d.get("content") and not step_text:
                                 logger.debug("run {}: first token {:.0f} ms after the request", run_id[:6],
                                              (time.perf_counter() - t_req) * 1000)
@@ -486,9 +571,28 @@ class Agent:
                                 c["name"] += fn.get("name") or ""
                                 c["args"] += fn.get("arguments") or ""
                         if ev.get("timings"):
-                            usage = {"prompt_tokens": ev["timings"].get("prompt_n"),
-                                     "cached_tokens": ev["timings"].get("cache_n"),
-                                     "output_tokens": ev["timings"].get("predicted_n")}
+                            step_u = {"prompt_tokens": ev["timings"].get("prompt_n"),
+                                      "cached_tokens": ev["timings"].get("cache_n"),
+                                      "output_tokens": ev["timings"].get("predicted_n")}
+                        elif ev.get("usage"):  # LM Studio / OpenAI style (stream_options.include_usage)
+                            step_u = {"prompt_tokens": ev["usage"].get("prompt_tokens"),
+                                      "output_tokens": ev["usage"].get("completion_tokens")}
+                    # Every request is paid for: a run with tools sends the whole prompt again each step (only the
+                    # last step's counts were kept, so a 3-step run looked like a third of its cost).
+                    for k, v in step_u.items():
+                        if isinstance(v, int):
+                            usage[k] = usage.get(k, 0) + v
+                    usage["requests"] = usage.get("requests", 0) + 1
+                    pieces += len(step_text) + hidden // 4  # ~a token per streamed piece; reasoning ~4 chars a token
+                    gen += time.perf_counter() - t_req  # model time only: not tools or a wait for approval
+                    if not (step_text or calls or hidden or step_u or cut) and empties < 2:
+                        # Nothing at all came back, not even usage: LM Studio answering a second request at once
+                        # (a delegated task starting while the chat that delegated it was still running) gave an
+                        # empty stream, and "Done." closed the research card with nothing in it.
+                        empties += 1
+                        logger.warning("run {}: the model returned nothing; retrying ({})", run_id[:6], empties)
+                        await asyncio.sleep(3 * empties)
+                        continue
                     reply += step_text
                     said = "".join(step_text)
                     if cut:  # what the tokens went to, when a reply came out empty (2026-10-25: one did, unexplained)
@@ -509,12 +613,31 @@ class Agent:
                                      m.get("role") == "assistant" and any(f in str(m.get("content")).replace(" ", "")
                                                                           for f in figs) for m in messages))
                         unchecked = not used and "list_jobs" in allowed and bool(PLANS.search(user_text))
+                        # Only when no tool succeeded: "acted" counts writes alone, so a morning brief that read
+                        # the calendar and notified, or research saved with the workspace file tools, was told "you
+                        # called no tool", and its defensive answer was what reached the user.
+                        claimed = not any(u["ok"] for u in used) and bool(CLAIM.search(said) or VERIFIED.search(said))
+                        started = ("delegate" in allowed and bool(STARTED.search(said))
+                                   and not any(u["ok"] and u["name"] in WORKERS for u in used))
+                        if started and not rechecked:  # its own check: other tools succeeding doesn't start work
+                            rechecked = True
+                            flags.add("claimed")
+                            logger.info("run {}: background work claimed without delegate; asking again", run_id)
+                            messages += [{"role": "assistant", "content": said}, {"role": "user", "content": (
+                                "(System note: you said you started that work, but nothing is running: saving a goal "
+                                "doesn't start anything. Call delegate now with a self-contained task. For research "
+                                "over several days, call schedule instead (kind daily, until the last day), its prompt "
+                                "saying to continue the research in a workspace file and, on the last day, to write the "
+                                "full report. Then tell them in one sentence what is running and when the report comes.)")}]
+                            del reply[len(reply) - len(step_text):]
+                            yield AgentEvent("retract", said)
+                            continue
                         if allowed and not acted and not rechecked and (
-                                refused or CLAIM.search(said) or promised or stale or unchecked):
+                                refused or claimed or promised or stale or unchecked):
                             rechecked = True
                             flags.add("claimed")
                             why = ("refused scheduling" if refused else "a promise about later" if promised
-                                   else "action claimed" if CLAIM.search(said) else "live figures without checking"
+                                   else "action claimed" if claimed else "live figures without checking"
                                    if stale else "their plans without checking")
                             logger.info("run {}: {} without a tool call; asking again", run_id, why)
                             if refused:
@@ -530,9 +653,11 @@ class Agent:
                                         "minutes, watch for 'when X happens', at for a time) with a prompt saying "
                                         "what to check and tell them. Or say plainly that you can't. Don't repeat "
                                         "what you said.)")
-                            elif CLAIM.search(said):
-                                note = ("(System note: you said you did or are doing that, but you called no tool, "
-                                        "so nothing happened. Call the right tool now, or say plainly that you can't. "
+                            elif claimed:
+                                note = ("(System note: you said you did, checked or are doing that, but you called no "
+                                        "tool, so nothing happened. Call the right tool now (to check: list_events, "
+                                        "list_jobs; to change: update_event, edit_job; to join their Discord call: "
+                                        "discord_join_call), or say plainly that you can't. "
                                         "Don't repeat what you already said.)")
                             elif stale:
                                 note = ("(System note: they asked for the current figures and you gave numbers "
@@ -548,7 +673,8 @@ class Agent:
                             yield AgentEvent("retract", said)  # text channels drop it; voice already said it
                             continue
                         promised = promised and not CANT.search(said)  # "I can't do it every 20 min" is honest
-                        if allowed and not acted and rechecked and (CLAIM.search(said) or promised):
+                        claimed = not any(u["ok"] for u in used) and bool(CLAIM.search(said) or VERIFIED.search(said))
+                        if allowed and not acted and rechecked and (claimed or promised):
                             # Claimed again and still nothing done: never leave a false "done" standing.
                             note = (" Actually, I haven't set that up, so it won't happen on its own. Ask me again and "
                                     "I'll schedule it." if promised else
@@ -571,7 +697,7 @@ class Agent:
                                                      "function": {"name": c["name"], "arguments": c["args"] or "{}"}}
                                                     for c in ordered]})
                     for c in ordered:
-                        yield AgentEvent("tool_started", data={"tool": c["name"], "args_preview": c["args"][:120]})
+                        yield AgentEvent("tool_started", data={"tool": c["name"], "args_preview": c["args"][:400]})
                         t_tool = time.perf_counter()
                         ok, out, risk = False, "", "read"
                         try:
@@ -587,16 +713,25 @@ class Agent:
                                     await gate()  # SPEC-05: side effects wait for the committed turn
                                 decided = True
                                 if risk in NEEDS_APPROVAL:  # AG-18/19: pause, ask, fail closed
-                                    always_ask = self.tools[c["name"]].meta.get("always_ask") if c["name"] in self.tools else False
-                                    if risk == "outbound" and not always_ask and self.trusted(c["name"]) and not paused():
+                                    meta = self.tools[c["name"]].meta if c["name"] in self.tools else {}
+                                    always_ask = meta.get("always_ask", False)
+                                    if (standing := meta.get("standing")) and standing(channel, args) and not paused():
+                                        # a use the user approved ahead of time in Settings (Claude thinking in the
+                                        # background, read-only, within a daily budget)
+                                        logger.info("run {}: {} approved by a standing setting", run_id[:6], c["name"])
+                                    elif risk == "outbound" and not always_ask and self.trusted(c["name"]) and not paused():
                                         logger.info("run {}: {} auto-approved (trusted)", run_id[:6], c["name"])
+                                        self.db.execute("UPDATE trusted SET ts=? WHERE tool=?", (time.time(), c["name"]))
                                     else:
                                         a = self._open_approval(run_id, channel, c["name"], args, risk)
                                         yield AgentEvent("approval_request", data={
                                             "id": a.id, "summary": a.summary, "risk": risk, "tool": a.tool,
-                                            "channel": channel,
+                                            "channel": channel, "args": a.args,
                                             "can_trust": risk == "outbound" and not always_ask and self.trust_offer(c["name"])})
                                         decided = await self._await_approval(a)
+                                        if decided and a.override is not None:  # approved as edited by the user
+                                            logger.info("run {}: {} approved with edited arguments", run_id[:6], c["name"])
+                                            args = a.override
                                         _log_approval(run_id, a, decided)
                                         self.db.execute("INSERT INTO approvals_log(ts, tool, yes) VALUES (?,?,?)",
                                                         (time.time(), c["name"], int(decided)))
@@ -613,7 +748,7 @@ class Agent:
                         flow.emit("agent", "tools", c["name"] + ("" if ok else ": failed"), ok=ok)
                         if not ok:
                             flags.add("tool_failed")
-                        yield AgentEvent("tool_completed", data={"tool": c["name"], "ok": ok, "ms": ms})
+                        yield AgentEvent("tool_completed", data={"tool": c["name"], "ok": ok, "ms": ms, "out": str(out)[:300]})
                         messages.append({"role": "tool", "tool_call_id": c["id"], "content": out})
             except Exception as e:
                 logger.exception("run {} failed", run_id)
@@ -637,6 +772,9 @@ class Agent:
                 task.add_done_callback(lambda t: t.cancelled() or not t.exception() or
                                        logger.warning("after-turn: {}", t.exception()))
             usage["ms"] = round((time.perf_counter() - t0) * 1000)
+            usage["gen_ms"] = round(gen * 1000)
+            if not usage.get("output_tokens"):  # the backend didn't count: streamed pieces, about a token each
+                usage["output_tokens"], usage["estimated"] = pieces, True
             _log_run(run_id, key, channel, usage)
             yield AgentEvent("done", data={"usage": usage})
 
@@ -667,7 +805,7 @@ class Agent:
         summary = self.tools[name].describe(args) if name in self.tools else \
             f"{name.split('__', 1)[-1].replace('_', ' ')}: {json.dumps(args, ensure_ascii=False)[:160]}"
         a = Approval(uuid.uuid4().hex[:12], run_id, channel, name, summary, risk,
-                     asyncio.get_running_loop().create_future())
+                     asyncio.get_running_loop().create_future(), dict(args))
         self.approvals[a.id] = a
         return a
 
@@ -681,8 +819,8 @@ class Agent:
                 a.future.set_result(False)
             self.approvals.pop(a.id, None)
 
-    async def complete(self, prompt: str, max_tokens: int = 400) -> str:
-        """A one-off background-slot completion outside any session (summaries, compaction)."""
+    async def complete(self, prompt: str, max_tokens: int = 400, source: str = "upkeep") -> str:
+        """A one-off background-slot completion outside any session (summaries, compaction, reflection, tuning)."""
         body = {"model": self.model, "max_tokens": max_tokens,
                 "messages": [{"role": "user", "content": prompt}]}
         if self.cfg.llm.backend == "lmstudio":
@@ -690,7 +828,7 @@ class Agent:
         else:
             body.update({"id_slot": 1, "cache_prompt": False, "chat_template_kwargs": {"enable_thinking": False}})
         out = []
-        async for ev in self.llm.stream_chat(body):
+        async for ev in self.llm.stream_chat(body, source=source):
             for choice in ev.get("choices", []):
                 out.append(choice.get("delta", {}).get("content") or "")
         return THINK.sub("", "".join(out)).strip()
@@ -706,7 +844,7 @@ class Agent:
         else:
             body.update({"id_slot": 1, "cache_prompt": True, "chat_template_kwargs": {"enable_thinking": False}})
         out = []
-        async for ev in self.llm.stream_chat(body):
+        async for ev in self.llm.stream_chat(body, source=f"line:{channel}"):  # initiative, summaries, greetings
             for choice in ev.get("choices", []):
                 out.append(choice.get("delta", {}).get("content") or "")
         return THINK.sub("", "".join(out)).strip()

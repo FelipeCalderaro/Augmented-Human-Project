@@ -237,6 +237,20 @@ class Telegram:
         if voice and self.core.voice:
             await self._send_voice(self.owner, text)
 
+    async def send_report(self, summary: str, pdf, text: str, voice: bool) -> bool:
+        """Like the userbot's: voice note when away, then the PDF captioned with the summary (or the text)."""
+        if voice and self.core.voice:
+            await self._send_voice(self.owner, summary)
+        if not pdf:
+            await self.call("sendMessage", {"chat_id": self.owner, "text": f"{summary}\n\n{text}"[:4096]})
+            return True
+        form = aiohttp.FormData()
+        form.add_field("chat_id", str(self.owner))
+        form.add_field("caption", summary[:1024])
+        form.add_field("document", pdf.read_bytes(), filename=pdf.name, content_type="application/pdf")
+        await self.call("sendDocument", form, timeout=60)
+        return True
+
     async def _send_voice(self, chat, text: str) -> None:
         ogg = await notes.synthesize(self.core, text)
         form = aiohttp.FormData()

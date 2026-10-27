@@ -65,7 +65,7 @@ def test_air_quality_alert():
 
 def test_mail_lines():
     core = types.SimpleNamespace(mail=[{"id": "1", "from": "Boss", "subject": "Report due"}])
-    assert context.senses_lines(core, {}, time.time()) == ["Unread important email: Boss: Report due."]
+    assert context.senses_lines(core, {}, time.time()) == ["Unread email: Boss: Report due."]
 
 
 def test_discord_call_rings_then_speaks_when_they_join():

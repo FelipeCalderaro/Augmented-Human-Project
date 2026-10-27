@@ -17,7 +17,7 @@ class Script:
     def __init__(self, *steps):
         self.steps, self.bodies = list(steps), []
 
-    async def stream_chat(self, body, read_timeout=None):
+    async def stream_chat(self, body, read_timeout=None, source=None):
         self.bodies.append(body)
         step = self.steps.pop(0)
         if isinstance(step, str):
@@ -68,7 +68,7 @@ def test_memory_stays_out_of_untrusted_prompts():
 
 def test_abandoned_run_leaves_no_history_or_trace():
     class Slow:
-        async def stream_chat(self, body, read_timeout=None):
+        async def stream_chat(self, body, read_timeout=None, source=None):
             yield {"choices": [{"delta": {"content": "Hel"}}]}
             await asyncio.sleep(10)
 
@@ -157,7 +157,7 @@ def test_false_cant_schedule_and_stale_figures_get_a_second_chance():
 def test_all_reasoning_no_answer_retries_without_thinking():
     """Regression: the 20-min vote job reasoned 7.7k chars into its 2048-token cap and said nothing."""
     class Thinker(Script):
-        async def stream_chat(self, body, read_timeout=None):
+        async def stream_chat(self, body, read_timeout=None, source=None):
             self.bodies.append(body)
             if len(self.bodies) == 1:
                 yield {"choices": [{"delta": {"reasoning_content": "hmm " * 50}, "finish_reason": "length"}]}
@@ -185,7 +185,7 @@ def test_every_request_has_an_output_cap_and_hitting_it_is_recorded():
         def __init__(self):
             self.bodies = []
 
-        async def stream_chat(self, body, read_timeout=None):
+        async def stream_chat(self, body, read_timeout=None, source=None):
             self.bodies.append(body)
             yield {"choices": [{"delta": {"content": "And so on and so"}, "finish_reason": "length"}]}
 
@@ -218,7 +218,7 @@ def test_voice_requests_use_the_voice_slot_and_no_thinking():
 def test_problems_are_counted_for_settings():
     """Nothing slips by: runs that went wrong show up by kind (Settings rail "issues 24h")."""
     class Capped:
-        async def stream_chat(self, body, read_timeout=None):
+        async def stream_chat(self, body, read_timeout=None, source=None):
             yield {"choices": [{"delta": {}, "finish_reason": "length"}]}
 
     a = agent(Capped())

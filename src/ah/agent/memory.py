@@ -50,6 +50,16 @@ def due_loops(today: str | None = None) -> list[str]:
     return [ln for ln in lines if (m := LOOP.match(ln.strip())) and (m[1] or "") <= today]
 
 
+DUE = re.compile(r"\bby (\d{4}-\d{2}-\d{2})\b")
+
+
+def goal_deadlines() -> list[tuple[str, str]]:
+    """(goal, YYYY-MM-DD) for goals written with "by <date>"."""
+    p = path("goals")
+    lines = p.read_text("utf-8").splitlines() if p.exists() else []
+    return [(ln.lstrip("- ").strip(), m[1]) for ln in lines if (m := DUE.search(ln))]
+
+
 def expire_loops(days: int = 3, today: str | None = None) -> int:
     """Follow-ups more than `days` past their date go: if it still mattered, it was raised by then. (A done
     "vote count every 20 min" and a wrong "birthday at dawn" lingered and were brought up as current.)"""
@@ -87,8 +97,9 @@ class Add(BaseModel):
     file: Literal["user", "memory", "loops", "goals"] = Field(
         description="user: about the user and the people in their life; memory: facts and ongoing context; "
                     "loops: something to follow up on later, written '(YYYY-MM-DD) what to ask or check', the date "
-                    "being when to bring it up; goals: something the user is working towards, with its next step "
-                    "and a date if there is one ('Move the server to Hetzner: next, create the VPS (by 2026-11-01)')")
+                    "being when to bring it up; goals: something the user is working towards, with its priority, "
+                    "deadline and limits when known, and its next step ('[high] Move the server to Hetzner, under "
+                    "$10/month, by 2026-11-01: next, create the VPS')")
     text: str = Field(description="One short fact, written so it still makes sense months later")
 
 

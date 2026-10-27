@@ -2,7 +2,7 @@
 
 - travel: how long to the next calendar event's place from where the phone is (OpenStreetMap: Nominatim to find
   the place, OSRM for the drive; free, no key), so "leave in 10 min" can come before it's late
-- email: unread important Gmail, sender and subject only (the Google sign-in; Settings → Integrations)
+- email: unread recent inbox Gmail (no promotions/social/forums), sender and subject only (the Google sign-in)
 - airing: new episodes of what you're watching on AniList (ANILIST_TOKEN)
 - pc: disk space, GPU temperature, a download that just finished (all local)
 
@@ -78,17 +78,23 @@ async def travel(events: list[dict], here: tuple[float, float] | None, now: floa
 
 
 # --- email ---------------------------------------------------------------------------------------------------
+# Recent inbox mail, not Gmail's "important" guess: GitHub's "a third-party OAuth app was added to your account" and
+# the Nubank bill came in as Updates, unmarked, and the sense said "0 important unread" (2026-10-26). Which of these
+# matter is the model's call in the initiative round. Bulk tabs are left out.
+MAIL_Q = "in:inbox newer_than:2d -category:promotions -category:social -category:forums"
+
+
 async def important_mail(calendar) -> list[dict]:
-    """Unread important Gmail of the last 2 days in every connected Google account: [{"from", "subject"}], never
-    the body. An account without Gmail access (connected before the email sense) is skipped, not an error."""
+    """Unread recent inbox Gmail in every connected Google account (MAIL_Q): [{"from", "subject"}], never the body.
+    An account without Gmail access (connected before the email sense) is skipped, with a warning."""
     base = "https://gmail.googleapis.com/gmail/v1/users/me/messages"
     out = []
     for account in calendar.accounts():
         try:
-            ids = (await calendar._api("GET", base, account, params={"q": "is:unread is:important newer_than:2d",
-                                                                     "maxResults": "5"})).get("messages", [])
+            ids = (await calendar._api("GET", base, account, params={"q": f"is:unread {MAIL_Q}",
+                                                                     "maxResults": "8"})).get("messages", [])
         except RuntimeError as e:
-            logger.debug("mail ({}): {}", account, e)
+            logger.warning("mail ({}): can't read Gmail: {}", account, e)
             continue
         for m in ids:
             meta = await calendar._api("GET", f"{base}/{m['id']}", account,

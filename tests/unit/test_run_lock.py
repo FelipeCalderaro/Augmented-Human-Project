@@ -8,7 +8,7 @@ from ah.persona import Persona
 
 
 class Slow:
-    async def stream_chat(self, body, read_timeout=None):
+    async def stream_chat(self, body, read_timeout=None, source=None):
         for word in ("one ", "two ", "three "):
             yield {"choices": [{"delta": {"content": word}}]}
             await asyncio.sleep(0.01)

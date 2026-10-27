@@ -20,7 +20,7 @@ class Script:
     def __init__(self, *steps):
         self.steps = list(steps)
 
-    async def stream_chat(self, body, read_timeout=None):
+    async def stream_chat(self, body, read_timeout=None, source=None):
         yield {"choices": [{"delta": {"content": self.steps.pop(0)}}]}
 
 
