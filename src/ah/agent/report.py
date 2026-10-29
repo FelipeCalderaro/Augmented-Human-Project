@@ -200,6 +200,57 @@ async def render(md: str, persona: str, color: str) -> Path | None:
     return pdf
 
 
+async def as_pdf(core, text: str, send_report) -> bool:
+    """A Telegram reply that is a report (headings, or long): sent as the styled PDF, its title as the caption,
+    instead of raw Markdown cut at Telegram's 4,096 characters. False: send it as text (not a report, or no PDF)."""
+    if not is_report(text):
+        return False
+    p = core.agent.persona
+    pdf = await render(text, p.name, getattr(p, "color", "") or "#d42a10")
+    if not pdf:
+        return False
+    await send_report(title_of(text), pdf, text, voice=False)
+    logger.info("report {!r}: sent as a PDF in the Telegram chat", title_of(text))
+    return True
+
+
+def latest_report(db) -> str:
+    """The agent's most recent report-like reply, from any conversation."""
+    for (text,) in db.execute("SELECT content FROM messages WHERE role='assistant' AND length(content) > 300 "
+                              "ORDER BY id DESC LIMIT 20"):
+        if is_report(text or ""):
+            return text
+    return ""
+
+
+def tools(core) -> list:
+    """send_pdf: "return this as a PDF" about a report it already wrote. It takes no text: the report comes from the
+    history. The model put the whole report in workspace__write_file as one 5,000-character argument, which the
+    output cap cut mid-string, and the run failed twice (2026-10-27)."""
+    from pydantic import BaseModel
+
+    from ah.agent.tools import Tool
+
+    class NoArgs(BaseModel):
+        pass
+
+    async def send_pdf() -> tuple[bool, str]:
+        text = latest_report(core.agent.db)
+        if not text:
+            return False, "There's no report in the recent conversation to turn into a PDF; write the report first."
+        ub, tg = getattr(core, "userbot", None), core.telegram
+        send = ub.send_report if ub and ub.ready() and ub.owner else tg.send_report if tg and tg.ready() else None
+        if not send:
+            return False, "Telegram isn't connected, so there's nowhere to send the PDF."
+        if not await as_pdf(core, text, send):
+            return False, "The PDF couldn't be made (Microsoft Edge prints it, and it failed); the report is in the chat."
+        return True, f"Sent \"{title_of(text)}\" to their Telegram as a PDF."
+
+    return [Tool("send_pdf", "Send your latest report or long write-up to the user's Telegram as a styled PDF, when "
+                 "they ask for a PDF of it. Takes no text: it uses the report you already wrote in the conversation.",
+                 send_pdf, NoArgs, risk="read", timeout_s=120)]
+
+
 async def deliver(core, text: str) -> str:
     """Summary out loud where they are, the PDF (with the summary as its caption) on Telegram. Says where it went."""
     from ah.agent import desk

@@ -242,9 +242,13 @@ class Userbot:
             logger.info("Telegram userbot: ignored a DM from {}", ev.sender_id)
             return
         if self._location(ev):
-            s = phone.load()
-            await ev.reply(f"Got it: you're {s.get('place', 'away')}."
-                           + ("" if self.core.cfg.phone.home else " Say \"this is home\" if it is."))
+            from ah.channels.telegram import location_turn
+
+            live = int(getattr(getattr(ev.message, "media", None), "period", 0) or 0) // 60  # MessageMediaGeoLive
+            async with self.tg.action(ev.chat_id, "typing"):
+                reply = await location_turn(self.core, live, self.ask)
+            await ev.reply(reply[:4096])
+            logger.info("Telegram userbot: reacted to a shared location ({})", f"live {live} min" if live else "once")
             return
         text, spoken = ev.raw_text or "", False
         doc = ev.document
@@ -268,13 +272,21 @@ class Userbot:
                                                                  reaction=[tl.ReactionEmoji(emoticon=emoji)]))
         async with self.tg.action(ev.chat_id, "record-audio" if spoken else "typing"):
             reply = await ask_agent(self.core, text, self.ask, react)
+        from ah.agent import report
+
+        if await report.as_pdf(self.core, reply, self.send_report):
+            logger.info("Telegram userbot: replied with a PDF report ({} chars)", len(reply))
+            return
         await ev.reply(reply[:4096])
         if spoken and self.core.voice:  # TEL-03: a voice note gets one back
             await self._send_voice(ev.chat_id, reply)
         logger.info("Telegram userbot: replied ({} chars{})", len(reply), ", voice note" if spoken else "")
 
-    async def _moved(self, ev) -> None:  # live location moving: update quietly
-        self._location(ev)
+    async def _moved(self, ev) -> None:  # live location moving: followed, said only when it matters
+        if self._location(ev):
+            from ah.channels.telegram import live_moved
+
+            await live_moved(self.core, self.ask, self.send_owner)
 
     def _location(self, ev) -> bool:
         """A shared location (or a live-location update) from the owner: into the phone state."""

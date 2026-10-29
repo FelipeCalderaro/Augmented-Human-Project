@@ -380,6 +380,57 @@ def awareness(core, now: float | None = None) -> dict:
             "why": why}
 
 
+def brain(core, now: float | None = None) -> dict:
+    """Settings → Brain: everything happening behind the scenes. Awareness (24 h of signals, why) plus the gate as it
+    stands, what it held back and why, its recent decisions, background work and approvals waiting, the schedule,
+    each signal's habit evidence, follow-ups, goals and mood."""
+    from ah.agent import memory
+    from ah.agent.initiative import SPOKE
+
+    now = now or time.time()
+    out, db, cfg = awareness(core, now), core.agent.db, core.cfg
+    ini, jobs = getattr(core, "initiative", None), getattr(core, "jobs", None)
+    last_spoke = db.execute(f"SELECT MAX(ts) FROM initiatives WHERE {SPOKE}").fetchone()[0] or 0
+    out["gate"] = {
+        "state": ini.blocked(now, False) if ini else "not running",  # "" = open
+        "cooldown_left_s": max(0, round(cfg.autonomy.cooldown_min * 60 - (now - last_spoke))) if last_spoke else 0,
+        "spoke_today": ini._today(now, SPOKE) if ini else 0, "work_today": ini._today(now, "said LIKE 'DO:%'") if ini else 0,
+        "daily_max": cfg.autonomy.daily_max, "check_every_min": cfg.autonomy.check_every_min,
+        "urgent": bool(ini and ini.urgent)}
+    out["held"] = [{"ts": t, "why": w, "what": what} for t, w, what in (ini.held if ini else [])][::-1]
+    out["pending"] = [{"kind": k, "value": v} for k, v in (ini.pending if ini else [])]
+    out["recent_rounds"] = [{"ts": t, "result": r} for t, r in (ini.rounds[-60:] if ini else [])][::-1]
+    out["decisions"] = [{"ts": t, "trigger": tr, "said": s, "outcome": o} for t, tr, s, o in db.execute(
+        "SELECT ts, trigger, said, outcome FROM initiatives ORDER BY ts DESC LIMIT 30")]
+    out["tasks"] = [{"id": tid, "task": t.get("task", "")[:240], "state": t.get("state"), "result": (t.get("result") or "")[:240]}
+                    for tid, t in list((jobs.tasks if jobs else {}).items())[-20:]][::-1]
+    out["approvals"] = [{"id": a.id, "summary": a.summary, "tool": a.tool, "channel": a.channel}
+                        for a in core.agent.approvals.values() if not a.future.done()]
+    out["schedule"] = [j for j in (jobs.all_jobs() if jobs else []) if j["enabled"]][:10]
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    habits = []
+    for (k,) in db.execute("SELECT DISTINCT kind FROM events ORDER BY kind"):
+        days = db.execute("SELECT COUNT(DISTINCT date(ts,'unixepoch','localtime')), MIN(ts) FROM events WHERE kind=?",
+                          (k,)).fetchone()
+        nxt = [{"in_h": h, "value": p[0], "when": p[1], "times": p[2], "seen": p[3]}
+               for h in HORIZON_H if (p := predict(db, k, now + h * 3600))]
+        habits.append({"kind": k, "now": value_at(db, k, now), "days": days[0], "since": days[1], "next": nxt,
+                       "changes_24h": out["counts"].get(k, 0)})
+    out["habits"], out["habit_rule"] = habits, {"min_seen": MIN_SEEN, "min_share": MIN_SHARE, "weeks": WEEKS, "days": DAYS}
+    loops = []
+    for ln in (memory.path("loops").read_text("utf-8").splitlines() if memory.path("loops").exists() else []):
+        if m := memory.LOOP.match(ln.strip()):
+            due = m[1] or ""
+            loops.append({"text": (m[2] or m[3] or "").strip(), "due": due,
+                          "status": "waiting on its job" if "[job " in ln else "due" if due <= today else "later"})
+    out["followups"] = loops
+    out["goals"] = [ln[2:] for ln in (memory.path("goals").read_text("utf-8").splitlines()
+                                      if memory.path("goals").exists() else []) if ln.startswith("- ")]
+    mood = memory.path("loops").with_name("MOOD.md")
+    out["mood"] = mood.read_text("utf-8").strip() if mood.exists() else ""
+    return out
+
+
 def reach_line(core) -> str:
     """Which ways to the user work right now: the agent says how it would reach them, and picks one that works."""
     tg, ub, dc = (getattr(core, k, None) for k in ("telegram", "userbot", "discord"))

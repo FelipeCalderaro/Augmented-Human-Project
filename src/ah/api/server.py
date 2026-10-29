@@ -361,7 +361,10 @@ async def mcp_status(request: web.Request):
 
 @ROUTES.post("/api/mcp/reload")
 async def mcp_reload(request: web.Request):
-    return web.json_response({"servers": await request.app["core"].reload_mcp()})
+    try:
+        return web.json_response({"servers": await request.app["core"].reload_mcp()})
+    except json.JSONDecodeError as e:  # a typo in the file: say where, not a bare 500 (2026-10-27, line 38)
+        raise web.HTTPBadRequest(reason=f"config/mcp.json isn't valid JSON: {e.msg} at line {e.lineno}, column {e.colno}")
 
 
 @ROUTES.post("/api/mcp/validate")
@@ -736,6 +739,14 @@ async def awareness(request: web.Request):
     from ah.agent import context
 
     return web.json_response(context.awareness(request.app["core"]))  # the db connection stays on this thread
+
+
+@ROUTES.get("/api/brain")
+async def brain(request: web.Request):
+    """Settings → Brain: everything behind the scenes (the gate, held back, decisions, work, habits, memory)."""
+    from ah.agent import context
+
+    return web.json_response(context.brain(request.app["core"]))
 
 
 @ROUTES.post("/api/userbot/code")

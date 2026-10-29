@@ -169,6 +169,10 @@ export const FIELDS: Record<string, Meta> = {
   "phone.home": { label: "Home location", hint: "lat,lon. Easiest: send your location to the Telegram bot at home and say \"this is home\"." },
   "phone.work": { label: "Work location", hint: "lat,lon, same way." },
   "phone.radius_m": { label: "Counts as there within", options: [100, 200, 300, 500, 1000].map((v) => ({ value: v, label: `${v} m` })) },
+  "phone.live_move_km": { label: "Live location: check moves over", hint: "While you share a live location on Telegram, arriving somewhere gets a reply at once; moving on gets a one-line \"does this matter?\" check only past this distance (it may say nothing).",
+    options: [0.5, 1, 2, 5, 10].map((v) => ({ value: v, label: `${v} km` })) },
+  "phone.live_every_min": { label: "…at most every", hint: "The shortest time between two of those checks.",
+    options: MINUTES([5, 10, 15, 30, 60]) },
   "phone.stale_minutes": { label: "Trust a location for", hint: "Older reports count as unknown.", options: MINUTES([30, 60, 180, 360, 720]) },
 
   // anilist

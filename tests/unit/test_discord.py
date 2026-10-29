@@ -100,6 +100,144 @@ def test_roster_and_newcomers():
     assert not off.newcomer(person(6, "dani"), state(None), state(ch2))
 
 
+def test_only_speech_that_could_be_for_her_is_recognised_in_full():
+    """88% of the speech recognised in calls was others chatting; it ran on the CPU all call long."""
+    import types
+
+    bot, _ = call_bot([])
+    bot.follow, bot._spoke_at = (0, 0.0), -1e9
+    bot.core.cfg.discord.followup_s, bot.core.cfg.discord.reply_window_s = 8, 6
+    bot.core.agent = types.SimpleNamespace(persona=types.SimpleNamespace(name="Ayre", name_aliases=["Aira"]))
+    now = 1000.0
+    assert bot.whole_needed(1, now)  # the owner, always
+    assert not bot.whole_needed(2, now)  # someone else, chatting: only the start
+    bot.follow = (2, now - 3)
+    assert bot.whole_needed(2, now) and not bot.whole_needed(3, now)  # in a follow-up with her: all of it
+    bot.follow, bot._spoke_at = (0, 0.0), now - 2
+    assert bot.whole_needed(3, now)  # right after she spoke: an answer needs no name
+    bot._spoke_at = -1e9
+    bot.set_away(True)
+    assert bot.whole_needed(3, now)  # the owner is away: their name can come anywhere
+    assert bot.names_her("Ayre, what time is it?") and bot.names_her("aira you there")
+    assert not bot.names_her("we should play another round")
+
+
+def test_barge_in_stops_her_voice_but_keeps_listening():
+    """py-cord's vc.stop() also stopped the audio reader: after the first barge-in she heard nothing more."""
+    import types
+
+    from ah.channels.discord_bot import stop_playing
+    events = []
+    vc = types.SimpleNamespace(_player=types.SimpleNamespace(stop=lambda: events.append("player")),
+                               _reader=types.SimpleNamespace(stop=lambda: events.append("reader")),
+                               stop=lambda: events.append("vc.stop"))
+    stop_playing(vc)
+    assert events == ["player"]  # the reader (her hearing) is untouched
+    stop_playing(types.SimpleNamespace(_player=None))  # nothing playing: no error
+
+
+def test_away_mode_switches_and_who_counts_as_calling_for_the_owner():
+    from ah.channels.discord_bot import AWAY_OFF, AWAY_ON, calls_for
+    assert all(AWAY_ON.search(s) for s in ("Mark me as away", "BT, mark me away please", "I'm going away for a bit",
+                                           "me marca como ausente", "vou ficar ausente"))
+    assert not any(AWAY_ON.search(s) for s in ("he's away", "throw it away", "I'm back"))
+    assert all(AWAY_OFF.search(s) for s in ("I'm back", "mark me as back", "voltei"))
+    names = {"Felipe", "prometeus", "felipe calderaro"}
+    assert all(calls_for(s, names) for s in ("Felipe?", "cadê o Prometeus", "Felípe, you there?", "hey felipe calderaro"))
+    assert not any(calls_for(s, names) for s in ("felipetas are cool", "what's up everyone", "promete que vem"))
+
+
+def test_away_tells_callers_once_and_passes_the_message_on():
+    import asyncio
+    import types
+
+    owner, ana = person(1, "prometeus"), person(2, "ana_b")
+    bot, ch = call_bot([owner, ana], greet=False)
+    bot.core.cfg.general.user_name = "Felipe"
+    ch.guild = types.SimpleNamespace(get_member=lambda uid: owner if uid == 1 else None)
+    said, sent = [], []
+
+    async def say_in_call(text):
+        said.append(text)
+
+    async def notify(text, urgency="normal"):
+        sent.append(text)
+    bot.say_in_call, bot.core.notify = say_in_call, notify
+    assert bot.owner_names() >= {"Felipe", "prometeus"}
+    bot.set_away(True)
+    state = lambda c: types.SimpleNamespace(channel=c)
+    assert bot.newcomer(person(4, "bruno"), state(None), state(ch))  # told even with greetings off
+    assert asyncio.run(bot.tell_away(2, "ana b", "Felipe, are you coming tonight?"))
+    assert not asyncio.run(bot.tell_away(2, "ana b", "Felipe?"))  # again within 2 min: not repeated
+    assert said == ["Felipe is away right now, ana b. I'll let them know you called."]
+    assert sent == ['ana b called for you in the Discord call #General: "Felipe, are you coming tonight?"']
+    bot.set_away(False)
+    assert not bot.newcomer(person(5, "carla"), state(None), state(ch))  # back, greetings off: no greeting
+
+
+def test_a_shared_location_reaches_the_agent_with_where_and_how_long(monkeypatch):
+    import asyncio
+    import types
+
+    from ah.agent import phone, senses
+    from ah.channels import telegram
+    monkeypatch.setattr(phone, "load", lambda: {"lat": -23.5, "lon": -46.6, "place": "away"})
+
+    async def address(lat, lon):
+        return "Av. Paulista, 1000, São Paulo"
+    monkeypatch.setattr(senses, "address", address)
+    asked = []
+
+    async def ask_agent(core, text, approve, react=None):
+        asked.append(text)
+        return "You're on Paulista; the dentist is 12 min from here."
+    monkeypatch.setattr(telegram, "ask_agent", ask_agent)
+    core = types.SimpleNamespace(cfg=types.SimpleNamespace(phone=types.SimpleNamespace(home="")))
+    out = asyncio.run(telegram.location_turn(core, 60, None))
+    assert out.startswith("You're on Paulista") and "live location for the next 60 min" in asked[0]
+    assert "Av. Paulista" in asked[0] and "No home is set" in asked[0]
+
+
+def test_a_live_location_is_followed_and_only_spoken_up_when_it_matters(monkeypatch):
+    import asyncio
+    import time
+    import types
+
+    from ah.agent import phone, senses
+    from ah.channels import telegram
+    pos = {"lat": -23.5600, "lon": -46.6500, "place": "away"}
+    monkeypatch.setattr(phone, "load", lambda: dict(pos))
+
+    async def address(lat, lon):
+        return "somewhere"
+    monkeypatch.setattr(senses, "address", address)
+    answers, asked, sent = ["Started.", "You're at work, 5 min early.", "SKIP", "Rain here in 20 min."], [], []
+
+    async def ask_agent(core, text, approve, react=None):
+        asked.append(text)
+        return answers.pop(0)
+    monkeypatch.setattr(telegram, "ask_agent", ask_agent)
+
+    async def send(t):
+        sent.append(t)
+    ph = types.SimpleNamespace(home="x", live_move_km=1.0, live_every_min=10)  # Settings → Phone location
+    core = types.SimpleNamespace(cfg=types.SimpleNamespace(phone=ph))
+    t0 = time.time()
+    asyncio.run(telegram.location_turn(core, 60, None))
+    assert "live location for the next 60 min" in asked[0] and "keep it on" in asked[0]
+    move = lambda **kw: (pos.update(kw), asyncio.run(telegram.live_moved(core, None, send, now=t0 + kw.pop("_dt"))))[1]  # noqa: E731
+    assert move(lat=-23.5605, _dt=60) == ""  # 50 m, a minute later: nothing
+    assert move(place="work", _dt=120).startswith("You're at work")  # arrived: at once
+    assert move(lat=-23.60, _dt=400) == ""  # 4.5 km but only 5 min since: not yet
+    ph.live_move_km = 50  # set higher in Settings: even 5 km later on doesn't ask
+    assert move(lat=-23.605, _dt=850) == "" and len(asked) == 2
+    ph.live_move_km = 1.0
+    assert move(lat=-23.61, _dt=900) == ""  # past 1 km and 10 min: asked, the agent said SKIP
+    assert move(lat=-23.66, _dt=1600).startswith("Rain")  # asked again, and it matters
+    assert move(place="home", _dt=4000) == ""  # the hour is over: no longer followed
+    assert sent == ["You're at work, 5 min early.", "Rain here in 20 min."] and len(asked) == 4
+
+
 def test_newcomer_greeting_is_spoken(monkeypatch):
     import asyncio
 
@@ -264,16 +402,26 @@ def test_barge_in_in_calls():
     bot, _ = call_bot([])
     bot.lock, bot.follow = threading.Lock(), (2, 0.0)  # she's answering user 2; the owner is "1"
     now = 100.0
-    bot.speech = {2: [person(2, "ana"), [], now - 0.6, now - 0.05]}
+    # An entry is what _on_pcm records: [user, chunks, last packet, started at]. This test once had the two times
+    # the other way round, matching a bug that read them swapped, so it passed while barge-in never fired.
+    bot.speech = {2: [person(2, "ana"), [], now - 0.05, now - 0.6]}
     assert bot.barge_in_by(now) == "ana"
-    bot.speech = {2: [person(2, "ana"), [], now - 0.2, now - 0.05]}  # "mm": too short
+    bot.speech = {2: [person(2, "ana"), [], now - 0.05, now - 0.2]}  # "mm": too short
     assert bot.barge_in_by(now) is None
-    bot.speech = {2: [person(2, "ana"), [], now - 2.0, now - 0.8]}  # stopped talking already
+    bot.speech = {2: [person(2, "ana"), [], now - 0.8, now - 2.0]}  # stopped talking already
     assert bot.barge_in_by(now) is None
-    bot.speech = {3: [person(3, "bruno"), [], now - 2.0, now - 0.05]}  # someone else chatting
+    bot.speech = {3: [person(3, "bruno"), [], now - 0.05, now - 2.0]}  # someone else chatting
     assert bot.barge_in_by(now) is None
-    bot.speech = {1: [person(1, "volk"), [], now - 0.7, now]}  # the owner always can
+    bot.speech = {1: [person(1, "volk"), [], now, now - 0.7]}  # the owner always can
     assert bot.barge_in_by(now) == "volk"
+    # And the layout really is what the receive thread writes: a fresh entry, then a packet 0.6 s later.
+    bot.speech, bot._last_speaker_end = {}, {}
+    bot.cfg.max_speakers, bot.cfg.end_of_speech_ms, bot._group_conversation_until = 4, 500, 0.0
+    import time as _t
+    bot._on_pcm(person(1, "volk"), b"\x00" * 10)
+    bot.speech[1][3] -= 0.6  # it started 0.6 s ago
+    bot._on_pcm(person(1, "volk"), b"\x00" * 10)
+    assert bot.barge_in_by(_t.monotonic()) == "volk"
 
 
 def test_barged_reply_stops_and_closes():
@@ -344,7 +492,9 @@ def test_discord_and_voice_notes_detect_language():
 
     from ah.channels import discord_bot
     from ah.speech import notes
-    assert inspect.getsource(discord_bot).count("asr.transcribe, audio_16k, True") == 2
+    import re
+    calls = re.findall(r"asr\.transcribe, (\w+), (\w+)\)", inspect.getsource(discord_bot))
+    assert len(calls) >= 3 and all(auto == "True" for _, auto in calls), calls  # every call: language detected
     assert "asr.transcribe, pcm, True" in inspect.getsource(notes.transcribe)
 
 

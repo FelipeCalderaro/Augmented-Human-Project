@@ -347,7 +347,33 @@ html, body, #root { margin: 0; height: 100%; }
 .tl__tick:first-child { transform: none; }
 .tl__tick:last-child { transform: translateX(-100%); }
 
-/* Settings â†’ Budget (Budget.tsx) */
+/* Settings → Brain (Brain.tsx) */
+.brain { max-width: 1400px; }
+.brain-gate { margin: 0; display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; padding: var(--space-3) var(--space-4);
+  background: var(--paper-1); border-left: var(--stroke-mark) solid var(--ink); font-size: 14px; line-height: 1.5; }
+.brain-gate span { color: var(--ink-2); }
+.brain-gate .brain-gate__urgent { color: var(--proof-text); font-weight: 600; }
+.brain-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: var(--space-6); align-items: start; }
+.brain-cols .iw-panel { min-width: 0; }
+.brain-chips { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-bottom: var(--space-3); }
+.brain-h { margin: var(--space-4) 0 var(--space-2); font: 600 11px/1.2 var(--font-mono); letter-spacing: .08em; text-transform: uppercase; color: var(--ink-2); }
+.brain-h:first-child { margin-top: 0; }
+.feed { list-style: none; margin: 0; padding: 0; display: grid; max-height: 460px; overflow-y: auto; overscroll-behavior: contain; }
+.feed__row { display: grid; grid-template-columns: 44px auto minmax(0, 1fr); gap: var(--space-2); align-items: start;
+  padding: 6px 0; border-bottom: var(--stroke-hair) solid var(--rule); font-size: 13px; line-height: 1.45; }
+.feed__row:last-child { border-bottom: 0; }
+.feed__t { font: 400 11px/20px var(--font-mono); color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.feed__src { font: 500 11px var(--font-mono); color: var(--ink-2); }
+.feed__body { display: grid; gap: 2px; min-width: 0; }
+.feed__what { overflow-wrap: anywhere; }
+.brain-kinds { display: flex; flex-wrap: wrap; gap: 4px; }
+.brain-kind { font: 500 10px/16px var(--font-mono); letter-spacing: .04em; text-transform: uppercase; padding: 0 5px;
+  background: var(--paper-2); color: var(--ink-2); }
+.brain-round { display: inline-flex; gap: 4px; align-items: center; margin-right: var(--space-3); white-space: nowrap; font-size: 12px; }
+.brain-mood { margin: 0 0 var(--space-3); font-style: italic; color: var(--ink-2); }
+@media (prefers-reduced-motion: reduce) { .feed { scroll-behavior: auto; } }
+
+/* Settings → Budget (Budget.tsx) */
 .bd { display: grid; gap: var(--space-6); min-width: 0; }
 .bd-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4); }
 .bd-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); border-top: var(--stroke-rule) solid var(--ink); }

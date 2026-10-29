@@ -43,11 +43,13 @@ LOOP = re.compile(r"^- \((\d{4}-\d{2}-\d{2})\) (.+)$|^- (.+)$")
 
 
 def due_loops(today: str | None = None) -> list[str]:
-    """ALV-03: open loops whose date has come (undated ones are due at once), as the exact lines in LOOPS.md."""
+    """ALV-03: open loops whose date has come (undated ones are due at once), as the exact lines in LOOPS.md. Not
+    those tied to a scheduled job ("[job id]"): the job delivers it and closes them. One was raised anyway, 20 min
+    early: "I will notify you at 12:43 to retrieve the invoice" (2026-10-27)."""
     today = today or time.strftime("%Y-%m-%d")
     p = path("loops")
     lines = p.read_text("utf-8").splitlines() if p.exists() else []
-    return [ln for ln in lines if (m := LOOP.match(ln.strip())) and (m[1] or "") <= today]
+    return [ln for ln in lines if (m := LOOP.match(ln.strip())) and (m[1] or "") <= today and "[job " not in ln]
 
 
 DUE = re.compile(r"\bby (\d{4}-\d{2}-\d{2})\b")

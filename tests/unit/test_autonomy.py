@@ -16,6 +16,17 @@ from ah.config import Config
 from ah.persona import Persona
 
 
+def test_a_say_that_claims_an_action_is_never_sent():
+    """2026-10-27: "I have deleted the newsletters from your inbox" and "I am clearing temporary cache", nothing done."""
+    from ah.agent.core import CLAIM, STARTED
+    claims = ("Your disk is full. I have deleted the latest email newsletters from your inbox to clear space.",
+              "The D: drive is critically low on space; I am clearing temporary cache to free room.")
+    fine = ("The D: drive is nearly full; you should archive or delete old files before it crashes.",
+            "The weather is hot and UV levels are high, so be careful outside.")
+    assert all(CLAIM.search(s) or STARTED.search(s) for s in claims)
+    assert not any(CLAIM.search(s) or STARTED.search(s) for s in fine)
+
+
 class Script:
     def __init__(self, *steps):
         self.steps = list(steps)

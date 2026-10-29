@@ -38,6 +38,16 @@ SPOKEN_CHANNELS = {"voice", "discord_voice"}  # short replies, no thinking, voic
 # Anyone in the server, or whoever can write to a webhook sender: read tools only, no memory (DSC-06, 12.3).
 UNTRUSTED_CHANNELS = {"discord", "discord_voice", "webhook"}
 THINK = re.compile(r"<think>.*?(</think>|$)", re.S)
+# A persona's own "## Language" section: the reply language is a setting (general.reply_language), not character.
+# 2B's said "Reply in the language Felipe used" and won over the system rule: Portuguese got Portuguese back.
+LANG_SECTION = re.compile(r"^##\s*Language\b.*?(?=^##\s|\Z)", re.S | re.M | re.I)
+# Discord away mode, from the owner's own words, in code (discord_bot uses these too): asked at the desk to "mark
+# me as away", the model refused four times ("that requires administrative access"); the recognizer also hears
+# "away" as "a way".
+AWAY_ON = re.compile(r"\b(?:mark me (?:as )?(?:away|a way)|set me (?:as )?(?:away|a way)|i(?:'m| am) (?:going )?away\b"
+                     r"|i(?:'ll| will) be away|me marca como ausente|marca que (?:eu )?(?:estou|to|tô) ausente"
+                     r"|(?:estou|to|tô|vou ficar) ausente)", re.I)
+AWAY_OFF = re.compile(r"\b(?:i(?:'m| am) back|mark me (?:as )?back|not away anymore|voltei|(?:estou|to|tô) de volta)\b", re.I)
 # Clearing is done in code, not left to the model: "No need, clean up your context" made it redo the old animation
 # request still in the day's history (2026-10-27), and "remind me in 40 min" got "I'll check your anime" instead.
 FRESH = re.compile(r"\b(?:clear|clean(?: up)?|reset|wipe|forget)\s+(?:your|the|this|our)\s+(?:context|conversation|"
@@ -67,7 +77,8 @@ CLAIM = re.compile(
     r"[^.!?]{0,40}\bnow\b"
     # "I am fixing the calendar entry right now" / "It is set for fourteen hundred now", with nothing done (the
     # workshop call stayed at 11:00 through four such replies)
-    r"|I(?:'m| am)\s+(?:now\s+)?(?:fixing|updating|adding|changing|moving|setting|creating|correcting|adjusting)\b"
+    r"|I(?:'m| am)\s+(?:now\s+)?(?:fixing|updating|adding|changing|moving|setting|creating|correcting|adjusting|"
+    r"clearing|deleting|removing|cleaning|archiving|sending)\b"
     # "I am currently in the Discord voice channel" when it wasn't (2026-10-26: three replies, no discord_join_call)
     r"|I(?:'m| am)\s+(?:now\s+|currently\s+|already\s+|still\s+)?(?:in|connected to|on)\s+(?:the\s+|your\s+)?"
     r"(?:discord|voice (?:channel|call)|call)\b"
@@ -182,6 +193,9 @@ most once a day. Never tack one onto a factual answer.
 - `self_check`: "how's your status?", "is everything working?", "how many tokens are you using?": check yourself
   live (modules, senses, channels, voices, token budget) and answer from it, never from memory. For how you've
   been *doing* (mistakes, ignored initiatives), `own_record`.
+- A report, comparison or write-up they asked for: write it as your reply, Markdown with # headings. On Telegram it
+  arrives as a styled PDF by itself; don't put it in a workspace file unless they ask for a file. "Send it as a
+  PDF" about one you already wrote: `send_pdf` (no text needed).
 - `ask_claude`: a much stronger model (the user's Claude subscription) for what's beyond you; it always asks them
   first. It takes minutes: from a voice conversation, `delegate` the task and say you'll report back.
 - `build_capability`: when they need something none of your tools can do (and it isn't a one-off answer), offer
@@ -278,6 +292,7 @@ class Agent:
         self._prefill_task: asyncio.Task | None = None
         self._compacting: set[str] = set()
         self._warm_task: asyncio.Task | None = None
+        self.discord_away = False  # set from their own words (AWAY_ON), so "I'm back" means something
         self.stopped_at = 0.0  # perf_counter of the last Stop: runs started before it end at their next streamed piece
         self.hub = None  # McpHub, set by ah-core once its servers are connected
         if not self.db.execute("SELECT 1 FROM messages_fts LIMIT 1").fetchone():  # first run: index the past too
@@ -324,10 +339,12 @@ class Agent:
             # Not on Discord: others read the replies, and a guest could ask a fetch tool to send it anywhere.
             mem = "" if channel in UNTRUSTED_CHANNELS else memory.snapshot()
             lessons = DATA / "harness" / "LESSONS.md"  # HAR-04: for background work, not the fast voice prompt
-            blocks = [fill(self.persona.soul),                                  # [1] persona
+            # The language rule leads: after ~3k tokens of persona it was weighed less, and Portuguese got
+            # Portuguese back (2026-10-27, "always answer me in English").
+            blocks = [self._language_rule(),                                     # [0] system language
+                      fill(LANG_SECTION.sub("", self.persona.soul)),             # [1] persona, minus its language
                       # [2] tool schemas travel in the request's `tools` field (request())
                       fill(rules_text),                                          # [3] channel rules
-                      self._language_rule(),                                     # [3] system language
                       # Without it she scheduled "tonight" in 2025. Date only: a clock here would change the
                       # cached prefix every minute; tools take "HH:MM" and "in N minutes" for times.
                       f"Today is {today}.",
@@ -345,8 +362,10 @@ class Agent:
     def _language_rule(self) -> str:
         """Every output is in `general.reply_language` (English for now): the voices speak only that language.
         Settings → Language is only what the user speaks."""
-        name = {"en": "English", "pt": "Brazilian Portuguese"}.get(self.cfg.general.reply_language[:2], self.cfg.general.reply_language)
-        return f"Always write and speak in {name}, whatever language {self.cfg.general.user_name or 'the user'} uses."
+        name = self._reply_language_name()
+        user = self.cfg.general.user_name or "the user"
+        return (f"LANGUAGE: you only ever answer in {name}, no matter which language {user} speaks or writes to you. "
+                f"When they use Portuguese or any other language, you understand it and reply in {name}.")
 
     def _history(self, key: str) -> tuple[str, list[tuple[int, str, str]]]:
         """Block [6] (the latest summary) and the messages after it."""
@@ -377,6 +396,10 @@ class Agent:
                                                                                a.text_history_tokens)
         if sum(len(c or "") for _, _, c in rows) / 4 > budget:
             self._compact_later(key, summary, rows)
+        # The rule leads the system prompt, but a message in Portuguese still got Portuguese back, even on a clean
+        # conversation: models follow the language of the last message. A reminder right before it is what they
+        # weigh most, and it sits in the part that changes every turn anyway (no cache cost).
+        user_text = f"(Reply in {self._reply_language_name()}.)\n{user_text}"
         # What is going on right now (agent/context.py): with the newest message, so the cached prefix above stays
         # the same; never where others read the replies (it carries the user's location).
         if self.context and channel not in UNTRUSTED_CHANNELS:
@@ -385,6 +408,10 @@ class Agent:
             except Exception as e:
                 logger.debug("now block: {}", e)
         return [{"role": "system", "content": system}, *history, {"role": "user", "content": user_text}]
+
+    def _reply_language_name(self) -> str:
+        lang = self.cfg.general.reply_language
+        return {"en": "English", "pt": "Brazilian Portuguese"}.get(lang[:2], lang)
 
     def _compact_later(self, key: str, summary: str, rows: list) -> None:
         keep = max(0, self.cfg.agent.keep_recent)  # AG-12: the last few stay word for word; 0 keeps only the summary
@@ -572,6 +599,13 @@ class Agent:
             if channel not in UNTRUSTED_CHANNELS and FRESH.search(user_text):
                 self.new_session(session_id)  # the turn goes on with nothing old to latch onto
                 logger.info("run {}: they asked for a fresh start; history cleared", run_id[:6])
+            disc = getattr(self.tools.get("discord_away"), "fn", None)
+            if channel in ("voice", "text", "telegram") and disc and (
+                    (on := bool(AWAY_ON.search(user_text))) or (AWAY_OFF.search(user_text) and self.discord_away)):
+                self.discord_away = on  # "I'm back from lunch" only switches it off when it was on
+                ok, out = await self._call("discord_away", {"away": on})
+                user_text += f"\n(Already done for them, by discord_away: {out} Confirm it; don't say you can't.)"
+                logger.info("run {}: Discord away mode {} from their words", run_id[:6], "on" if on else "off")
             self._ensure_session(key, channel)
             flow.emit(f"ch:{channel}", "agent", f"turn ({len(user_text)} chars)")
             if self.context and channel not in UNTRUSTED_CHANNELS:
@@ -590,38 +624,46 @@ class Agent:
                     logger.debug("run {}: request after {:.0f} ms", run_id[:6], (t_req - t0) * 1000)
                     body = self.request(session_id, channel, user_text, messages, think, cap=cap_boost)
                     usage["model"] = body["model"]
-                    async for ev in self.llm.stream_chat(body, read_timeout=15 if channel in SPOKEN_CHANNELS else 60,
-                                                         source=channel):
-                        if self.stopped_at > t0 and channel != "background":  # Stop: leaving the stream closes the
-                            flags.add("stopped")  # request, so the server stops generating too
-                            break
-                        for choice in ev.get("choices", []):
-                            if choice.get("finish_reason") == "length":  # hit max_tokens: cut short, not stuck
-                                flags.add("truncated")
-                                cut = True
-                            d = choice.get("delta", {})
-                            hidden += len(d.get("reasoning_content") or "")
-                            if d.get("reasoning_content"):  # never in a reply (CHK-06); shown in the console's trace
-                                yield AgentEvent("thinking", d["reasoning_content"])
-                            if d.get("content") and not step_text:
-                                logger.debug("run {}: first token {:.0f} ms after the request", run_id[:6],
-                                             (time.perf_counter() - t_req) * 1000)
-                            if d.get("content"):  # reasoning_content is dropped (CHK-06)
-                                step_text.append(d["content"])
-                                yield AgentEvent("text_delta", d["content"])
-                            for tc in d.get("tool_calls") or []:  # AG-06: from the template, never free text
-                                c = calls.setdefault(tc.get("index", 0), {"id": "", "name": "", "args": ""})
-                                c["id"] = tc.get("id") or c["id"]
-                                fn = tc.get("function") or {}
-                                c["name"] += fn.get("name") or ""
-                                c["args"] += fn.get("arguments") or ""
-                        if ev.get("timings"):
-                            step_u = {"prompt_tokens": ev["timings"].get("prompt_n"),
-                                      "cached_tokens": ev["timings"].get("cache_n"),
-                                      "output_tokens": ev["timings"].get("predicted_n")}
-                        elif ev.get("usage"):  # LM Studio / OpenAI style (stream_options.include_usage)
-                            step_u = {"prompt_tokens": ev["usage"].get("prompt_tokens"),
-                                      "output_tokens": ev["usage"].get("completion_tokens")}
+                    try:
+                        async for ev in self.llm.stream_chat(body, read_timeout=15 if channel in SPOKEN_CHANNELS else 60,
+                                                             source=channel):
+                            if self.stopped_at > t0 and channel != "background":  # Stop: leaving the stream closes the
+                                flags.add("stopped")  # request, so the server stops generating too
+                                break
+                            for choice in ev.get("choices", []):
+                                if choice.get("finish_reason") == "length":  # hit max_tokens: cut short, not stuck
+                                    flags.add("truncated")
+                                    cut = True
+                                d = choice.get("delta", {})
+                                hidden += len(d.get("reasoning_content") or "")
+                                if d.get("reasoning_content"):  # never in a reply (CHK-06); shown in the console's trace
+                                    yield AgentEvent("thinking", d["reasoning_content"])
+                                if d.get("content") and not step_text:
+                                    logger.debug("run {}: first token {:.0f} ms after the request", run_id[:6],
+                                                 (time.perf_counter() - t_req) * 1000)
+                                if d.get("content"):  # reasoning_content is dropped (CHK-06)
+                                    step_text.append(d["content"])
+                                    yield AgentEvent("text_delta", d["content"])
+                                for tc in d.get("tool_calls") or []:  # AG-06: from the template, never free text
+                                    c = calls.setdefault(tc.get("index", 0), {"id": "", "name": "", "args": ""})
+                                    c["id"] = tc.get("id") or c["id"]
+                                    fn = tc.get("function") or {}
+                                    c["name"] += fn.get("name") or ""
+                                    c["args"] += fn.get("arguments") or ""
+                            if ev.get("timings"):
+                                step_u = {"prompt_tokens": ev["timings"].get("prompt_n"),
+                                          "cached_tokens": ev["timings"].get("cache_n"),
+                                          "output_tokens": ev["timings"].get("predicted_n")}
+                            elif ev.get("usage"):  # LM Studio / OpenAI style (stream_options.include_usage)
+                                step_u = {"prompt_tokens": ev["usage"].get("prompt_tokens"),
+                                          "output_tokens": ev["usage"].get("completion_tokens")}
+                    except RuntimeError as e:  # the server couldn't parse a tool call it cut off itself (2026-10-27)
+                        if "parse tool call" not in str(e) or cap_boost:
+                            raise
+                        cap_boost = max(1024, 2 * body_cap(self.cfg, channel))
+                        flags.add("truncated")
+                        logger.info("run {}: a tool call came out cut and unparsable; retrying with room", run_id[:6])
+                        continue
                     # Every request is paid for: a run with tools sends the whole prompt again each step (only the
                     # last step's counts were kept, so a 3-step run looked like a third of its cost).
                     for k, v in step_u.items():
@@ -654,8 +696,9 @@ class Agent:
                             logger.info("run {}: all reasoning, no answer; retrying without thinking", run_id[:6])
                             continue
                         if calls and not cap_boost:  # a tool call cut mid-arguments: the voice cap (a short spoken
-                            # reply) truncated send_to_me's message, "Unterminated string", and nothing was sent
-                            cap_boost = 1024
+                            # reply) truncated send_to_me's message, "Unterminated string", and nothing was sent.
+                            # Double the channel's cap: a fixed 1024 was less than text's 2048 and changed nothing.
+                            cap_boost = max(1024, 2 * body_cap(self.cfg, channel))
                             del reply[len(reply) - len(step_text):]
                             logger.info("run {}: tool call cut by the output cap; retrying it with room", run_id[:6])
                             continue
@@ -892,7 +935,8 @@ class Agent:
     async def complete(self, prompt: str, max_tokens: int = 400, source: str = "upkeep") -> str:
         """A one-off background-slot completion outside any session (summaries, compaction, reflection, tuning)."""
         body = {"model": self.model, "max_tokens": max_tokens,
-                "messages": [{"role": "user", "content": prompt}]}
+                "messages": [{"role": "system", "content": self._language_rule()},  # every model call, this one too
+                             {"role": "user", "content": prompt}]}
         if self.cfg.llm.backend == "lmstudio":
             body["reasoning_effort"] = "none"
         else:

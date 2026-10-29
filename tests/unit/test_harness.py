@@ -14,7 +14,7 @@ LONG = " ".join(["word"] * 80) + "."
 class FakeLLM:
     """Plays proposer, judge, reflector and the replying model, by what the prompt asks."""
     async def stream_chat(self, body, read_timeout=None, source=None):
-        system = body["messages"][0]["content"]
+        system = "\n".join(m["content"] for m in body["messages"])  # every call now leads with the language rule
         if "You improve the rules" in system:
             out = json.dumps({"add": [RULE], "remove": [], "why": "replies ran long"})
         elif "Two candidate replies" in system:

@@ -34,6 +34,50 @@ def test_report_links_survive_every_way_models_write_them():
     assert 'href="https://s.com/x_y_z"' in h and "<li class=sub>" in h and "&lt;" not in h
 
 
+def test_a_report_reply_on_telegram_goes_as_a_pdf_and_a_short_one_as_text(monkeypatch, tmp_path):
+    import asyncio
+    import types
+
+    from ah.agent import report
+    pdf = tmp_path / "r.pdf"
+    pdf.write_bytes(b"%PDF" + b"x" * 2000)
+
+    async def render(md, persona, color):
+        return pdf
+    monkeypatch.setattr(report, "render", render)
+    sent = []
+
+    async def send_report(summary, p, text, voice):
+        sent.append((summary, p, voice))
+    core = types.SimpleNamespace(agent=types.SimpleNamespace(persona=types.SimpleNamespace(name="2B", color="#ccc")))
+    assert asyncio.run(report.as_pdf(core, "# Hosting comparison\n\n## Hetzner\nCheap.", send_report))
+    assert sent == [("Hosting comparison", pdf, False)]
+    assert not asyncio.run(report.as_pdf(core, "Your reminder is set for 12:43.", send_report)) and len(sent) == 1
+
+
+def test_send_pdf_uses_the_report_already_written(monkeypatch):
+    import asyncio
+    import sqlite3
+    import types
+
+    from ah.agent import report
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE messages(id INTEGER PRIMARY KEY, role TEXT, content TEXT)")
+    rep = "# Hostinger vs Hetzner\n\n## Price\n" + "Hetzner is cheaper for the same RAM. " * 20
+    db.executemany("INSERT INTO messages(role, content) VALUES (?, ?)",
+                   [("assistant", rep), ("user", "Return this as pdf"), ("assistant", "Sure, one moment." + " ok" * 120)])
+    got = []
+
+    async def as_pdf(core, text, send):
+        got.append(text)
+        return True
+    monkeypatch.setattr(report, "as_pdf", as_pdf)
+    ub = types.SimpleNamespace(ready=lambda: True, owner=1, send_report=lambda *a, **k: None)
+    core = types.SimpleNamespace(agent=types.SimpleNamespace(db=db), userbot=ub, telegram=None)
+    ok, out = asyncio.run(report.tools(core)[0].fn())
+    assert ok and got == [rep] and "Hostinger vs Hetzner" in out
+
+
 def test_report_goes_to_telegram_with_a_voice_note_when_away(monkeypatch):
     from ah.agent import desk
     sent, told = [], []

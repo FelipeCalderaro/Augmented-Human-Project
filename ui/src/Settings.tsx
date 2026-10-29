@@ -10,6 +10,7 @@ import PersonaTab from "./Persona";
 import Flow from "./Flow";
 import Board from "./Board";
 import Budget from "./Budget";
+import Brain from "./Brain";
 import { openConsole } from "./Console";
 
 /** The active persona's name: the system is generic, the persona is who it talks as. */
@@ -20,7 +21,6 @@ const TABS: Tab[] = [
   { id: "Chat", group: "Talk", title: "Chat", lede: "Type to {name}. Same persona and memory as voice, its own session." },
   { id: "Persona", group: "Talk", title: "Persona", lede: "Who the system is: character, voice and color. Switch any time; each persona keeps its own conversations." },
   { id: "Companion", group: "Talk", sections: ["general", "companion", "autonomy", "senses"], title: "Companion", lede: "How {name} greets you and when it starts a conversation on its own." },
-  { id: "Awareness", group: "Talk", title: "Awareness", lede: "What {name} noticed in the last 24 hours, what it did about it, and why it isn't predicting or acting on its own yet." },
   { id: "Behaviour", group: "Voice", sections: ["addressing", "speaker", "turn", "speculation", "asr"], title: "Listening", lede: "When {name} listens, whose voice counts, and how fast the reply starts." },
   { id: "Voices", group: "Voice", sections: ["tts"], title: "Speech", lede: "Text-to-speech engines. Which voice they speak in belongs to the persona." },
   { id: "Audio", group: "Voice", sections: ["audio", "bargein", "vad"], title: "Audio", lede: "Your voiceprint, echo, and interrupting." },
@@ -29,6 +29,7 @@ const TABS: Tab[] = [
   { id: "Tools", group: "Brain", title: "Tools", lede: "Everything {name} can do: its own tools, and those of the MCP servers in config\\mcp.json. It calls them when a request needs them; outbound and destructive ones ask first." },
   { id: "Board", group: "Brain", title: "Board", lede: "What {name} and you are working on, per project: the same cards {name} plans, moves and completes. Drag a card or use its buttons; approvals waiting on you are at the top of Waiting." },
   { id: "Budget", group: "Brain", title: "Budget", lede: "The tokens {name} spends: per day and hour, where they go, the heaviest runs, speed and GPU time, and what the same traffic would cost on paid Claude models." },
+  { id: "Brain", group: "Brain", title: "Brain", lede: "Everything behind the scenes, live: what's arriving, what {name} decided and why, what it's holding back or waiting on, what it has learned of your habits, and what it remembers." },
   { id: "Flow", group: "Brain", title: "Flow", lede: "{name}'s parts at work, live: senses, decisions, tools and messages moving between them. A quiet node is idle; a red one just failed." },
   { id: "Schedule", group: "Brain", title: "Schedule", lede: "Everything {name} does at a set time: your reminders and calls, and its own daily rhythm. Create, change, switch off or delete them here." },
   { id: "Tuning", group: "Brain", sections: ["harness"], title: "Self-tuning", lede: "Each night {name} replays the replies that missed, tests better rules for them, and proposes the winners. Nothing changes until you accept." },
@@ -48,7 +49,7 @@ export function applyTheme(theme?: string) {
 }
 
 export default function Settings() {
-  const [tab, setTab] = useState(() => { try { return localStorage.getItem("settings.tab") ?? "Chat"; } catch { return "Chat"; } });
+  const [saved, setTab] = useState(() => { try { return localStorage.getItem("settings.tab") ?? "Chat"; } catch { return "Chat"; } });
   const [query, setQuery] = useState("");
   const [health, setHealth] = useState<any>(null);
   const poll = () => api("/health").then(setHealth, () => setHealth(null));
@@ -64,8 +65,10 @@ export default function Settings() {
   };
   // On a narrow window the tabs are a scrolling strip: keep the current one in sight. (Braces: WebView2's
   // scrollIntoView returns a Promise, and an effect must not return it.)
+  const current = TABS.find((t) => t.id === saved) ?? TABS[0];
+  // Render from the tab that exists: a saved "Awareness" (renamed Brain) matched no view and crashed the page.
+  const tab = current.id;
   useEffect(() => { document.querySelector(".navitem--on")?.scrollIntoView({ block: "nearest", inline: "nearest" }); }, [tab]);
-  const current = TABS.find((t) => t.id === tab) ?? TABS[0];
   const name = health?.persona?.name ?? "the persona";
   const q = query.trim();
 
@@ -111,7 +114,7 @@ export default function Settings() {
           </header>
           {tab === "Persona" ? <PersonaTab onChanged={poll} /> : tab === "Models" ? <Models /> : tab === "Chat" ? <Chat />
             : tab === "Tools" ? <Tools /> : tab === "Hotkeys" ? <Hotkeys />
-            : tab === "Speak" ? <Speak /> : tab === "Logs" ? <Logs /> : tab === "Awareness" ? <Awareness health={health} /> : tab === "Schedule" ? <Schedule /> : tab === "Flow" ? <Flow /> : tab === "Board" ? <Board name={name} /> : tab === "Budget" ? <Budget name={name} />
+            : tab === "Speak" ? <Speak /> : tab === "Logs" ? <Logs /> : tab === "Brain" ? <Brain name={name} /> : tab === "Schedule" ? <Schedule /> : tab === "Flow" ? <Flow /> : tab === "Board" ? <Board name={name} /> : tab === "Budget" ? <Budget name={name} />
             : tab === "Integrations" ? <><Connections health={health} onChanged={poll} />
               <h2 className="group-h iw-eyebrow">Options</h2><SectionEditor key={tab} sections={current.sections!} /></>
             : tab === "Audio" ? <><VoiceChecks /><SectionEditor key={tab} sections={current.sections!} /></>
@@ -803,92 +806,6 @@ function PluggyItems({ say, onChanged, publicUrl }: { say: Say; onChanged: () =>
         onKeyDown={(e) => { if (e.key !== "Enter") return; const v = e.currentTarget.value.trim(); if (!v) return; e.currentTarget.value = ""; add(v); }} />
     </details>
   </>);
-}
-
-// --- Awareness: what it noticed in 24 h, what initiative did about it, and why ----------------------------
-
-const KIND_NAMES: Record<string, string> = { pc: "At the PC", app: "App", game: "Game", place: "Phone place",
-  activity: "Moving", media: "Music", call: "Discord call", sleep: "Sleep" };
-const ABSENT = new Set(["none", "unknown", "away", "still"]);  // drawn as gaps: nothing going on
-
-function Awareness({ health }: { health: any }) {
-  const [a, setA] = useState<any>(null);
-  const [err, setErr] = useState("");
-  useEffect(() => {
-    const load = () => api("/api/awareness").then((d) => { setA(d); setErr(""); }, (e) => setErr(e.message));
-    load();
-    const t = setInterval(load, 30000);
-    return () => clearInterval(t);
-  }, []);
-  if (err) return <p className="msg"><Tag tone="err" /> {err}</p>;
-  if (!a) return <p className="msg"><Tag tone="run" /> Loading</p>;
-
-  const start = a.now - 86400, pct = (ts: number) => `${Math.max(0, (ts - start) / 864)}%`;
-  const kinds = [...new Set<string>(a.timeline.map((e: any) => e.kind))];
-  const lanes = kinds.map((k) => {
-    const ev = a.timeline.filter((e: any) => e.kind === k);
-    const values = [...new Set<string>(ev.map((e: any) => e.value).filter((v: string) => !ABSENT.has(v)))];
-    return { k, segs: ev.map((e: any, i: number) => ({ ...e, end: ev[i + 1]?.ts ?? a.now, style: values.indexOf(e.value) % 4 })) };
-  });
-  const told = a.told ?? {}, rounds = a.rounds ?? {};
-  const checks = Object.values(rounds).reduce((s: number, n: any) => s + n, 0) as number;
-  const hhmm = (ts: number) => new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-  const senses = health?.senses ?? {};
-
-  return (
-    <div className="stack">
-      <Panel title="Why it isn't predicting or acting yet" index="§aw.1">
-        <ul className="why">{a.why.map((w: any, i: number) => (
-          <li key={i} className="why__item"><Tag tone={w.tone} />
-            <span>{w.text}</span>
-            <span className={`why__kind ${w.expected ? "" : "why__kind--fix"}`}>{w.expected ? "expected" : "was a problem"}</span>
-          </li>))}
-        </ul>
-      </Panel>
-
-      <div className="tiles">
-        {[["Events, 24 h", Object.values(a.counts).reduce((s: number, n: any) => s + n, 0)],
-          ["Checks since start", checks], ["Spoke up", (told.answered ?? 0) + (told.ignored ?? 0) + (told.waiting ?? 0)],
-          ["You answered", told.answered ?? 0], ["Trusted actions", a.trusted], ["Acted alone", a.acted]].map(([label, n]) => (
-          <div key={label as string} className="tile"><span className="tile__n">{n as number}</span><span className="iw-eyebrow">{label}</span></div>))}
-      </div>
-
-      <Panel title="The last 24 hours" index="§aw.2" meta={a.since ? `log started ${new Date(a.since * 1000).toLocaleString()}` : "no events yet"}>
-        {lanes.length ? <div className="tl" role="img" aria-label={`Activity over the last 24 hours: ${lanes.map((l) => KIND_NAMES[l.k] ?? l.k).join(", ")}`}>
-          {lanes.map(({ k, segs }) => (
-            <div key={k} className="tl__lane">
-              <span className="tl__name">{KIND_NAMES[k] ?? k}</span>
-              <div className="tl__track">{segs.filter((s: any) => !ABSENT.has(s.value)).map((s: any, i: number) => (
-                <span key={i} className={`tl__seg tl__seg--${s.style}`} style={{ left: pct(s.ts), width: `calc(${pct(s.end)} - ${pct(s.ts)})` }}
-                  title={`${s.value} · ${hhmm(Math.max(s.ts, start))}–${hhmm(s.end)}`}>{s.value}</span>))}
-              </div>
-            </div>))}
-          <div className="tl__lane tl__axis"><span />
-            <div className="tl__track">{[0, 6, 12, 18, 24].map((h) => (
-              <span key={h} className="tl__tick" style={{ left: `${h / 24 * 100}%` }}>{h === 24 ? "now" : `${24 - h} h ago`}</span>))}</div>
-          </div>
-        </div> : <p className="iw-body-sm">Nothing logged yet.</p>}
-        <p className="hint-line iw-body-sm">Each lane changes only when the signal changes. Gaps are "nothing going on" (no game, phone not moving, away).
-          Hover a block for its times.</p>
-      </Panel>
-
-      <div className="grid2">
-        <Panel title="What it notices" index="§aw.3">
-          <div className="rows">
-            <div className="row row--kv"><span className="iw-eyebrow row__k">input</span>
-              <span><Tag tone={a.input.hooks ? "ok" : "warn"} /> {a.input.hooks ? `keyboard and mouse, idle ${a.input.idle_s} s` : "Windows idle timer (other devices count as activity)"}</span></div>
-            {Object.entries(senses).map(([n, s]: [string, any]) => (
-              <div key={n} className="row row--kv"><span className="iw-eyebrow row__k">{n}</span>
-                <span><Tag tone={s.ok ? "ok" : "err"} /> {s.said} · {ago(s.at)}</span></div>))}
-          </div>
-        </Panel>
-        <Panel title="What usually happens next" index="§aw.4">
-          {a.predictions.length ? <ul className="why">{a.predictions.map((p: string) => <li key={p} className="why__item"><span>{p}</span></li>)}</ul>
-            : <p className="iw-body-sm">No habits yet: they need the same thing at the same hour on at least 3 days.</p>}
-        </Panel>
-      </div>
-    </div>
-  );
 }
 
 // --- Schedule: the scheduled jobs (yours and the agent's), created, edited, switched off, deleted ------------

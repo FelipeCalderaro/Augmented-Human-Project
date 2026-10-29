@@ -44,7 +44,7 @@ class Core:
         self.tuning: asyncio.Task | None = None  # a nightly tune started from Settings (6.23)
         self.last_opener = time.monotonic()  # companion: no opener in the first min_gap after start
         self.llm_status = "starting"
-        from ah.agent import animate, desk, doctor, harness, phone, steam, tidy
+        from ah.agent import animate, desk, doctor, harness, phone, report, steam, tidy
         from ah.agent.calendar import Calendar
         from ah.agent.jobs import Jobs
 
@@ -54,7 +54,7 @@ class Core:
         self.board = Board(self)
         self.calendar = Calendar(self)
         self.agent.register(*desk.tools(self), *self.jobs.tools(), *self.board.tools(), *phone.tools(self), *steam.tools(self), *doctor.tools(self),
-                            *harness.tools(self), *animate.tools(self), *tidy.tools(self))
+                            *harness.tools(self), *animate.tools(self), *tidy.tools(self), *report.tools(self))
         if cfg.claude.enabled:
             from ah.agent import capabilities, claude_code
 
@@ -368,7 +368,7 @@ async def amain(args) -> None:
         core.discord = DiscordBot(core, token)
         for name, (schema, fn) in core.discord.tools().items():  # desk channels: "join me on Discord"
             core.agent.register(Tool(name, schema["function"]["description"], fn, risk="write"))
-        core.agent.register(core.discord.inbox_tool(), core.discord.message_tool())
+        core.agent.register(core.discord.inbox_tool(), core.discord.message_tool(), core.discord.away_tool())
         asyncio.create_task(core.discord.run(), name="discord")  # a failed login is a status, not a crash
     if token:
         from ah.channels.presence import Presence, app_id

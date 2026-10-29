@@ -390,6 +390,30 @@ LEAVE = re.compile(r"\b(?:leave|exit|quit|disconnect|drop|get out of|hang up)\b[
                    r"|\b(?:sai(?:a|r)?|desconecta|deixa|larga)\b[^.?!]{0,20}\b(?:call|canal|chamada|discord|voz)\b"
                    r"|\bpode (?:sair|ir)\b", re.I)
 LEAVE_LINES = {"en": "Leaving the call. See you later."}
+# Away mode, switched by the owner in the call (understood here, like LEAVE) or with the discord_away tool.
+from ah.agent.core import AWAY_OFF, AWAY_ON  # noqa: E402  (shared: core switches it from the owner's other channels)
+
+NAME_WINDOW_S = 1.5  # someone not talking with her: only this much is recognised first, to hear her name
+AWAY_TELL_AGAIN_S = 120  # one person calling for the owner again and again: told once every 2 min
+
+
+def stop_playing(vc) -> None:
+    """Stop what she's saying, and only that. py-cord's VoiceClient.stop() also stops the audio reader: after the
+    first barge-in (2026-10-27, 16:47) the bot heard nothing more in the call, in any language. ponytail: the
+    player is a private attribute; check it on a py-cord upgrade (stop() without the reader would do)."""
+    player = getattr(vc, "_player", None)
+    if player is not None:
+        player.stop()  # its thread ends and resolves the play future itself
+
+
+def calls_for(text: str, names: set[str]) -> bool:
+    """Someone said the owner's name ("Felipe?", "cadê o prometeus") anywhere in what they said. Accents and case
+    don't matter; names under 3 letters are skipped (too many false hits)."""
+    import unicodedata
+
+    fold = lambda s: "".join(c for c in unicodedata.normalize("NFD", s.lower()) if unicodedata.category(c) != "Mn")  # noqa: E731
+    t = fold(text)
+    return any(re.search(rf"\b{re.escape(fold(n))}\b", t) for n in names if len(n.strip()) >= 3)
 
 
 # Second person or a question, English and Portuguese: what a reply to her sounds like.
@@ -550,6 +574,7 @@ class QueueSource(discord.AudioSource):
 
 
 class DiscordBot:
+    away = False  # away mode (set_away); a class default, so a bot built without __init__ (tests) has it
     def __init__(self, core: Core, token: str):
         self.core, self.token = core, token
 
@@ -571,6 +596,8 @@ class DiscordBot:
         # turn's monotonic end time, not the time ASR or TTS happened to finish.
         self.follow: tuple[int, float] = (0, 0.0)
         self._greeted: dict[int, float] = {}  # user id -> when she last said hello to them in a call
+        self.away = False  # the owner asked to be marked away: newcomers are told, callers' words are passed on
+        self._away_told: dict = {}  # user id -> when they were last told the owner is away
         self._spoke_at, self._turns_since_spoke = -1e9, 0  # when her last reply ended; human turns since
         self._barged = False  # set by barge-in (_turns) while she speaks; _speak stops and closes the reply
 
@@ -962,6 +989,78 @@ class DiscordBot:
                     "voice call they're in (joining it if needed), or as a direct message.", send, Msg,
                     risk="outbound", timeout_s=90, summary=lambda a: f"{'say' if a.get('how') == 'voice' else 'send'} to "
                     f"{a.get('to')} on Discord: \"{a.get('text')}\"")
+
+    # --- what's worth recognising in full -----------------------------------------------------------------
+    def whole_needed(self, uid, started_at: float | None) -> bool:
+        """Recognise all of it: the owner; anyone while the owner is away (their name can come anywhere); the
+        person she's in a follow-up with; anyone right after she spoke (an answer needs no name)."""
+        t = started_at if started_at is not None else time.monotonic()
+        last_uid, last_at = self.follow
+        return (str(uid) == str(self.cfg.owner_id) or self.away
+                or (uid == last_uid and t - last_at < float(self.cfg.followup_s))
+                or t - self._spoke_at < float(self.cfg.reply_window_s))
+
+    def names_her(self, text: str) -> bool:
+        """Her name, the way the gate below recognises it (anywhere as address, or a first word that sounds like it)."""
+        from ah.voice import addressing as addr
+
+        p = getattr(self.core.agent, "persona", None) or self.core.persona
+        name, aliases = p.name, getattr(p, "name_aliases", None) or []
+        return bool(addr.vocative(text, name, aliases) or addr.loose_address(text, name, aliases))
+
+    # --- away mode ------------------------------------------------------------------------------------
+    def owner_names(self) -> set[str]:
+        """What people call the owner: the name in Settings ("Felipe") and every Discord name they have here (handle,
+        global name, server nickname, and the handle as said out loud)."""
+        names = {self.core.cfg.general.user_name or ""}
+        oid = str(self.cfg.owner_id or "")
+        guild = self.vc.channel.guild if self.in_call() else None
+        m = guild.get_member(int(oid)) if guild and oid.isdigit() else None
+        if m:
+            names |= {m.name, getattr(m, "global_name", None) or "", m.display_name, spoken_name(m)}
+        return {n.strip() for n in names if n and n.strip()}
+
+    def set_away(self, on: bool) -> str:
+        self.away, self._away_told = on, {}
+        if agent := getattr(self.core, "agent", None):  # however it was switched, "I'm back" at the desk matches
+            agent.discord_away = on
+        logger.info("Discord: owner marked {}", "away" if on else "back")
+        user = self.core.cfg.general.user_name or "your user"
+        return (f"Marked {user} away: anyone who joins hears it, and if someone calls for them I'll say so and "
+                f"pass the message on." if on else f"{user} is marked back.")
+
+    async def tell_away(self, uid, who: str, said: str) -> bool:
+        """Someone in the call asked for the owner while they're away: say so (once per person per 2 min) and pass
+        their words on to the owner wherever they are."""
+        now = time.monotonic()
+        if now - self._away_told.get(uid, -1e9) < AWAY_TELL_AGAIN_S:
+            return False
+        self._away_told[uid] = now
+        user = self.core.cfg.general.user_name or "They"
+        logger.info("Discord: {} called for the owner while away; telling them and passing it on", who)
+        await self.say_in_call(f"{user} is away right now, {who}. I'll let them know you called.")
+        chan = self.vc.channel.name if self.in_call() else "Discord"
+        await self.core.notify(f"{who} called for you in the Discord call #{chan}: \"{said[:200]}\"", "normal")
+        return True
+
+    def away_tool(self):
+        """The discord_away tool (write, owner channels)."""
+        from pydantic import BaseModel, Field
+
+        from ah.agent.tools import Tool
+
+        class Away(BaseModel):
+            away: bool = Field(description="True: mark the user away in Discord calls; false: they're back")
+
+        async def discord_away(away: bool) -> tuple[bool, str]:
+            out = self.set_away(away)
+            if away and not self.in_call():
+                out += " (You're not in a call yet: join one with discord_join_call for it to matter.)"
+            return True, out
+
+        return Tool("discord_away", "Mark the user away (or back) in Discord voice calls: while away, you tell anyone "
+                    "who joins, and when someone calls for them by name you say they're away and pass the message on.",
+                    discord_away, Away, risk="write")
 
     def roster(self) -> list[str]:
         """Who is in the call with her, by spoken name (owner marked), bots left out."""
@@ -1372,7 +1471,9 @@ class DiscordBot:
         need = self.core.cfg.bargein.min_speech_ms / 1000
         allowed = {str(self.cfg.owner_id), str(self.follow[0])}
         with self.lock:
-            for uid, (user, _, start, last) in self.speech.items():
+            # An entry is [user, chunks, last packet, started at]. These two were read swapped, so "talking for
+            # long enough" was always negative and barge-in never fired in a call (2026-10-27).
+            for uid, (user, _, last, start) in self.speech.items():
                 if str(uid) in allowed and last - start >= need and now - last < 0.3:
                     return _user_name(user)
         return None
@@ -1384,7 +1485,7 @@ class DiscordBot:
             if vc.is_playing() and not self._barged and (who := self.barge_in_by(time.monotonic())):
                 logger.info("Discord barge-in: {} talked over the reply; stopped speaking", who)
                 self._barged = True  # _speak stops feeding audio and closes the reply
-                vc.stop()
+                stop_playing(vc)
 
             try:
                 gap = max(0.0, float(self.cfg.end_of_speech_ms) / 1000.0)
@@ -1569,7 +1670,20 @@ class DiscordBot:
                 len(audio_16k) / 16000,
             )
 
-            hyp = await asyncio.to_thread(self.core.voice.asr.transcribe, audio_16k, True)  # any language
+            # Others chatting among themselves were 88% of the speech recognised (2026-10-27), on the CPU, all call
+            # long. Someone not talking with her gets only the start recognised, where her name would be ("2B, …");
+            # the whole of it only if the name is there.
+            asr = self.core.voice.asr
+            head = audio_16k[: int(16000 * NAME_WINDOW_S)]
+            if self.whole_needed(uid, started_at) or len(head) == len(audio_16k):
+                hyp = await asyncio.to_thread(asr.transcribe, audio_16k, True)  # any language
+            else:
+                hyp = await asyncio.to_thread(asr.transcribe, head, True)
+                if not self.names_her(getattr(hyp, "text", "") or ""):
+                    logger.info("Discord speech not for her: user={} (no name in the first {:.1f} s of {:.1f} s)",
+                                _user_name(user), NAME_WINDOW_S, len(audio_16k) / 16000)
+                    return
+                hyp = await asyncio.to_thread(asr.transcribe, audio_16k, True)
 
             transcript = (getattr(hyp, "text", None) or "").strip()
             language = getattr(hyp, "language", None) or self.core.cfg.general.language
@@ -1586,6 +1700,19 @@ class DiscordBot:
                     "Discord speech ignored: ASR returned empty text for user={}",
                     _user_name(user),
                 )
+                return
+
+            # Away mode, in code like LEAVE: the owner switches it; anyone else saying the owner's name while away
+            # is told and their words passed on, addressed to the persona or not.
+            if str(uid) == str(self.cfg.owner_id):
+                if (on := bool(AWAY_ON.search(transcript))) or (self.away and AWAY_OFF.search(transcript)):
+                    self.set_away(on)
+                    me = self.core.cfg.general.user_name or "you"
+                    await self.say_in_call(f"Okay, {me}, I'll tell anyone who asks that you're away." if on
+                                           else f"Welcome back, {me}.")
+                    return
+            elif self.away and calls_for(transcript, self.owner_names()):
+                await self.tell_away(uid, spoken_name(user), transcript)
                 return
 
             persona = self.core.persona
@@ -1788,7 +1915,7 @@ class DiscordBot:
         Mute/deafen updates keep the same channel and don't count."""
         ch = self.vc.channel if self.in_call() else None
         return bool(ch and after.channel == ch and before.channel != ch and not member.bot
-                    and self.core.cfg.discord.greet_newcomers and self.greet_due(member.id))
+                    and (self.core.cfg.discord.greet_newcomers or self.away) and self.greet_due(member.id))
 
     def greet_due(self, uid: int, now: float | None = None) -> bool:
         now = now or time.monotonic()
@@ -1806,10 +1933,21 @@ class DiscordBot:
         if not (vc and vc.is_connected() and member in vc.channel.members):
             return
         cfg, who = self.core.cfg, spoken_name(member)
-        text = await make_greeting(
-            self.core.agent, cfg, cfg.discord.newcomer_greeting,
-            f"{who} just joined the Discord voice call #{vc.channel.name} you're in. Greet them by that name.",
-            ["Hi {who}.", "Hey {who}, welcome."], who=who, channel=vc.channel.name)
+        user = cfg.general.user_name or "your user"
+        if self.away:  # the owner asked to be marked away: everyone who joins hears it
+            self._away_told[member.id] = time.monotonic()
+            text = await make_greeting(
+                self.core.agent, cfg, "",
+                f"{who} just joined the Discord voice call #{vc.channel.name} you're in. Greet them by that name and "
+                f"tell them {user} is away right now; you'll pass on a message if they leave one. One or two sentences.",
+                [f"Hi {{who}}. {user} is away right now; I'll pass on a message."], who=who, channel=vc.channel.name)
+            if "away" not in text.lower():  # the model's greeting forgot the point of it
+                text = f"{text.rstrip()} {user} is away right now; I'll pass on a message."
+        else:
+            text = await make_greeting(
+                self.core.agent, cfg, cfg.discord.newcomer_greeting,
+                f"{who} just joined the Discord voice call #{vc.channel.name} you're in. Greet them by that name.",
+                ["Hi {who}.", "Hey {who}, welcome."], who=who, channel=vc.channel.name)
         logger.info("Discord: {} joined {}; greeting", who, vc.channel.name)
 
         async def one():

@@ -119,7 +119,9 @@ def test_dm_does_what_the_bot_does(tmp_path, monkeypatch):
                                      video_note=None, video=None, reply=reply, download_media=download)
 
     asyncio.run(ub._dm(dm(geo=types.SimpleNamespace(lat=-1.4, long=-48.5))))
-    assert places == [({"lat": -1.4, "lon": -48.5}, "telegram")] and out[-1][1].startswith("Got it: you're at work.")
+    # The agent hears where they are and answers (it used to be a fixed "Got it: you're at work.").
+    assert places == [({"lat": -1.4, "lon": -48.5}, "telegram")] and out[-1][1].startswith("re: (I just shared my location")
+    assert "at work" in out[-1][1]
     asyncio.run(ub._dm(dm(voice=object())))
     assert out[-2:] == [("reply", "re: what's next"), ("voice", "reply.ogg")]  # a voice note gets one back
     asyncio.run(ub.ask({"id": "a1", "summary": "Delete the event?"}))

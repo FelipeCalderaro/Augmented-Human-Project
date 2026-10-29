@@ -61,6 +61,7 @@ class Initiative:
         self.mentioned: set[str] = set()  # calendar ids, loops, workouts already brought up
         self.urgent = False  # set by triggers(): something can't wait (a calendar event within URGENT_MIN)
         self.rounds: list[tuple[float, str]] = []  # (when, how each round ended) for Settings → Awareness
+        self.held: list[tuple[float, str, list[str]]] = []  # (when, why, what): held back by the gate, for Brain
 
     def nudge(self, changed: list[tuple[str, str]]) -> None:
         """The context watcher logged changes: consider them now rather than at the next tick."""
@@ -74,6 +75,9 @@ class Initiative:
             except TimeoutError:
                 pass
             self.event.clear()
+            if getattr(self.core, "llm_status", "loaded") != "loaded":  # loading or switching: "model is not loaded"
+                self.rounds.append((time.time(), "model loading"))  # the changes wait for the next round
+                continue
             changed, self.pending = self.pending, []
             try:
                 self.rounds.append((time.time(), await self.consider(changed)))
@@ -324,6 +328,7 @@ class Initiative:
             # during the cooldown was marked handled and never acted on.
             self.mentioned -= getattr(self, "added", set())
             self.pending += changed
+            self.held = [*self.held[-29:], (now, why, [t for _, t in found])]
             logger.debug("initiative: {} ({})", why, "; ".join(t for _, t in found))
             flow.emit("initiative", "gate", f"held back ({why}): {kinds_seen}")  # by design, not a failure
             return why
@@ -354,6 +359,15 @@ class Initiative:
             return "daily max (work)"
         if task:
             said = "DO: " + task  # the prefix SPOKE looks for, however the model cased it
+        elif said:
+            from ah.agent.core import CLAIM, STARTED
+
+            if CLAIM.search(said) or STARTED.search(said):
+                # SAY is words only, no tools: "I have deleted the newsletters from your inbox" and "I am clearing
+                # temporary cache" were sent as true with nothing done (2026-10-27). Acting goes through DO:.
+                logger.warning("initiative: dropped a SAY that claims an action it can't take: {}", said[:200])
+                flow.emit("initiative", "gate", "dropped: claimed an action", ok=False)
+                said = ""
         core.agent.db.execute("INSERT INTO initiatives(ts, trigger, said, outcome) VALUES (?,?,?,?)",
                               (now, f"{kinds}: {happened}"[:300], said,
                                "delegated" if task else None if said else "none"))

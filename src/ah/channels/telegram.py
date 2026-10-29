@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
+import time
 
 import aiohttp
 from loguru import logger
@@ -62,6 +64,84 @@ async def ask_agent(core, text: str, approve, react=None) -> str:
                 return SORRY
     await mark(reaction("".join(out)))
     return TAG.sub("", "".join(out)).strip() or "…"
+
+
+LIVE: dict = {}  # the live share in progress: until, where it last reacted (lat, lon, place, at), busy
+
+
+def _km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    import math
+
+    p = math.pi / 180
+    a = (math.sin((lat2 - lat1) * p / 2) ** 2
+         + math.cos(lat1 * p) * math.cos(lat2 * p) * math.sin((lon2 - lon1) * p / 2) ** 2)
+    return 12742 * math.asin(math.sqrt(a))
+
+
+async def live_moved(core, approve, send, now: float | None = None) -> str:
+    """A live-location update. Arriving somewhere (the place changed) gets a reaction at once; moving on, past
+    phone.live_move_km and at most every phone.live_every_min (Settings), gets one only if the agent thinks it
+    matters (else it answers SKIP). Returns what was sent, "" for nothing."""
+    import time as _t
+
+    now = now or _t.time()
+    s = phone.load()
+    if not LIVE or LIVE.get("busy") or now > LIVE["until"] or s.get("lat") is None:
+        return ""
+    place, km = s.get("place", "away"), _km(LIVE["lat"], LIVE["lon"], s["lat"], s["lon"])
+    arrived = place != LIVE["place"] and place not in ("away", "unknown")
+    ph = core.cfg.phone
+    if not arrived and (km < ph.live_move_km or now - LIVE["at"] < ph.live_every_min * 60):
+        return ""
+    LIVE.update(lat=s["lat"], lon=s["lon"], place=place, at=now, busy=True)
+    try:
+        from ah.agent import senses
+
+        try:
+            where = await senses.address(s["lat"], s["lon"]) or f"{s['lat']}, {s['lon']}"
+        except Exception:
+            where = f"{s['lat']}, {s['lon']}"
+        left = max(0, round((LIVE["until"] - now) / 60))
+        what = f"I just got to {place} ({where})" if arrived else f"I've moved about {km:.1f} km since you last looked, now near {where}"
+        reply = await ask_agent(core, (
+            f"(Live location update, {left} min of sharing left: {what}. If it matters for what's coming up (an event "
+            f"and the time to get there, the weather here, something I should know nearby), tell me in one short line. "
+            f"If not, answer exactly: SKIP)"), approve)
+        if reply.strip().upper().rstrip(".") in ("SKIP", "…", ""):
+            return ""
+        await send(reply)
+        return reply
+    finally:
+        LIVE["busy"] = False
+
+
+async def location_turn(core, live_min: int, approve, react=None) -> str:
+    """The owner shared their location (live or once): the agent hears where they are and answers in context, rather
+    than "Got it: you're away." Live updates after this go into the phone state quietly; arriving somewhere or
+    leaving is then a place change the initiative loop can act on."""
+    from ah.agent import senses
+
+    s = phone.load()
+    lat, lon, where = s.get("lat"), s.get("lon"), ""
+    if lat is not None and lon is not None:
+        try:
+            where = await senses.address(lat, lon) or f"{lat}, {lon}"
+        except Exception:  # the address is a nicety; the coordinates still are where they are
+            where = f"{lat}, {lon}"
+    kind = f"my live location for the next {live_min} min" if live_min else "my location"
+    where = where or "no coordinates"
+    if live_min and lat is not None:  # its updates over the next minutes are followed by live_moved
+        import time as _t
+
+        LIVE.clear()
+        LIVE.update(until=_t.time() + live_min * 60, lat=lat, lon=lon, place=s.get("place", "away"), at=_t.time())
+        kind += " (I'll keep it on: you'll see where I go)"
+    hint = "" if core.cfg.phone.home else " (No home is set yet: if this looks like home, ask whether it is.)"
+    return await ask_agent(core, (
+        f"(I just shared {kind} with you on Telegram: {s.get('place', 'unknown')}, {where}."
+        f"{hint} React briefly and usefully to where I am: what it means for what's coming up (the next event and "
+        f"how long to get there, the weather here), or something worth knowing nearby. Don't just repeat the "
+        f"address back.)"), approve, react)
 
 
 class Telegram:
@@ -134,7 +214,9 @@ class Telegram:
             elif "message" in u:
                 await self._message(u["message"])
             elif "edited_message" in u and str(u["edited_message"].get("from", {}).get("id", "")) == self.owner:
-                self._location(u["edited_message"])  # live location moving: update quietly
+                if self._location(u["edited_message"]):  # live location moving: followed, said only when it matters
+                    send = lambda t: self.call("sendMessage", {"chat_id": self.owner, "text": t[:4096]})  # noqa: E731
+                    asyncio.create_task(live_moved(self.core, self.ask, send))
         except Exception:
             logger.exception("Telegram update {}", u.get("update_id"))
 
@@ -150,9 +232,9 @@ class Telegram:
             logger.warning("Telegram: ignored a message from {} (not the owner)", sender)
             return
         if self._location(m):
-            s = phone.load()
-            await self.call("sendMessage", {"chat_id": chat, "text": f"Got it: you're {s.get('place', 'away')}."
-                            + ("" if self.core.cfg.phone.home else " Say \"this is home\" if it is.")})
+            await self.call("sendChatAction", {"chat_id": chat, "action": "typing"})
+            live = int((m.get("location") or {}).get("live_period") or 0) // 60
+            await self.call("sendMessage", {"chat_id": chat, "text": (await location_turn(self.core, live, self.ask))[:4096]})
             return
         text, spoken = m.get("text") or m.get("caption") or "", False
         doc = m.get("document") or {}
@@ -175,6 +257,10 @@ class Telegram:
             await self.call("setMessageReaction", {"chat_id": chat, "message_id": m["message_id"],
                                                    "reaction": [{"type": "emoji", "emoji": emoji}]})
         reply = await ask_agent(self.core, text, self.ask, react)
+        from ah.agent import report
+
+        if await report.as_pdf(self.core, reply, self.send_report):
+            return
         await self.call("sendMessage", {"chat_id": chat, "text": reply[:4096]})
         if spoken and self.core.voice:  # TEL-03: a voice note gets one back
             await self._send_voice(chat, reply)
@@ -224,11 +310,17 @@ class Telegram:
             stamp = DATA / f"telegram_{field}"
             if stamp.exists() and stamp.read_text("utf-8") == value:
                 continue
+            wait = getattr(self, "_flood", {}).get(method, 0) - time.time()
+            if wait > 0:  # still in Telegram's wait: asking again only gets refused (it logged one per switch)
+                logger.debug("Telegram: bot {} change waits {:.0f} more min", field, wait / 60)
+                continue
             try:
                 await self.call(method, {field: value})
                 stamp.write_text(value, "utf-8")
                 logger.info("Telegram: bot {} is now {!r}", field, value)
-            except Exception as e:  # a flood wait: retried at the next switch
+            except Exception as e:  # a flood wait: retried at the first switch after it's over
+                if m := re.search(r"retry after (\d+)", str(e)):
+                    self._flood = {**getattr(self, "_flood", {}), method: time.time() + int(m[1])}
                 logger.warning("Telegram: bot {}: {}", field, e)
 
     # --- outbound -----------------------------------------------------------------------------------

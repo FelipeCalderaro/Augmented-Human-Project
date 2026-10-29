@@ -81,6 +81,52 @@ def test_stop_ends_a_run_mid_stream_and_background_waits_for_voice():
     assert asyncio.run(race()) == ["voice done", "background went"]
 
 
+def test_every_model_call_leads_with_the_reply_language():
+    """Portuguese got Portuguese back: the rule sat after the persona, and complete() had no system prompt at all."""
+    class Capture(Script):
+        async def stream_chat(self, body, read_timeout=None, source=None):
+            self.bodies.append(body)
+            yield {"choices": [{"delta": {"content": "ok"}}]}
+
+    a = agent_with(Capture())
+    a.cfg.general.reply_language, a.cfg.general.user_name = "en-US", "Felipe"
+    for ch in ("voice", "text", "telegram", "discord_voice", "background"):
+        assert a.system_prompt(ch).startswith("LANGUAGE: you only ever answer in English, no matter which language Felipe")
+    asyncio.run(a.complete("summarise this"))
+    asyncio.run(a.one_line("say hi"))
+    assert all(b["messages"][0]["content"].startswith("LANGUAGE:") for b in a.llm.bodies)
+    # and right before their message, where models weigh it most
+    assert a.messages("s", "text", "Oi, tudo bem?")[-1]["content"].endswith("(Reply in English.)\nOi, tudo bem?")
+    a.cfg.general.reply_language = "pt-BR"
+    a._system.clear()
+    assert "only ever answer in Brazilian Portuguese" in a.system_prompt("voice")
+    # A persona's own "## Language" section won over the rule (2B: "Reply in the language Felipe used").
+    a.persona.soul = ("You are T.\n\n## Language\nReply in the language {user_name} used.\n\n## Convictions\n"
+                      "Keep promises.\n")
+    a._system.clear()
+    p = a.system_prompt("text")
+    assert "Reply in the language" not in p and "Keep promises." in p and "You are T." in p
+
+
+def test_mark_me_away_is_done_in_code_not_left_to_the_model():
+    """16:22: "mark me as away" at the desk got "that requires administrative access" four times."""
+    class Away(BaseModel):
+        away: bool
+    calls = []
+
+    async def discord_away(away):
+        calls.append(away)
+        return f"marked {'away' if away else 'back'}."
+    a = agent_with(Script("Nice, how was it?", "You're marked away.", "Welcome back."),
+                   discord_away=Tool("discord_away", "x", discord_away, Away, risk="write"))
+    asyncio.run(collect(a.run("s", "I'm back from lunch", "voice")))
+    assert calls == []  # it wasn't on: nothing to switch off
+    asyncio.run(collect(a.run("s", "join Discord and mark me as a way", "voice")))  # the recognizer's "a way"
+    assert calls == [True] and "Already done for them" in a.llm.bodies[-1]["messages"][-1]["content"]
+    asyncio.run(collect(a.run("s", "ok I'm back", "telegram")))
+    assert calls == [True, False]
+
+
 def test_asking_for_a_fresh_start_clears_the_history_before_the_model_sees_it():
     from ah.agent.core import FRESH
     a = agent_with(Script("Old answer.", "Fresh."))
@@ -101,6 +147,22 @@ def test_clearing_survives_a_search_index_out_of_step():
     a.db.execute("INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', 1, 'something else')")
     a.new_session("s")  # must not raise
     assert a.db.execute("SELECT COUNT(*) FROM messages WHERE session_id='t:s'").fetchone()[0] == 0
+
+
+def test_an_unparsable_cut_tool_call_is_retried_with_room_not_a_failed_run():
+    """2026-10-27: a 5,000-character write_file argument, cut by the cap; llama-server answered 500 "Failed to parse
+    tool call arguments" and the whole run died."""
+    class Cut(Script):
+        async def stream_chat(self, body, read_timeout=None, source=None):
+            self.bodies.append(body)
+            if len(self.bodies) == 1:
+                raise RuntimeError('llama-server 500: {"error":{"message":"Failed to parse tool call arguments as JSON"}}')
+                yield  # an async generator
+            yield {"choices": [{"delta": {"content": "Here it is."}}]}
+
+    a = agent_with(Cut())
+    evs = asyncio.run(collect(a.run("s", "write the report", "telegram")))
+    assert evs[-1].type == "done" and a.llm.bodies[1]["max_tokens"] > a.llm.bodies[0]["max_tokens"]
 
 
 def test_failed_tools_and_no_words_still_tell_the_user():

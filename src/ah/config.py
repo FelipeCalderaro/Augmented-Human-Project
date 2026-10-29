@@ -75,7 +75,9 @@ class Turn(BaseModel):
 class Asr(BaseModel):
     engine: str = "nemotron35"
     model_dir: str = "asr\\nemotron-3.5-0.6b-int4"  # relative to models_root; onnx-community INT4 export, 560 ms chunks
-    threads: int = 2
+    # One: measured on this model, 2 threads were 11% faster (RTF 0.50 vs 0.56) for 2.4x the CPU (14.1 vs 5.9
+    # CPU-s), the second thread spinning between chunks. In long Discord calls that kept several cores busy.
+    threads: int = 1
 
 
 class Speaker(BaseModel):
@@ -293,6 +295,10 @@ class Phone(BaseModel):
     work: str = ""
     radius_m: int = 200  # a location this close to home/work counts as there
     stale_minutes: int = 180  # older reports count as "unknown"
+    # A live location shared on Telegram: arriving somewhere gets a reaction at once; moving on gets a one-line
+    # "does this matter?" check only past this distance, and at most this often (the agent may answer nothing).
+    live_move_km: float = 1.0
+    live_every_min: int = 10
 
 
 class Senses(BaseModel):

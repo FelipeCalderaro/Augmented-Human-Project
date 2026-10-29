@@ -74,6 +74,7 @@ class Delegate(BaseModel):
 
 # HAR-05: subagent roles, after Harness²'s subagents component: one focus each, stated up front.
 INITIATIVE = "(On your own initiative, because:"  # how initiative.py frames the work it starts by itself
+TELLS = {"notify", "send_to_me", "speak", "call_user"}  # tools that already reach the user
 ROLES = {
     "general": "",
     "researcher": "(Role: researcher. Find the answer with your read tools, check it against a second source when "
@@ -398,7 +399,7 @@ class Jobs:
             tid, task, deliver, *rest = await self.queue.get()
             channel = rest[0] if rest else "background"
             self.tasks.setdefault(tid, {"task": task, "state": "queued", "result": ""})["state"] = "running"
-            text, err, tools_ok = [], "", []
+            text, err, tools_ok, told = [], "", [], False
             try:
                 async with contextlib.aclosing(self.core.agent.run(f"task:{tid}", task, channel)) as events:
                     async for ev in events:
@@ -406,6 +407,7 @@ class Jobs:
                             text.append(ev.text)
                         elif ev.type == "tool_completed":
                             tools_ok.append(bool(ev.data.get("ok")))
+                            told = told or (bool(ev.data.get("ok")) and ev.data.get("tool") in TELLS)
                         elif ev.type == "approval_request":
                             asyncio.create_task(self.core.ask_approval(ev.data))
                         elif ev.type == "error":
@@ -439,6 +441,11 @@ class Jobs:
             elif deliver == "notify":
                 from ah.agent import desk, report
 
+                if told and not err and not report.is_report(result):
+                    # It already reached them itself (the reminder went out with notify); its closing words are a
+                    # status line, "Done. Reminder sent to your phone", not something to send as a second message.
+                    logger.info("task {}: already told them itself; not sending its status: {}", tid, result[:120])
+                    continue
                 if INITIATIVE in task:  # its own idea, not something they asked for
                     if err or (tools_ok and not any(tools_ok)):  # every attempt failed: nothing worth their time
                         logger.info("initiative work {} failed; not telling them: {}", tid, (err or result)[:160])
