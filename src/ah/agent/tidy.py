@@ -56,6 +56,8 @@ def _remove(f: str, gone: set[str]) -> None:
     if not bak.exists():
         bak.write_text(p.read_text("utf-8"), "utf-8")
     p.write_text("".join(ln for ln in p.read_text("utf-8").splitlines(True) if ln.rstrip("\n") not in gone), "utf-8")
+    for ln in gone:  # traceable, not rejected: a tidy-up drops duplicates and stale lines, not things the user denied
+        memory.log_change("tidy", f, "", ln)
 
 
 def parse(text: str) -> list[dict]:

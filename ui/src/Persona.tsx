@@ -2,10 +2,12 @@
 import { useEffect, useState } from "react";
 import { api, coreInfo } from "./api";
 import { Button, Field, Panel, Select, Table, Tag, type Tone } from "./ds";
+import Shard from "./Shard";
 
 type PersonaT = {
   id: string; name: string; description: string; voice: string; pocket_stock_voice: string;
   kokoro_voices: Record<string, string>; name_aliases: string[]; color: string; soul?: string; model?: string;
+  bond?: string;
 };
 type Voices = { dir: string; clips: { name: string; seconds: number; cloned: string[] }[]; stock: { pocket: string[]; kokoro: string[] } };
 type Msg = { tone: Tone; text: string } | null;
@@ -33,7 +35,7 @@ export default function PersonaTab({ onChanged }: { onChanged: () => void }) {
     setBusy("");
   };
 
-  if (!list) return <p className="iw-mono">{msg?.text ?? "loading_"}</p>;
+  if (!list) return msg ? <p className="iw-mono">{msg.text}</p> : <Shard compact label="Loading the personas" />;
   return (
     <div className="stack">
       {msg && <p className="msg"><Tag tone={msg.tone} /> {msg.text}</p>}
@@ -146,6 +148,10 @@ function Editor({ id, active, voices, busy, msg, onSave, onDelete, onUploaded, s
         <Field label="Name aliases" mono hint="How speech recognition mishears the name, comma separated."
           defaultValue={p.name_aliases.join(", ")}
           onBlur={(e) => set({ name_aliases: e.target.value.split(",").map((s) => s.trim()).filter(Boolean) })} />
+        <Select label="Relationship" value={p.bond ?? "friend"} onChange={(v) => set({ bond: v })}
+          options={[["assistant", "Assistant: helpful, in character, no closeness"], ["friend", "Friend: close, remembers your life, honest"],
+            ["partner", "Partner: affectionate and romantic, never clingy"]]}
+          hint="How close it is with you. It grows with the days you've talked; the wellbeing rules hold in every mode." />
         <Select label="Preferred model" value={p.model ?? ""} onChange={(v) => set({ model: v })}
           options={[["", "The desk model (Settings → Models)"], ...models]}
           hint="Swapped in while this persona is active at the desk; a game still gets the game model." />

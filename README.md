@@ -81,7 +81,9 @@ internet and takes a few minutes; output goes to `logs\setup.log`. Not in the in
   folder. For the GGUF models, Hugging Face access is covered in
   [Docs/deploy/model-access.md](Docs/deploy/model-access.md).
 - **LLM runtime**: use LM Studio (Settings → Models → Runtime), or run `deploy\fetch-runtime.ps1` there for llama.cpp.
-- **MCP tools**: copy `config\mcp.example.json` to `config\mcp.json`. The bundled `uvx` runs the `web` server.
+- **MCP tools**: on a fresh PC the installer copies `config\mcp.example.json` to `config\mcp.json`: web search, and
+  `files` (desktop-commander) limited to the workspace, Documents, Downloads and Desktop by `deploy\sandbox-files.ps1`.
+  Every command it runs asks you first, by voice or message, saying what it's for. The bundled `uvx` runs `web`.
 
 ## Personas
 

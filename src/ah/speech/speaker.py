@@ -83,7 +83,10 @@ class SpeakerCheck:
         if not self.enrolled or len(audio_16k) < SR // 4:
             return "uncertain", 0.0
         s = self.score(audio_16k)
-        return ("owner" if s >= self.threshold else "other" if s < self.threshold - OTHER_MARGIN else "uncertain"), s
+        v = "owner" if s >= self.threshold else "other" if s < self.threshold - OTHER_MARGIN else "uncertain"
+        from ah import flow
+        flow.model("speaker", v, score=s, threshold=self.threshold, other_below=self.threshold - OTHER_MARGIN)
+        return v, s
 
     def enroll(self, clips: list[np.ndarray]) -> dict:
         """SPK-01: mean embedding of the phrases and their spread, saved to data/voiceprint.npz."""

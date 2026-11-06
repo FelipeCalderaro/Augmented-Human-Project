@@ -8,11 +8,34 @@ from ah.agent import context, phone, senses, weather
 from ah.config import Config
 
 
-def test_new_episodes_between_polls():
-    before = [{"id": 1, "title": "Frieren", "next_ep": 12, "next_at": 0}, {"id": 2, "title": "X", "next_ep": 3}]
-    after = [{"id": 1, "title": "Frieren", "next_ep": 13, "next_at": 0}, {"id": 2, "title": "X", "next_ep": 3},
-             {"id": 3, "title": "New", "next_ep": 1}]
-    assert senses.new_episodes(before, after) == ["Frieren episode 12 is out"]
+def test_anime_counts_each_title_once_and_new_episodes_come_from_airing_notices(monkeypatch):
+    from ah.mcp_servers import anilist
+    blue2 = {"id": 2, "title": {"english": "Blue Box Season 2", "romaji": "Ao no Hako 2"},
+             "nextAiringEpisode": {"episode": 5, "timeUntilAiring": 3600}}
+    blue1 = {"id": 1, "title": {"english": "Blue Box", "romaji": "Ao no Hako"}, "nextAiringEpisode": None}
+    now = time.time()
+
+    async def ask(q, auth=False, **v):
+        if "notifications" in q:  # a finale counts too, and so does one that aired before a restart
+            return {"Page": {"notifications": [
+                {"createdAt": now - 3600, "episode": 4, "media": {"id": 2, "title": blue2["title"]}},
+                {"createdAt": now - 90000, "episode": 3, "media": {"id": 2, "title": blue2["title"]}}, {}]}}
+        main = {"entries": [{"status": "CURRENT", "progress": 3, "media": blue2}]}
+        custom = {"entries": [{"status": "CURRENT", "progress": 3, "media": blue2}]}  # a custom list repeats it
+        done = {"entries": [{"status": "COMPLETED", "progress": 12, "media": blue1}]}
+        return {"MediaListCollection": {"user": {"name": "me"}, "lists": [done, main, custom]}}
+
+    monkeypatch.setattr(anilist, "ask", ask)
+    monkeypatch.setattr(anilist, "viewer", lambda: asyncio.sleep(0, {"id": 7}))
+    w = asyncio.run(senses.watching())
+    assert [(s["title"], s["progress"], s["next_ep"]) for s in w] == [("Blue Box Season 2", 3, 5)]
+    assert [e for _, e in asyncio.run(senses.aired())] == ["Blue Box Season 2 episode 4 is out"]
+    core = types.SimpleNamespace(cfg=Config(), watching=w, new_episodes=asyncio.run(senses.aired()))
+    assert "Blue Box Season 2 episode 4 is out (they've seen 3)" in " ".join(context.senses_lines(core, {}, now))
+    # "update Blue Box" means the season they're on, not the global search's top hit
+    _, entries = asyncio.run(anilist.list_entries("ANIME", None))
+    assert len(entries) == 2 and anilist.on_list("blue box", entries)["id"] == 2
+    assert anilist.on_list("Blue Box Season 2", entries)["id"] == 2 and anilist.on_list("frieren", entries) is None
 
 
 def test_downloads_finished_but_not_partial(tmp_path, monkeypatch):
@@ -101,9 +124,9 @@ def test_discord_call_rings_then_speaks_when_they_join():
     assert b.calling == "" and "Calling them" in out  # unanswered: given up after wait_s
 
 
-def test_steam_watch_tells_when_a_friend_starts_a_game_and_learns_it(tmp_path, monkeypatch):
-    """"Tell me when Kairan joins a game": not on first sight (already playing), not for staying in it; their
-    play becomes a habit signal. And a Health Connect night lands in the log at its real times, once."""
+def test_steam_watch_tells_when_a_friend_starts_a_game(tmp_path, monkeypatch):
+    """"Tell me when Kairan joins a game": not on first sight (already playing), not for staying in it. And a Health
+    Connect night lands in the log at its real times, once."""
     import asyncio
     import sqlite3
     import types
@@ -132,6 +155,39 @@ def test_steam_watch_tells_when_a_friend_starts_a_game_and_learns_it(tmp_path, m
     assert told == ["Kairan just started playing Counter-Strike 2 on Steam."]
     assert context.say("friend:Kairan", "Dota 2") == "Kairan playing Dota 2"
     assert context.record_night(db, {"woke": "2026-10-26 07:30", "slept_h": 7.5})
+    assert not context.likely_next(db, {"friend:Kairan": "offline"}, 0)  # an alert, never a habit to predict
     assert not context.record_night(db, {"woke": "2026-10-26 07:30", "slept_h": 7.5})  # once
     rows = db.execute("SELECT value, time(ts, 'unixepoch', 'localtime') FROM events WHERE kind='sleep' ORDER BY ts").fetchall()
     assert rows == [("asleep", "00:00:00"), ("awake", "07:30:00")]
+
+
+def test_tell_me_when_a_friend_is_online_happens_once_and_leaves_no_trace(tmp_path, monkeypatch):
+    """2026-11-05: "tell me when Kairan is online" was saved as every time, fired only on games, and his play times
+    became the owner's habits. Now: no game means online; once is the default; done means forgotten."""
+    import asyncio
+    import sqlite3
+    import types
+
+    from ah.agent import context, learn, steam
+    monkeypatch.setattr(steam, "WATCH", tmp_path / "w.json")
+    monkeypatch.setattr(context, "_FRIEND_SAID", {})
+    steam._save([{"id": "7", "name": "Kairan", "game": "", "once": True}])
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE events(id INTEGER PRIMARY KEY, ts REAL, kind TEXT, value TEXT, data TEXT)")
+    told = []
+
+    async def notify(text, urgency="normal"):
+        told.append(text)
+    core = types.SimpleNamespace(agent=types.SimpleNamespace(db=db), notify=notify, cfg=None)
+
+    def see(game, state="online"):
+        core.friends = [{"id": "7", "name": "Kairan", "game": game, "state": state, "last_seen": 0}]
+        v = steam.status(core.friends[0])
+        if context.record(db, "friend:Kairan", v):
+            asyncio.run(context.friend_alert(core, "Kairan", v))
+    see("", "offline")
+    see("")  # came online
+    assert told == ["Kairan just came online on Steam."]
+    assert steam.watches() == []  # once: the watch is gone
+    assert not db.execute("SELECT 1 FROM events WHERE kind LIKE 'friend:%'").fetchone()  # and what it recorded
+    assert all(not k.startswith("friend:") for k in learn.HABIT_KINDS)

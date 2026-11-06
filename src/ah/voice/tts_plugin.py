@@ -9,6 +9,7 @@ from what the user said: an English reply sent to the Portuguese voice model cam
 """
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 
 import numpy as np
@@ -44,12 +45,20 @@ class PersonaTTS(tts.TTS):
     async def speak(self, text: str, emitter: tts.AudioEmitter, lang: str) -> None:
         engine = self.engines.engine_for(lang, live=True)
         r = rtc.AudioResampler(engine.sample_rate, self.RATE, num_channels=1) if engine.sample_rate != self.RATE else None
+        t0, first, samples = time.perf_counter(), None, 0
         async for chunk in engine.stream(normalize(text, lang), lang):
+            first = first or (time.perf_counter() - t0) * 1000
+            samples += len(chunk)
             pcm = (np.clip(chunk, -1, 1) * 32767).astype("<i2").tobytes()
             for data in ([bytes(f.data) for f in r.push(bytearray(pcm))] if r else [pcm]):
                 emitter.push(data)
         for f in r.flush() if r else []:
             emitter.push(bytes(f.data))
+        from ah import flow
+        from ah.speech.tts_engine import _current
+        took, audio_s = time.perf_counter() - t0, samples / engine.sample_rate
+        flow.model("tts", f"{engine.name}: {audio_s:.1f} s of speech", first, chars=len(text), audio_s=round(audio_s, 2),
+                   rtf=round(took / audio_s, 3) if audio_s else 0.0, emotion=_current["emotion"])
 
 
 class _Chunked(tts.ChunkedStream):

@@ -23,6 +23,7 @@ from pathlib import Path
 import numpy as np
 from loguru import logger
 
+from ah import config
 from ah.config import ROOT, Config
 from ah.persona import Persona
 from ah.speech.chunker import set_pronunciations
@@ -71,6 +72,7 @@ class TTSEngine:
     name = ""
     sample_rate = 24000
     languages: set[str] = set()  # ISO 639-1 prefixes
+    slow_start = False  # True: a GPU engine (loads in the background, can't stay on during a heavy game)
 
     def supports(self, lang: str) -> bool:
         return _lang(lang) in self.languages
@@ -587,6 +589,69 @@ class FishSpeechEngine(TTSEngine):
             self.proc.terminate()
 
 
+class OpenRouterVoiceEngine(TTSEngine):
+    """Fish Audio S2.1 Pro (or another speech model) through OpenRouter's /v1/audio/speech, cloning the persona's
+    clip zero-shot: the clip and its transcript ride along with every request (input_references), so nothing is
+    stored there. No GPU and no install; the whole sentence comes back at once (no streaming), so it suits voice
+    notes and Settings → Speak (tts.engine) rather than live talk. OPENROUTER_API_KEY in .env.
+
+    Privacy: each sentence spoken and the persona's voice clip go to OpenRouter and Fish Audio. The free variant's
+    terms are Fish Audio's non-commercial licence."""
+
+    name = "openrouter"
+    sample_rate = 44100  # Fish's codec; anything else is resampled to it
+    languages = {"en", "pt", "es", "fr", "de", "it", "ja", "ko", "zh", "ru", "ar", "nl", "pl"}
+
+    def __init__(self, cfg: Config, persona: Persona):
+        self.cfg = cfg
+        self.key = config.secret("OPENROUTER_API_KEY")
+        if not self.key:
+            raise RuntimeError("OpenRouter voice: add OPENROUTER_API_KEY in Settings → Models → OpenRouter")
+        self.set_persona(persona)
+
+    def set_persona(self, persona: Persona) -> None:
+        import base64
+
+        if not persona.voice:
+            raise RuntimeError(f"the OpenRouter voice clones, and persona {persona.name!r} has no voice clip")
+        voices = self.cfg.models_root / "voices"
+        wav = reference_clip(voices / f"{persona.voice}.wav")
+        txt = voices / f"{persona.voice}.txt"
+        if not txt.exists():  # Fish clones only with the clip's transcript (shared with the local Fish engine)
+            txt.write_text(_transcribe(self.cfg, wav), "utf-8")
+        self.refs = [{"type": "input_audio", "input_audio": {"data": "data:audio/wav;base64," + base64.b64encode(wav.read_bytes()).decode()}},
+                     {"type": "text", "text": txt.read_text("utf-8").strip()}]
+        self.voice_status = {lang: f"{persona.voice} (cloned, OpenRouter)" for lang in self.languages}
+
+    async def stream(self, text: str, lang: str) -> AsyncIterator[np.ndarray]:
+        import io
+
+        import aiohttp
+        import soundfile as sf
+
+        model = self.cfg.tts.openrouter_voice_model
+        body = {"model": model, "input": text, "response_format": "mp3", "input_references": self.refs}
+        t0 = time.perf_counter()
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as s, s.post(
+                self.cfg.llm.openrouter_url.rstrip("/") + "/v1/audio/speech", json=body,
+                headers={"Authorization": f"Bearer {self.key}", "X-Title": "Augmented Human"}) as r:
+            if r.status != 200:
+                raise RuntimeError(f"OpenRouter voice {r.status}: {(await r.text())[:200]}")
+            mp3 = await r.read()
+        audio, sr = sf.read(io.BytesIO(mp3), dtype="float32", always_2d=True)
+        audio = audio.mean(axis=1)
+        if sr != self.sample_rate:  # ponytail: linear resampling; fine for speech, a polyphase filter if it hisses
+            audio = np.interp(np.linspace(0, len(audio), int(len(audio) * self.sample_rate / sr), endpoint=False),
+                              np.arange(len(audio)), audio).astype(np.float32)
+        # The budget: priced per UTF-8 byte of text. ponytail: the paid S2.1 Pro rate ($15/M bytes) for any paid
+        # speech model; GET /v1/generation by X-Generation-Id gives the exact charge if other models get used.
+        from ah.agent.core import _log
+        _log({"kind": "call", "source": "tts", "backend": "openrouter", "model": model, "output_tokens": 0,
+              "ms": round((time.perf_counter() - t0) * 1000),
+              "cost_usd": 0.0 if model.endswith(":free") else len(text.encode()) * 15e-6})
+        yield audio
+
+
 async def pcm_chunks(parts: AsyncIterator[bytes], header: int = 44) -> AsyncIterator[np.ndarray]:
     """A streamed WAV (one 44-byte header, then 16-bit PCM) as float32 chunks; a byte split across network reads
     is carried over to the next one."""
@@ -635,6 +700,7 @@ ENGINES: dict[str, type[TTSEngine]] = {
     "pocket": PocketEngine,
     "cosyvoice": CosyVoiceEngine,
     "fishspeech": FishSpeechEngine,
+    "openrouter": OpenRouterVoiceEngine,
     "chatterbox": ChatterboxEngine,
     "indextts2": IndexTTS2Engine,
     "qwen3": Qwen3Engine,
@@ -672,6 +738,13 @@ def free_sidecars(keep: set[str]) -> None:
 class TTS:
     """Picks the configured engine per reply language, falling back when it can't (TTS-04, TTS-13).
     Live conversation uses `tts.live_engine`; voice notes and Settings → Speak use `tts.engine`."""
+
+    def cpu_live(self) -> bool:
+        """The live voice runs on the CPU (Pocket, Kokoro): fine to keep during a heavy game."""
+        # Pocket had no slow_start and the old default (True) called it a GPU voice: every game unload muted the
+        # desk and cut off its own "unloaded" line (2026-10-30).
+        e = ENGINES.get(self.live)
+        return bool(e) and not e.slow_start
 
     def __init__(self, cfg: Config, persona: Persona):
         self.engines: dict[str, TTSEngine] = {}

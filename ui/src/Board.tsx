@@ -4,6 +4,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { api, listen } from "./api";
 import { Button, Field, Panel, Select, Tag } from "./ds";
+import Shard from "./Shard";
 
 type Card = { id: number; title: string; project: string; notes: string; status: string; owner: string; due: string;
   priority: number; parent: number | null; blocked_by: number | null; artifact: string; updated: number; done_at: number | null };
@@ -47,7 +48,7 @@ export default function Board({ name }: { name: string }) {
   };
 
   const projects = useMemo(() => [...new Set((cards ?? []).map((c) => c.project).filter(Boolean))].sort(), [cards]);
-  if (!cards) return <p className="iw-mono">{msg || "loading_"}</p>;
+  if (!cards) return msg ? <p className="iw-mono">{msg}</p> : <Shard compact label="Loading the board" />;
   const shown = cards.filter((c) => !project || c.project === project);
   const col = (s: string) => {
     const cs = shown.filter((c) => c.status === s);

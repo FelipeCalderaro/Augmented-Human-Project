@@ -10,7 +10,8 @@ def test_rewordings_are_one_follow_up_but_facts_can_change(tmp_path, monkeypatch
     assert add("loops", "(2026-10-27) Follow up on the status of the down modules browseros-neo and obsidian.").startswith("Remembered")
     assert add("loops", "(2026-10-28) Follow up on the status of the down modules: browseros-neo and obsidian") == "Already remembered."
     assert add("loops", "(2026-10-28) Ask how the dentist went").startswith("Remembered")
-    assert add("memory", "Weighs 80 kg").startswith("Remembered") and add("memory", "Weighs 82 kg").startswith("Remembered")
+    assert add("memory", "Weighs 80 kg").startswith("Remembered") and add("memory", "Weighs 82 kg").startswith("Updated")
+    assert "80 kg" not in memory.path("memory").read_text("utf-8")  # news replaces the old fact
 
 
 def test_a_follow_up_waiting_on_its_job_isnt_raised(tmp_path, monkeypatch):
@@ -77,3 +78,29 @@ def test_cancelling_or_deleting_a_job_closes_its_follow_up(tmp_path, monkeypatch
     assert asyncio.run(j.cancel_job("4e74853d"))[0]
     assert j.delete_job("aaaa1111") == "deleted"
     assert memory.due_loops("2026-12-31") == []
+
+
+def test_a_done_reminder_job_isnt_raised_again():
+    """2026-11-04: a fired "Remind Felipe to contact Base T1" job sat in the Now note as an order and went out 3 times,
+    the last right after "Thx, just contacted them"."""
+    import sqlite3
+    import time
+    import types
+
+    from ah.agent import context, initiative
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE jobs(id, skill, prompt, next_run, enabled)")
+    db.execute("CREATE TABLE traces(ts, channel, user_text, reply)")
+    db.execute("CREATE TABLE messages(id INTEGER PRIMARY KEY, session_id, role, content, ts)")
+    core, now = types.SimpleNamespace(), time.time()
+    db.execute("INSERT INTO traces VALUES (?, 'background', '(Scheduled job, due now.) Remind them to call T1', 'ok')",
+               (now - 600,))
+    line = context.own_status(core, db)
+    assert "finished" in line and "nothing left to do" in line and "Scheduled job" not in line
+    db.execute("UPDATE traces SET ts = ?", (now - 3 * 3600,))
+    assert context.own_status(core, db) == ""  # hours old: no longer what it's doing
+    db.executemany("INSERT INTO messages(session_id, role, content, ts) VALUES (?, 'user', ?, ?)",
+                   [("2b:telegram:2026-11-04", "Thx, just contacted them", now - 60),
+                    ("2b:task:job-1", "(Scheduled job, due now.) Remind them", now - 30),
+                    ("2b:sbx-test-1", "make a QR code", now - 20)])
+    assert initiative.recent_owner(db, now) == ["Thx, just contacted them"]

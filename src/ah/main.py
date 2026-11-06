@@ -22,7 +22,6 @@ from ah.agent.core import Agent
 from ah.api.server import Events, make_app, make_public_app
 from ah.models_manager.runtime import make_runtime
 
-APPROVAL_ESCALATE_S = 20  # an approval nobody answered (desk, Telegram) in this long: an urgent Telegram call
 
 
 class Core:
@@ -34,6 +33,12 @@ class Core:
         self.runtime = make_runtime(cfg, self.logs)
         self.agent = Agent(cfg, self.runtime.client, _active_persona(cfg))
         self.agent.model = self.runtime.model
+        # OpenRouter: the backend chosen in Settings, why it's on the local default instead (if it is), and its spend
+        from ah.agent import budget
+        self.wanted_backend, self.fell_back = cfg.llm.backend, ""
+        self.spent = {**budget.openrouter_spend(), "at": time.strftime("%Y-%m-%d")}
+        self.agent.on_meter = self._on_meter
+        self._wire(self.runtime)
         self.voice = None
         self.hub = None
         self.discord = None  # DiscordBot when DISCORD_BOT_TOKEN is set
@@ -44,7 +49,10 @@ class Core:
         self.tuning: asyncio.Task | None = None  # a nightly tune started from Settings (6.23)
         self.last_opener = time.monotonic()  # companion: no opener in the first min_gap after start
         self.llm_status = "starting"
-        from ah.agent import animate, desk, doctor, harness, phone, report, steam, tidy
+        self.unloaded_for = ""  # "you play Cyberpunk 2077" while the models are unloaded for a heavy game
+        self.agent.unloaded = lambda: self.unloaded_for  # set here, not at the end of startup: an unload can come first
+        from ah.agent import (animate, desk, doctor, documents, dreams, feeds, graph, harness, phone, report, sandbox,
+                              steam, tidy)
         from ah.agent.calendar import Calendar
         from ah.agent.jobs import Jobs
 
@@ -54,7 +62,9 @@ class Core:
         self.board = Board(self)
         self.calendar = Calendar(self)
         self.agent.register(*desk.tools(self), *self.jobs.tools(), *self.board.tools(), *phone.tools(self), *steam.tools(self), *doctor.tools(self),
-                            *harness.tools(self), *animate.tools(self), *tidy.tools(self), *report.tools(self))
+                            *harness.tools(self), *animate.tools(self), *tidy.tools(self), *report.tools(self),
+                            *graph.tools(self), *feeds.tools(self), *dreams.tools(self.agent), *sandbox.tools(self),
+                            *documents.tools(self))
         if cfg.claude.enabled:
             from ah.agent import capabilities, claude_code
 
@@ -78,14 +88,12 @@ class Core:
     async def ask_approval(self, approval: dict) -> None:
         """For runs with nobody to ask in-channel (background, scheduler, a Telegram call): out loud at the desk when
         they're at it, and on Telegram, saying what it's doing and what needs the OK. Neither answered in
-        APPROVAL_ESCALATE_S: an urgent Telegram call, where their yes or no answers it. Unanswered, it times out and
-        is denied (fails closed)."""
+        autonomy.call_if_unanswered_min: a Telegram call, where their yes or no answers it. Unanswered that long
+        again, it's rejected (fails closed)."""
         from ah.agent import desk
 
         ub = self.userbot if self.userbot and self.userbot.ready() and self.userbot.owner else None
-        doing = (approval.get("doing") or "").removeprefix("(On your own initiative, because:").strip(" )")
-        ask = {**approval, "summary": (f"I'm working on: {doing}. " if doing else "")
-               + f"I need your OK to: {approval.get('summary', 'go ahead')}"}
+        ask = approval  # each channel words it with core.approval_text: what it would do and what it's for
         if ub and ub.in_call:  # the call asks out loud itself; the DM keeps a copy to answer
             await ub.ask(ask)
             return
@@ -102,17 +110,27 @@ class Core:
         asyncio.create_task(self._escalate(ask, ub))
 
     async def _escalate(self, ask: dict, ub) -> None:
+        """Unanswered for `autonomy.call_if_unanswered_min`: a Telegram call (any approval, its own work too).
+        Still unanswered that long again: rejected. 0: no call, and it times out as before."""
         a = self.agent.approvals.get(ask["id"])
-        if not a:
+        wait = self.cfg.autonomy.call_if_unanswered_min * 60
+        if not a or not wait:
             return
         with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(asyncio.shield(a.future), APPROVAL_ESCALATE_S)
+            await asyncio.wait_for(asyncio.shield(a.future), wait)
         if not a.future.done() and ub and not ub.in_call:
             from ah.agent import desk
+            from ah.agent.core import approval_text
 
-            logger.info("approval {}: no answer in {} s; calling on Telegram (urgent)", a.tool, APPROVAL_ESCALATE_S)
+            logger.info("approval {}: no answer in {} min; calling on Telegram", a.tool, wait // 60)
             ub.pending = ask  # their spoken yes / no in the call answers it
-            await desk.call_owner(self, f"Sorry to call, it's urgent. {ask['summary']}. Yes or no?")
+            # Not awaited: ringing can take a while, and the second wait counts from the call.
+            asyncio.create_task(desk.call_owner(self, f"Sorry to call. {approval_text(ask)} Yes or no?"))
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(a.future), wait)
+        if not a.future.done():
+            logger.info("approval {}: no answer after the call either; rejected", a.tool)
+            self.agent.resolve(ask["id"], False)
         with contextlib.suppress(Exception):
             await a.future
         if self.voice and self.voice.pending and self.voice.pending.approval.get("id") == ask["id"]:
@@ -127,6 +145,8 @@ class Core:
         system prompt, so the old cached prefix is useless."""
         if not await self.follow_model():
             self.agent.warm()
+        from ah.agent import phrases
+        await phrases.ensure(self.agent, self.persona)  # its own unload-mode lines, once
 
     def wanted_model(self) -> str:
         """The model this moment calls for: the game model while a game holds the GPU, else the active persona's
@@ -134,13 +154,17 @@ class Core:
         llm = self.cfg.llm
         if self.profile == "game" and llm.game_model:
             return llm.game_model
+        if self.runtime.kind == "openrouter":  # a hosted model: the persona's and the game's are local presets
+            return llm.openrouter_model
         return self.persona.model or (llm.lmstudio_model if self.runtime.kind == "lmstudio" else llm.primary_model)
 
     async def follow_model(self) -> str:
         """Hot swap to wanted_model() when it isn't loaded (a game started or ended, the persona changed). A model
         that isn't installed is reported and skipped: the current one keeps serving."""
         want = self.wanted_model()
-        if not want or want.lower() == str(self.agent.model).lower() or self.llm_status == "switching":
+        # Unloaded (by hand, or for a heavy game): no model until reload. A game starting after "free the GPU"
+        # loaded one anyway (2026-10-30 23:01 and 23:07).
+        if getattr(self, "unloaded_for", "") or not want or want.lower() == str(self.agent.model).lower() or self.llm_status == "switching":
             return ""
         known = {m["id"].lower(): m["id"] for m in await self.runtime.models()}
         if want.lower() not in known:
@@ -150,6 +174,85 @@ class Core:
         logger.info("model: {} → {} ({}, persona {})", self.agent.model, known[want.lower()], self.profile, self.persona.id)
         await self.switch_model(known[want.lower()])
         return known[want.lower()]
+
+    # --- game unload mode: a heavy game gets the GPU and CPU back ------------------------------------------------
+    def unload_wanted(self) -> bool:
+        """games.unload_on_game is on and the game playing is one it's for (games.unload_games, or any)."""
+        g = self.cfg.games
+        names = [n.strip().lower() for n in g.unload_games if n.strip()]
+        return g.unload_on_game and self.profile == "game" and (
+            not names or any(n in self.game.lower() for n in names))
+
+    async def unload_models(self, why: str) -> None:
+        """Stops llama-server (the LLM), frees the ASR and switches the mics off. A CPU TTS (Pocket, Kokoro) stays,
+        so the light models (habits, the initiative bandit, alerts) can still speak urgent things as plain text."""
+        if self.unloaded_for:
+            return
+        self.say_phrase("budget", game=self.game or "the game")  # in the persona's words, before the voice may go
+        self.unloaded_for, self.llm_status = why, "unloaded"
+        logger.info("models unloaded: {}", why)
+        if self.runtime.kind == "llama":
+            await self.runtime.stop()
+        from ah.agent import decide, rank
+        rank.stop()  # the embedding server too; it starts again on first use
+        decide.stop()  # and the decision model: the GPU is the game's
+        if self.voice:
+            self.voice.set_mic(unloaded=True)
+            await asyncio.to_thread(self.voice.asr.unload)
+            if not (self.cfg.games.keep_tts and self.voice.engines.cpu_live()):
+                self.voice.set_mic(speaker_off=True)
+        self.events.publish("models", state="unloaded", why=why)
+        from ah import flow
+        flow.emit("doctor", "doctor", f"models unloaded because {why}")
+
+    async def reload_models(self) -> None:
+        if not self.unloaded_for:
+            return
+        logger.info("models reloading after: {}", self.unloaded_for)
+        self.unloaded_for, self.llm_status = "", "switching"
+        self.events.publish("models", state="loading")
+        if self.voice:
+            await asyncio.to_thread(self.voice.asr.ensure)
+            self.voice.set_mic(unloaded=False, speaker_off=False)
+        try:
+            if self.runtime.kind == "llama":
+                await self.runtime.start()
+            await self.runtime.ensure_loaded(self.wanted_model())
+            self.agent.model = self.wanted_model()
+            self.llm_status = "loaded"
+            self.agent.warm()
+            self.say_phrase("full")
+            if missed := self.agent.missed:  # they only got "my models are unloaded": answer them for real now
+                self.agent.missed = []
+                user = self.cfg.general.user_name or "the user"
+                lines = "\n".join(f"- ({ch}) {t[:500]}" for ch, t in missed)
+                await self.jobs.delegate(
+                    f"While your models were unloaded for a game, {user} sent you these and got only an automatic "
+                    f"'my models are unloaded' reply:\n{lines}\nAnswer or do each one now, in one message, starting "
+                    f"with 'While you were playing:'. Skip any that no longer matter.", deliver="notify")
+        except Exception as e:
+            logger.exception("reload after the game")
+            self.llm_status = "error"
+            self.events.publish("error", component="llm", message=f"couldn't reload the model: {e}")
+        self.events.publish("models", state="loaded")
+
+    def say_phrase(self, key: str, **slots: str) -> None:
+        """One of the persona's own unload-mode lines (agent/phrases.py), out loud at the desk when it can be heard."""
+        from ah.agent import desk, phrases
+
+        text = phrases.say(self.persona, self.cfg, key, **slots)
+        if self.voice and self.voice.session and not self.voice.muted and desk.presence(self)["at_pc"]:
+            self.voice.say_proactive(text)
+        self.events.publish("voice_event", event="caption", text=text)
+
+    async def follow_profile(self) -> None:
+        """A game started or ended: unload for a heavy one when configured, else the game model swap."""
+        if self.unload_wanted():
+            await self.unload_models(f"you're playing {self.game or 'a game'}")
+        elif self.unloaded_for and not self.unloaded_for.startswith("you asked"):
+            await self.reload_models()
+        else:
+            await self.follow_model()
 
     async def switch_model(self, model: str) -> None:
         self.llm_status = "switching"
@@ -162,9 +265,14 @@ class Core:
         self.events.publish("model_switch", model=model, phase="done")
         self.agent.warm()  # its prompt cache, before anyone speaks
 
-    async def set_backend(self, backend: str, lmstudio_url: str | None = None) -> None:
-        """Live switch between ah-core's own llama-server and an LM Studio server."""
-        llm = self.cfg.llm.model_copy(update={"backend": backend, **({"lmstudio_url": lmstudio_url} if lmstudio_url else {})})
+    async def set_backend(self, backend: str, lmstudio_url: str | None = None, save: bool = True,
+                          model: str | None = None) -> None:
+        """Live switch between ah-core's own llama-server, an LM Studio server and OpenRouter, optionally to a given
+        model of it. save=False: a temporary fallback, the user's choice stays in ah.toml."""
+        upd: dict = {"backend": backend, **({"lmstudio_url": lmstudio_url} if lmstudio_url else {})}
+        if model:
+            upd[{"openrouter": "openrouter_model", "lmstudio": "lmstudio_model"}.get(backend, "primary_model")] = model
+        llm = self.cfg.llm.model_copy(update=upd)
         new_cfg = self.cfg.model_copy(update={"llm": llm})
         new = make_runtime(new_cfg, self.logs)
         previous, self.llm_status = self.llm_status, "switching"
@@ -178,11 +286,79 @@ class Core:
             raise
         old, self.runtime, self.cfg = self.runtime, new, new_cfg
         self.agent.cfg, self.agent.llm, self.agent.model = new_cfg, new.client, new.model
+        self._wire(new)
         await old.stop()
         await old.client.close()
+        if save:  # the user's own choice: a fallback is over
+            self.wanted_backend, self.fell_back, config.held_backend = backend, "", ""
+        else:
+            config.held_backend = self.wanted_backend if backend != self.wanted_backend else ""
         config.save(self.cfg)
         self.llm_status = "loaded"
-        self.events.publish("llm_backend", backend=backend, model=new.model)
+        self.events.publish("llm_backend", backend=backend, model=new.model, fell_back=self.fell_back)
+        self.agent.warm()
+
+    # --- OpenRouter: spending limits, and the local default when it can't answer ---------------------------------
+    def _wire(self, runtime) -> None:
+        if runtime.kind == "openrouter":
+            runtime.client.on_fail = lambda why: self.fall_back(f"OpenRouter failed ({why})")
+
+    def over_budget(self) -> str:
+        """Why OpenRouter is over a spending limit, or ""."""
+        llm = self.cfg.llm
+        if llm.budget_day_usd and self.spent["day"] >= llm.budget_day_usd:
+            return f"today's OpenRouter budget (${llm.budget_day_usd:g}) is spent"
+        if llm.budget_month_usd and self.spent["month"] >= llm.budget_month_usd:
+            return f"this month's OpenRouter budget (${llm.budget_month_usd:g}) is spent"
+        return ""
+
+    def _on_meter(self, rec: dict) -> None:
+        """Every logged request: OpenRouter's cost against the limits; over one, fall back."""
+        if rec.get("backend") != "openrouter" or not rec.get("cost_usd"):
+            return
+        day = time.strftime("%Y-%m-%d")
+        if self.spent["at"] != day:  # a new day (or month): re-read from the logs, this request already in them
+            from ah.agent import budget
+            self.spent = {**budget.openrouter_spend(), "at": day}
+        else:
+            self.spent["day"] += rec["cost_usd"]
+            self.spent["month"] += rec["cost_usd"]
+        if why := self.over_budget():
+            self.fall_back(why)
+
+    def fall_back(self, why: str) -> None:
+        """OpenRouter can't be used now: switch to llm.fallback_backend (and its model) without saving it. The
+        request that failed isn't retried; the next one is answered locally. watch_openrouter() comes back."""
+        if self.runtime.kind != "openrouter" or self.fell_back or self.llm_status == "switching":
+            return
+        self.fell_back = why
+        logger.warning("LLM: {}; falling back to {}", why, self.cfg.llm.fallback_backend)
+        self.events.publish("error", component="llm", message=f"{why}: using the local model until it's back")
+
+        async def go() -> None:
+            try:
+                await self.set_backend(self.cfg.llm.fallback_backend, save=False)
+            except Exception as e:
+                logger.error("LLM fallback to {} failed: {}", self.cfg.llm.fallback_backend, e)
+                self.fell_back = ""  # still on OpenRouter: the next failure tries again
+        asyncio.create_task(go(), name="llm-fallback")
+
+    async def watch_openrouter(self, every_s: int = 600) -> None:
+        """While fallen back from OpenRouter: back to it once it answers and the budget allows."""
+        while True:
+            await asyncio.sleep(every_s)
+            if self.wanted_backend != "openrouter" or self.runtime.kind == "openrouter" or self.unloaded_for:
+                continue
+            from ah.agent import budget
+            self.spent = {**budget.openrouter_spend(), "at": time.strftime("%Y-%m-%d")}
+            if self.over_budget():
+                continue
+            try:
+                await self.set_backend("openrouter", save=False)
+                logger.info("LLM: back on OpenRouter after: {}", self.fell_back)
+                self.fell_back, config.held_backend = "", ""
+            except Exception as e:
+                logger.info("LLM: OpenRouter still unavailable ({}); staying local", e)
 
     def apply_settings(self) -> None:
         """Settings saved from the UI that matter to the running agent and voice take effect now."""
@@ -203,7 +379,17 @@ class Core:
         await self.hub.start()
         self.agent.hub = self.hub
         self.events.publish("mcp", servers=self.hub.status())
+        if any(s["status"] == "error" for s in self.hub.status()):
+            asyncio.create_task(self._retry_mcp(self.hub))
         return self.hub.status()
+
+    async def _retry_mcp(self, hub, wait_s: float = 120) -> None:
+        """A server that missed its startup window (files, 2026-10-31: npx took >30 s while the models loaded)
+        stayed gone until a restart. One more try once startup has settled."""
+        await asyncio.sleep(wait_s)
+        if hub is self.hub:
+            await hub.validate()
+            self.events.publish("mcp", servers=hub.status())
 
     @property
     def persona(self) -> persona_store.Persona:
@@ -250,6 +436,12 @@ class Core:
         asyncio.create_task(self.userbot.run(), name="userbot")
 
     async def control(self, cmd: str) -> dict:
+        if cmd == "unload":  # by hand (console, tray): stays unloaded until "reload", whatever the game does
+            await self.unload_models("you asked me to free the GPU")
+            return {"ok": True, "models": "unloaded"}
+        if cmd == "reload":
+            await self.reload_models()
+            return {"ok": True, "models": self.llm_status}
         if cmd == "clear_context":  # every conversation, not just the voice one; needs no voice session
             n = self.agent.clear_context()
             self.events.publish("control", cmd=cmd)
@@ -313,14 +505,24 @@ async def amain(args) -> None:
             await core.runtime.start()
             await core.runtime.ensure_loaded(core.runtime.model)
             core.agent.model = core.runtime.model
+            if core.unloaded_for:  # unloaded (a game, or by hand) while it was still loading: stay unloaded
+                await core.runtime.stop()
+                return
             core.llm_status = "loaded"
             if not await core.follow_model():  # the active persona's own model, or the game one (it warms itself)
                 core.agent.warm()
+            from ah.agent import phrases
+            asyncio.create_task(phrases.ensure(core.agent, core.persona), name="phrases")  # a persona from before: once
+            if core.runtime.kind == "openrouter" and (why := core.over_budget()):  # spent before this start
+                core.fall_back(why)
         except Exception as e:
             core.llm_status = f"error: {e}"
             logger.error("LLM ({}): {}", core.runtime.kind, e)
             core.events.publish("error", component="llm", message=str(e))
-            await fallback_llm(str(e))
+            if core.runtime.kind == "openrouter":  # no key, or unreachable: the local default answers meanwhile
+                core.fall_back(f"OpenRouter didn't start ({e})")
+            else:
+                await fallback_llm(str(e))
 
     async def fallback_llm(why: str) -> None:
         """The desk model didn't load (moved, deleted, too big): rather than no model at all, the game model or the
@@ -346,6 +548,7 @@ async def amain(args) -> None:
     # The model load (~30 s) and the MCP servers (up to 30 s each when one hangs) run while the voices load:
     # at sign-in, voice used to wait ~100 s behind them. Tools appear in the agent as their servers answer.
     llm_task = asyncio.create_task(load_llm(), name="llm")
+    asyncio.create_task(core.watch_openrouter(), name="openrouter-watch")
     asyncio.create_task(core.reload_mcp(), name="mcp")
 
     tasks = []
@@ -403,6 +606,8 @@ async def amain(args) -> None:
     core.agent.publish = core.events.publish  # the console's trace: every run's steps, live
     if core.voice:  # the console's sphere: listening / speaking / emotion, like the floating avatar
         core.voice.publish = core.events.publish
+        if core.unloaded_for:  # unloaded while the voice was still starting: its mic stays off too
+            core.voice.set_mic(unloaded=True)
 
     core.agent.on_turn = lambda text, used: commitments.consider(core, text, used)  # "I'll pay it Friday"
     core.agent.gaming = lambda: core.profile == "game"  # replies get lighter while a game holds the GPU

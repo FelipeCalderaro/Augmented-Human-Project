@@ -474,7 +474,7 @@ fn settings(sup: &Supervisor) -> Option<serde_json::Value> {
 /// runs, veiled: it's the one in the voice room, holding the mic; the tray brings it back.
 fn open_start_window(app: &AppHandle, sup: &Supervisor) {
     let Some(c) = settings(sup) else { return };
-    let console = c["avatar"]["start_window"] == "console";
+    let console = c["avatar"]["start_window"] != "avatar"; // the app (console and settings) unless asked otherwise
     let show = c["avatar"]["show_at_start"].as_bool().unwrap_or(true);
     if !console && show {
         return;
@@ -540,7 +540,7 @@ fn open_console(app: &AppHandle) {
         return;
     }
     let _ = WebviewWindowBuilder::new(app, "console", WebviewUrl::App("index.html#console".into()))
-        .title("Augmented Human — Console")
+        .title("Augmented Human")
         .inner_size(1360.0, 860.0)
         .min_inner_size(380.0, 560.0)
         .build();
@@ -586,15 +586,19 @@ fn toggle_avatar(app: &AppHandle) {
     show_avatar(app);
 }
 
+/// Settings live in the app window now (console and settings together): show it on its settings.
 fn open_settings(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("settings") {
+    if let Some(w) = app.get_webview_window("console") {
         let _ = w.show();
+        let _ = w.unminimize();
         let _ = w.set_focus();
+        let _ = w.eval("dispatchEvent(new CustomEvent('ah-open-settings'))");
         return;
     }
-    let _ = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("index.html#settings".into()))
-        .title("Augmented Human — Settings")
-        .inner_size(1000.0, 700.0)
+    let _ = WebviewWindowBuilder::new(app, "console", WebviewUrl::App("index.html#settings".into()))
+        .title("Augmented Human")
+        .inner_size(1360.0, 860.0)
+        .min_inner_size(380.0, 560.0)
         .build();
 }
 

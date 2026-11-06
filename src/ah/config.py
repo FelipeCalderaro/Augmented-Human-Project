@@ -24,6 +24,13 @@ class General(BaseModel):
     # Every output, written or spoken, on every channel. A voice only ever speaks this language: a cloned voice
     # fed another language comes out garbled. English only for now.
     reply_language: str = "en-US"
+    # The persona's mode (the console's Mood chip): focused (short answers, fewer interruptions) | playful (looser,
+    # quicker, speaks up more) | quiet (speaks only when asked; its own news is held unless urgent) | auto (follows the
+    # moment: agent/mood.py). The user's choice always wins.
+    mode: str = "auto"
+    # How much it acts on its own, 0-100: 0 only answers (urgent news still gets through), 50 the autonomy settings as
+    # they are, 100 speaks up about twice as often and starts background work more readily (agent/mood.py).
+    act: int = 50
     greet_on_connect: bool = True  # the persona welcomes the user back when the avatar window connects
     greeting_cooldown_s: int = 120  # ...at most this often, so window reloads and reconnects don't repeat it
     # Alternatives separated by |, one picked at random; {name} and {user} are filled in.
@@ -37,6 +44,7 @@ class General(BaseModel):
 class Paths(BaseModel):
     models_root: str = str(ROOT / "models")
     workspace: str = str(ROOT / "workspace")
+    documents: str = str(ROOT / "documents")  # what they send it (Telegram, Discord), searched by doc_search
 
 
 class LiveKit(BaseModel):
@@ -116,13 +124,24 @@ class Agent(BaseModel):
     # Conversation history (since the last summary) allowed before it's compacted: past it, older turns become a
     # summary and only the last `keep_recent` messages stay word for word (0: only the summary). Tokens, estimated
     # at 4 characters each.
+    adapt_length: bool = True  # written replies: learn per channel whether brief ones keep the conversation going
     voice_history_tokens: int = 2500
     text_history_tokens: int = 8000
     keep_recent: int = 0
 
 
 class Llm(BaseModel):
-    backend: str = "llama"  # llama: ah-core runs llama-server | lmstudio: an LM Studio server already running
+    # llama: ah-core runs llama-server | lmstudio: an LM Studio server already running | openrouter: hosted models
+    # through openrouter.ai (OPENROUTER_API_KEY in .env)
+    backend: str = "llama"
+    openrouter_url: str = "https://openrouter.ai/api"
+    # Free, tool-calling, the same family as the local default (persona and tool prompts tuned on Gemma 4).
+    openrouter_model: str = "google/gemma-4-31b-it:free"
+    # When OpenRouter can't answer (unreachable, out of credit, rate limited) or a spending limit is reached, the
+    # agent moves to this local runtime and its model until it's back under the limit (checked every 10 min).
+    fallback_backend: str = "llama"
+    budget_day_usd: float = 0.0  # OpenRouter spend per day before falling back; 0: no limit
+    budget_month_usd: float = 0.0  # per calendar month; 0: no limit
     url: str = "http://127.0.0.1:8080"  # llama-server router
     lmstudio_url: str = "http://127.0.0.1:1234"  # LM Studio's default port; token: LMSTUDIO_API_KEY in .env
     primary_model: str = "gemma-4-12b-it-qat-q4_0"  # llama backend: preset id from models\llm
@@ -139,6 +158,9 @@ class Llm(BaseModel):
     primary_ctx: int = 49152
     worker_ctx: int = 32768
     kv_cache: str = "q8_0"
+    # The vision add-on (an mmproj-*.gguf beside the model): on the CPU by default, since a 31B model leaves under
+    # 2 GB of GPU free; an image then takes seconds longer to read. True puts it on the GPU (faster, ~1.2 GB VRAM).
+    vision_on_gpu: bool = False
     # The model is fully on the GPU, so CPU threads only feed it. llama.cpp's defaults (every core, busy-wait
     # polling at 50) spin CPU cores between tokens: the usage spikes. C-4 wants the CPU left to games.
     cpu_threads: int = 2
@@ -178,6 +200,9 @@ class Tts(BaseModel):
     # torch.compile (needs triton-windows, installed by the setup script): ~6 tokens/s eager is 4x slower than
     # speech; compiled is faster than real time. Costs a minute or two more at startup.
     fishspeech_compile: bool = True
+    # engine "openrouter": a hosted speech model that clones the persona's clip (OPENROUTER_API_KEY). Free: Fish
+    # Audio's non-commercial terms; "fish-audio/s2.1-pro" is the paid one ($15 per million bytes of text).
+    openrouter_voice_model: str = "fish-audio/s2.1-pro-free:free"
 
 
 class S2s(BaseModel):
@@ -276,12 +301,38 @@ class Scheduler(BaseModel):
     grace_minutes: int = 60
 
 
+class Proactive(BaseModel):
+    """The always-running intelligence layer (docs/PERSONAL_TERMINAL_GAPS.md): what it reads beyond the senses, and
+    how high a finding must score before it may interrupt. Everything here is opt-in and stays on this PC."""
+    feeds: list[str] = []  # RSS/Atom URLs: news topics, job boards, course openings, releases
+    repos: list[str] = []  # git repositories whose commits count as project activity
+    notes: list[str] = []  # folders of notes and documents (titles and headings only are indexed)
+    browsing: bool = False  # read this PC's Chrome/Edge history (domains and titles) for the interest profile
+    app_categories: dict[str, str] = {}  # program -> work | learning | play | social, for time per category
+    mood_checkin_days: int = 3  # ask how they feel every N days (the labels the burnout model learns from); 0: never
+    min_score: float = 0.5  # a finding must score this: the geometric mean of impact, urgency, alignment, confidence, novelty
+
+
+class Phrases(BaseModel):
+    """What the agent says around game unload mode. These are templates: each persona gets its own wording of them,
+    written once by the model in its voice (agent/phrases.py) and editable in Settings → Profiles. {why} and {game}
+    are filled in when it's said."""
+    unloaded: str = "My models are unloaded because {why}. I'll be back when they reload; urgent things still reach you."
+    budget: str = "{game} is starting: entering lowest budget mode."
+    full: str = "The game is closed: entering full capabilities mode again."
+
+
 class Games(BaseModel):
     exe_allowlist: list[str] = []
     library_paths: list[str] = ["C:\\Program Files (x86)\\Steam\\steamapps\\common"]
     vram_trigger_gb: float = 2
     hysteresis_s: int = 120
     think_while_gaming: bool = False  # Telegram/chat replies skip the model's thinking while a game shares the GPU
+    # Heavy games (Cyberpunk 2077): unload the LLM and the ASR while they run, back when the game ends. Urgent
+    # things still reach you, worded by the light models, not the LLM.
+    unload_on_game: bool = False
+    unload_games: list[str] = []  # only for these (part of the game's name, any case); empty: every game
+    keep_tts: bool = True  # a CPU voice (Pocket, Kokoro) keeps speaking those alerts; a GPU one is switched off
 
 
 class Presence(BaseModel):
@@ -299,6 +350,13 @@ class Phone(BaseModel):
     # "does this matter?" check only past this distance, and at most this often (the agent may answer nothing).
     live_move_km: float = 1.0
     live_every_min: int = 10
+    # The companion app (android/, Docs/COMPANION_APP.md), sent to each device by Settings → Phone → Configure.
+    app_url: str = ""  # wss://…/phone/ws; empty: the tunnel's (hub.public_url). Each hub has its own.
+    hr_every_s: int = Field(10, ge=1, le=3600)  # watch: heart rate and arm movement at most this often
+    motion: bool = True  # watch: arm movement from the accelerometer
+    location_every_s: int = Field(60, ge=10, le=3600)  # phone
+    health_every_min: int = Field(15, ge=1, le=240)
+    apps: bool = False  # phone: send the foreground app's name (opt-in; Usage access granted on the phone)  # phone: steps, sleep and HRV read from Health Connect
 
 
 class Senses(BaseModel):
@@ -312,6 +370,10 @@ class Senses(BaseModel):
     pc_health: bool = True  # disk space, GPU temperature, finished downloads
     money: bool = True  # balances, spending, card bills (Open Finance via Pluggy; [money])
     steam: bool = True  # friends online, wishlist on sale (STEAM_API_KEY in .env; steam.steam_id)
+    # Only while a model on this PC answers (llama-server, LM Studio): with OpenRouter in use these stay here, not
+    # refreshed, out of the Now note, their tools hidden. Names above, plus "phone" (location, health, sleep) and
+    # "calendar".
+    local_only: list[str] = ["money", "email", "phone"]
 
 
 class Money(BaseModel):
@@ -372,7 +434,7 @@ class Avatar(BaseModel):
     kind: str = "sphere"  # sphere (the orb) | vrm (6.21 v2)
     # The window the app opens with: avatar (the floating orb) | console. With the console, the avatar still runs,
     # veiled (transparent, click-through): it's the one in the voice room, holding the mic.
-    start_window: str = "avatar"
+    start_window: str = "console"  # the app (console and settings together) by default; "avatar": only the avatar
     show_at_start: bool = True  # False: the avatar starts hidden (veiled, still listening); the tray shows it
     active: str = ""  # vrm: a file in models\avatars; empty = the first one there
     hide_in_game: bool = True
@@ -434,6 +496,8 @@ class Config(BaseModel):
     scheduler: Scheduler = Scheduler()
     harness: Harness = Harness()
     games: Games = Games()
+    phrases: Phrases = Phrases()
+    proactive: Proactive = Proactive()
     presence: Presence = Presence()
     phone: Phone = Phone()
     avatar: Avatar = Avatar()
@@ -511,10 +575,17 @@ def write_atomic(path: Path, text: str) -> None:
     tmp.replace(path)
 
 
+held_backend = ""  # the backend chosen in Settings while ah-core has fallen back to a local one (main.Core.fall_back)
+
+
 def save(cfg: Config, path: Path = CONFIG_PATH) -> None:
-    """UI-02."""
+    """UI-02. A temporary fallback (OpenRouter out of budget or unreachable) is never what gets saved: any setting
+    changed meanwhile would otherwise write the local backend over the user's choice."""
     out = []
-    for section, fields in cfg.model_dump().items():
+    data = cfg.model_dump()
+    if held_backend:
+        data["llm"]["backend"] = held_backend
+    for section, fields in data.items():
         out.append(f"[{section}]")
         out += [f"{k} = {toml_value(v)}" for k, v in fields.items()]
         out.append("")

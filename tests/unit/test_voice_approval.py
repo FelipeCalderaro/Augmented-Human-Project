@@ -78,7 +78,7 @@ def run_case(answer: bool):
 
 def test_yes_runs_the_tool():
     said, rest, deleted = run_case(True)
-    assert "Delete 'Dentist'. Yes or no?" in said
+    assert "I need your OK to: Delete 'Dentist'. This can't easily be undone. Yes or no?" in said
     assert deleted == ["e1"] and "All done." in rest
 
 

@@ -14,12 +14,20 @@ PRESETS = DATA / "llm" / "presets.ini"
 BUDGET_GB = {"desk": 22.0, "game": 10.0}  # whole-system VRAM (Section 5)
 OTHER_VRAM_GB = 0.15  # ah-ui renderer (5.1)
 OVERHEAD_GB = 0.6  # MM-05
-OK_QUANTS = {"Q4_K_M", "Q4_K_L", "Q5_0", "Q5_1", "Q5_K_S", "Q5_K_M", "Q6_K", "Q8_0", "F16", "BF16", "F32"}
+# IQ4_XS: Gemma-4-31B at IQ4_XS called the right tool 11 of 13 times, as Qwen3.8-27B did at Q4_K_M, and fits a 24 GB card
+# where its Q4_K_M doesn't (scripts/persona_eval.py --tools, 2026-11-01).
+OK_QUANTS = {"IQ4_XS", "Q4_K_M", "Q4_K_L", "Q5_0", "Q5_1", "Q5_K_S", "Q5_K_M", "Q6_K", "Q8_0", "F16", "BF16", "F32"}
 KV_BYTES = {"f16": 2.0, "q8_0": 1.0625, "q4_0": 0.5625}
 
 
 def model_id(path: Path) -> str:
     return path.stem.lower()
+
+
+def vision_file(model: Path) -> Path | None:
+    """The model's vision add-on: an mmproj-*.gguf in the same folder (what the GGUF repos ship beside the
+    weights). ponytail: one per folder; two models sharing a folder would share it."""
+    return next(iter(sorted(model.parent.glob("mmproj*.gguf"))), None)
 
 
 def scan(cfg: Config) -> list[dict]:
@@ -42,7 +50,9 @@ def scan(cfg: Config) -> list[dict]:
         if key not in cache or "attn_every" not in cache[key]["kv"]:  # older cache entries: read again
             cache[key] = read_metadata(path)
         meta = cache[key]
-        out.append({"id": model_id(path), "path": str(path), "size_gb": round(_total_size(path) / 1e9, 2), **meta,
+        mm = vision_file(path)
+        out.append({"id": model_id(path), "path": str(path), "size_gb": round(_total_size(path) / 1e9, 2),
+                    "vision": str(mm) if mm else "", **meta,
                     **fit(meta, _total_size(path), cfg.llm.primary_ctx, cfg.llm.kv_cache)})
     CACHE.parent.mkdir(parents=True, exist_ok=True)
     CACHE.write_text(json.dumps(cache, indent=1), "utf-8")
@@ -186,6 +196,8 @@ def write_presets(cfg: Config, models: list[dict]) -> Path:
                 template = [f"chat-template-file = {f}"]
         except (OSError, ValueError):
             pass  # its own template, uncached tools: slower, still correct
+        if m.get("vision"):  # it can see: photos sent to it, scanned pages (documents.see)
+            template += [f"mmproj = {m['vision']}"] + ([] if cfg.llm.vision_on_gpu else ["no-mmproj-offload = true"])
         lines += [f"[{m['id']}]", f"model = {m['path']}", "n-gpu-layers = 999", f"ctx-size = {ctx}",
                   f"parallel = {SLOTS}", "kv-unified = true", "flash-attn = on", *template,
                   f"cache-type-k = {cfg.llm.kv_cache}", f"cache-type-v = {cfg.llm.kv_cache}",

@@ -26,6 +26,22 @@ def is_report(text: str) -> bool:
     return bool(re.search(r"^#{1,3} ", text, re.M)) or len(text) > 900
 
 
+# The agent's own background work is a PDF only past this: a two-email summary under a heading made five PDFs in an
+# afternoon (2026-10-31). What they asked for keeps is_report alone.
+INITIATIVE_REPORT_CHARS = 2000
+
+
+# One sentence, ended by a newline or not: step texts are joined as is ("…emails now.I have read…").
+PROMISE = re.compile(r"\A\s*(?:I'll|I will|I'm going to|I am going to|Let me|Now I'll)\b[^.!?\n]*[.!?:]?\s*")
+
+
+def strip_promise(text: str) -> str:
+    """A result that opens with what it was about to do ("I'll read those two unread emails now.") became the
+    PDF's title: the opening promise goes, the result stays."""
+    rest = PROMISE.sub("", text, count=1)
+    return rest if rest.strip() else text
+
+
 def title_of(text: str) -> str:
     m = re.search(r"^# +(.+)$", text, re.M) or re.search(r"^#{2,3} +(.+)$", text, re.M)
     return (m[1] if m else text.strip().split("\n")[0])[:80].strip("*# ") or "Report"
@@ -261,6 +277,7 @@ async def deliver(core, text: str) -> str:
         f"Here is a report you prepared for {user}. Say its bottom line in two or three short spoken sentences, in "
         f"character: no lists, no links, no figures they'd need to read. End by saying the full report is on their "
         f"Telegram.\n\n{text[:6000]}", channel="background", max_tokens=160)).strip().strip('"') or title_of(text)
+    logger.info("report {!r}: summary written, printing the PDF", title_of(text))  # a hang shows which step it was
     pdf = await render(text, p.name, getattr(p, "color", "") or "#d42a10")
     pres, voice = desk.presence(core), core.voice
     at_desk = bool((core.discord and core.discord.in_call()) or (

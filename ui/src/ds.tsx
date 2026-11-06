@@ -12,9 +12,9 @@ export function Button({ variant = "secondary", size = "md", kbd, className = ""
 
 export type Tone = "ok" | "run" | "idle" | "warn" | "err" | "plain";
 const TONE_WORD: Record<Tone, string> = { ok: "OK", run: "RUN", idle: "SKIP", warn: "WARN", err: "ERR", plain: "" };
-/** Status is a bracketed word; color only reinforces it. */
+/** A chip: status is the word (with a dot, ✕ for errors); color only reinforces it. */
 export function Tag({ tone = "plain", children }: { tone?: Tone; children?: string }) {
-  return <span className={`iw-tag ${tone === "plain" ? "" : `iw-tag--${tone}`}`}>[{children ?? TONE_WORD[tone]}]</span>;
+  return <span className={`iw-tag iw-tag--${tone}`}>{children ?? TONE_WORD[tone]}</span>;
 }
 
 export function Panel({ title, index, meta, actions, children }:

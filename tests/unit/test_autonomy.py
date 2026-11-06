@@ -123,6 +123,7 @@ def test_initiative_gate_decision_and_learning(tmp_path, monkeypatch):
     a = agent("NONE", "SAY: You're home. Want me to start some music?", "SAY: Welcome back.", "SAY: Hey.", tmp_path=tmp_path,
               monkeypatch=monkeypatch)
     a.cfg.companion.quiet_hours = ""
+    a.cfg.proactive.mood_checkin_days = 0  # the check-in fires by wall clock (10-21h) and would be a trigger here
     told = []
 
     async def notify(core, text, urgency="normal"):
@@ -135,6 +136,9 @@ def test_initiative_gate_decision_and_learning(tmp_path, monkeypatch):
     monkeypatch.setattr("ah.agent.context.sample", lambda core: {"pc": "away"})  # no hourly review in this test
     ini = initiative.Initiative(core_for(a))
     now = time.time()
+    from ah.agent import learn
+    bandit = learn.worth_trying
+    monkeypatch.setattr(learn, "worth_trying", lambda *a, **k: True)  # the gate first; the learning below
     assert asyncio.run(ini.consider([], now)) == "nothing"  # no trigger: no model call at all
     assert asyncio.run(ini.consider([("place", "home")], now)) == "none"  # the model: not worth it
     assert asyncio.run(ini.consider([("place", "home")], now + 60)) == "told" and told == [
@@ -143,10 +147,13 @@ def test_initiative_gate_decision_and_learning(tmp_path, monkeypatch):
     initiative.set_pause(120)  # past the 45 min cooldown, but paused
     assert asyncio.run(ini.consider([("place", "gym")], now + 4000)) == "paused"
     initiative.set_pause(0)
-    # Learning: three ignored "place" initiatives in a week and place changes stop being brought up.
+    # Learning: "place" initiatives ignored all week and place changes stop being brought up (the bandit's draw).
+    monkeypatch.setattr(learn, "worth_trying", bandit)
+    import random
+    random.seed(3)
     a.db.execute("DELETE FROM initiatives")
     a.db.executemany("INSERT INTO initiatives(ts, trigger, said, outcome) VALUES (?,?,?,?)",
-                     [(now - 3600 * i, "place: their phone is now at gym", "hi", "ignored") for i in (5, 4, 3)])
+                     [(now - 3600 * i, "place: their phone is now at gym", "hi", "ignored") for i in range(3, 9)])
     assert asyncio.run(ini.consider([("place", "gym")], now)) == "nothing"
     assert ini.triggers([("game", "none")], now)  # other kinds still count
 
@@ -163,3 +170,38 @@ def test_initiative_outcome_is_answered_when_the_user_replies(tmp_path, monkeypa
     ini.settle(time.time())
     assert dict(a.db.execute("SELECT trigger, outcome FROM initiatives").fetchall()) == {
         "game: x": "answered", "woke: x": "ignored"}
+
+
+def test_game_unload_mode_answers_plainly_and_alerts_without_the_model(tmp_path, monkeypatch):
+    """Cyberpunk 2077 has the GPU: no LLM call at all. A chat gets a plain "back when you stop"; an event in 10 min
+    still gets through the gate (urgent) as the trigger's own words; non-urgent things wait for the game to end."""
+    a = agent(tmp_path=tmp_path, monkeypatch=monkeypatch)  # Script with no steps: any model call would fail
+    a.cfg.companion.quiet_hours = ""
+    a.unloaded = lambda: "you're playing Cyberpunk 2077"
+    out = []
+
+    async def chat():
+        async for e in a.run("s", "hey, what's up?", "text"):
+            if e.type == "text_delta":
+                out.append(e.text)
+    asyncio.run(chat())
+    assert "Cyberpunk 2077" in "".join(out)
+    told = []
+
+    async def notify(core, text, urgency="normal"):
+        told.append((text, urgency))
+        return "voice"
+    monkeypatch.setattr(desk, "notify", notify)
+    monkeypatch.setattr(phone, "state", lambda cfg, now=None: {"place": "home", "stale": False})
+    monkeypatch.setattr(memory, "due_loops", lambda today=None: [])
+    monkeypatch.setattr("ah.agent.context.sample", lambda core: {"pc": "away"})  # no "still up" review
+    now = time.time()
+    start = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now + 600)) + time.strftime("%z")
+    core = core_for(a)
+    core.profile, core.unloaded_for, core.llm_status = "game", "you're playing Cyberpunk 2077", "unloaded"
+    ini = initiative.Initiative(core)
+    assert asyncio.run(ini.consider([("game", "Cyberpunk 2077")], now)) == "gaming"  # not urgent: waits
+    core.agenda = [{"id": "e1", "title": "Dentist", "start": start[:-2] + ":" + start[-2:]}]
+    assert asyncio.run(ini.consider([], now + 60)) == "told"
+    assert len(told) == 1 and told[0][0].startswith("Heads up: calendar: Dentist starts in") and told[0][1] == "high"
+    assert initiative.plain([("email", "new email from x (id 3; DO: read_email it)")]) == "NONE"

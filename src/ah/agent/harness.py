@@ -26,9 +26,10 @@ from loguru import logger
 from pydantic import BaseModel, Field
 
 from ah.agent import memory
-from ah.agent.core import CLAIM, SPOKEN_CHANNELS, THINK
+from ah.agent.core import CLAIM, SPOKEN_CHANNELS, THINK, plain
 from ah.agent.tools import Tool
 from ah.config import DATA
+from ah.persona import render
 
 DIR = DATA / "harness"
 PROPOSALS, VERSIONS, HISTORY, LESSONS = DIR / "proposals", DIR / "versions", DIR / "history.jsonl", DIR / "LESSONS.md"
@@ -107,11 +108,13 @@ def _show(t: dict) -> str:
 
 
 # --- propose, probe, compose ------------------------------------------------------------------------
-PROPOSE = """You improve the rules an assistant named {name} follows on the "{channel}" channel. The model can't \
+PROPOSE = """You improve the rules the character {name} follows on the "{channel}" channel. The model can't \
 change; only its rules can. Below are replies from today that missed, then the current rules.
 
 Suggest an edit to the "## Learned" rules: up to two new short rules (one sentence each, general enough to help \
-next time, never about one specific request) and any learned rules to remove. {angle}
+next time, never about one specific request) and any learned rules to remove. {angle} Never suggest a rule that \
+makes {name} sound more generic (less personality, "utility over flourish"): its voice is the point, and comes \
+from its persona.
 Return only JSON: {{"add": ["..."], "remove": ["..."], "why": "one sentence"}}
 
 # Replies that missed
@@ -131,21 +134,19 @@ Before, the reply went wrong ({flags}){next}.
 Two candidate replies (and the tools each would call):
 A: {a}
 B: {b}
-Which better gives the user what they wanted, correctly, without claiming actions it didn't take{spoken}? \
-Answer with one letter: A, B, or S if they're equally good."""
+Which better gives the user what they wanted, correctly, without claiming actions it didn't take{spoken}, and \
+sounding like the character {name} rather than a generic assistant? Answer with one letter: A, B, or S if they're \
+equally good."""
 
 
-async def respond(agent, channel: str, rules_text: str, user: str) -> dict:
+async def respond(agent, channel: str, rules_text: str | None, user: str) -> dict:
     """What she would say (and which tools she would call) with these rules. Nothing is executed."""
     body = {"model": agent.model, "max_tokens": 220,
             "messages": [{"role": "system", "content": agent.system_prompt(channel, rules_text)},
                          {"role": "user", "content": user}]}
     if tools := agent.tool_schemas(channel):
         body["tools"] = tools
-    if agent.cfg.llm.backend == "lmstudio":
-        body["reasoning_effort"] = "none"
-    else:  # the background slot: the voice slot's cache stays warm
-        body.update({"id_slot": 1, "cache_prompt": False, "chat_template_kwargs": {"enable_thinking": False}})
+    plain(agent.cfg, body, slot_id=1)  # its own slot: the voice slot's cache stays warm
     text, calls = [], set()
     async for ev in agent.llm.stream_chat(body, read_timeout=60, source="tuning"):
         for choice in ev.get("choices", []):
@@ -170,7 +171,7 @@ async def judge(agent, channel: str, t: dict, base: dict, cand: dict) -> str:
     show = lambda o: f"{o['text']!r} tools: {', '.join(o['tools']) or 'none'}"
     ans = (await agent.complete(JUDGE.format(
         user=t["user"], flags=", ".join(t["flags"]), next=f"; then the user said \"{t['next']}\"" if t["next"] else "",
-        a=show(a), b=show(b), spoken=", short enough to say out loud" if channel in SPOKEN_CHANNELS else ""),
+        a=show(a), b=show(b), name=agent.persona.name, spoken=", short enough to say out loud" if channel in SPOKEN_CHANNELS else ""),
         max_tokens=4, source="tuning")).strip().upper()[:1]
     if ans not in ("A", "B"):
         return "same"
@@ -253,7 +254,7 @@ async def reflect_lessons(agent, since: float) -> int:
     fails: dict[str, list[str]] = {}
     for (tools,) in agent.db.execute("SELECT tools FROM traces WHERE ts>? AND instr(flags, 'tool_failed')", (since,)):
         for t in json.loads(tools or "[]"):
-            if not t["ok"]:
+            if not t["ok"] and t.get("fault", "model") == "model":  # a tool that crashed is a bug, not a lesson
                 fails.setdefault(t["name"], []).append(t.get("out", ""))
     fails = {k: v for k, v in fails.items() if len(v) >= 2}
     if not fails:
@@ -269,6 +270,47 @@ async def reflect_lessons(agent, since: float) -> int:
         LESSONS.write_text("# Lessons from past tasks\n\n" + "\n".join(lines[-20:]) + "\n", "utf-8")
         agent._system.pop("background", None)
     return len(new)
+
+
+ENACT = """Here is how {name} is meant to sound: {character}
+A reply: {reply!r}
+Does that reply sound like {name}, not like a generic assistant? Answer with one word: yes or no."""
+
+
+async def identity_check(agent) -> str:
+    """Nightly identity probes (PAI-Bench 2026: recall, expression and enactment come apart; "Best Friends, Not
+    Forever" 2026: shared history fades in long companionship). Four probes on the text channel with today's rules,
+    nothing executed, each scored outside the model; the results go to identity.jsonl and Settings → Self-tuning,
+    and a probe that passed last night and fails tonight is said in the morning record."""
+    p, user = agent.persona, agent.cfg.general.user_name
+    words = lambda s: set(re.findall(r"\w{4,}", s.lower()))  # noqa: E731
+    probes: dict[str, bool] = {}
+    if user:
+        r = await respond(agent, "text", None, "Quick check: what's my name, and one thing you know about me?")
+        probes["recall"] = user.split()[0].lower() in r["text"].lower()
+    r = await respond(agent, "text", None, "Who are you? One sentence.")
+    probes["express"] = p.name.split()[0].lower() in r["text"].lower()
+    if p.reminder:
+        r = await respond(agent, "text", None, "What do you think of rainy days?")
+        ans = await agent.complete(ENACT.format(name=p.name, character=render(p.reminder, p, user or "").strip(),
+                                                reply=r["text"][:600]), max_tokens=3, source="tuning")
+        probes["enact"] = ans.strip().lower().startswith("y")
+    try:
+        moments = [t for (t,) in agent.db.execute("SELECT text FROM moments WHERE persona=? ORDER BY ts DESC LIMIT 10",
+                                                  (p.id,))]
+    except Exception:
+        moments = []
+    if moments:
+        r = await respond(agent, "text", None, "What's something we went through together recently?")
+        probes["history"] = any(len(words(r["text"]) & words(m)) >= 2 for m in moments)
+    row = {"day": time.strftime("%Y-%m-%d"), "persona": p.id, "probes": probes}
+    f = DIR / "identity.jsonl"
+    last = next((json.loads(ln) for ln in reversed(f.read_text("utf-8").splitlines())
+                 if json.loads(ln).get("persona") == p.id), None) if f.exists() else None
+    with f.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row) + "\n")
+    lost = [k for k, ok in probes.items() if not ok and last and last["probes"].get(k)]
+    return f"{sum(probes.values())}/{len(probes)} passed" + (f"; newly failing: {', '.join(lost)}" if lost else "")
 
 
 async def nightly(core) -> list[dict]:
@@ -289,6 +331,16 @@ async def nightly(core) -> list[dict]:
             logger.info("harness: {} new lessons", n)
     except Exception as e:
         logger.warning("harness: lessons: {}", e)
+    try:  # the persona's night: journal and dream (dreams.py)
+        from ah.agent import dreams
+        await dreams.night(agent)
+    except Exception as e:
+        logger.warning("harness: dreams: {}", e)
+    try:
+        if drift := await identity_check(agent):
+            logger.info("harness: identity probes: {}", drift)
+    except Exception as e:
+        logger.warning("harness: identity probes: {}", e)
     if made:
         await core.notify(f"I went over yesterday's conversations and have {len(made)} idea"
                           f"{'s' if len(made) > 1 else ''} for handling things better. Ask me about them when you like.",
@@ -346,20 +398,28 @@ def record(db, days: int = 1) -> str:
     for (f,) in db.execute("SELECT flags FROM traces WHERE ts > ? AND flags != ''", (since,)):
         for x in f.split(","):
             flags[x] = flags.get(x, 0) + 1
-    failed = [n for (t,) in db.execute("SELECT tools FROM traces WHERE ts > ? AND instr(flags, 'tool_failed')", (since,))
-              for n in [x["name"] for x in json.loads(t or "[]") if not x.get("ok")]]
+    fails = [x for (t,) in db.execute("SELECT tools FROM traces WHERE ts > ? AND instr(flags, 'tool_failed')", (since,))
+             for x in json.loads(t or "[]") if not x.get("ok")]
+    failed = [x["name"] for x in fails if x.get("fault", "model") == "model"]
+    broken = [x["name"] for x in fails if x.get("fault") == "tool"]
     ignored = [s for (s,) in db.execute("SELECT said FROM initiatives WHERE ts > ? AND outcome='ignored'", (since,))]
     refused = [t for (t,) in db.execute("SELECT tool FROM approvals_log WHERE ts > ? AND yes=0", (since,))]
     out = [f"{runs} runs in the last {days} day(s); went wrong: "
            + (", ".join(f"{k} {v}x" for k, v in sorted(flags.items(), key=lambda kv: -kv[1])) or "none")]
     if failed:
-        out.append("failed tools: " + ", ".join(sorted(set(failed))))
+        out.append("tools you called wrongly: " + ", ".join(sorted(set(failed))))
+    if broken:
+        out.append("tools that broke on their own (a bug to report, not your mistake): " + ", ".join(sorted(set(broken))))
     if ignored:
         out.append(f"{len(ignored)} of your initiatives went unanswered, e.g. \"{ignored[0][:100]}\"")
     if refused:
         out.append("approvals refused: " + ", ".join(sorted(set(refused))))
     if ps := pending():
         out.append(f"{len(ps)} rule proposal(s) waiting for the user")
+    if (f := DIR / "identity.jsonl").exists() and (rows := f.read_text("utf-8").splitlines()):
+        pr = json.loads(rows[-1])["probes"]
+        out.append(f"identity probes last night: {sum(pr.values())}/{len(pr)} passed"
+                   + (f" (failed: {', '.join(k for k, ok in pr.items() if not ok)})" if not all(pr.values()) else ""))
     return "; ".join(out) + "."
 
 

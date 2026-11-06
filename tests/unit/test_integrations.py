@@ -125,7 +125,7 @@ def test_dm_does_what_the_bot_does(tmp_path, monkeypatch):
     asyncio.run(ub._dm(dm(voice=object())))
     assert out[-2:] == [("reply", "re: what's next"), ("voice", "reply.ogg")]  # a voice note gets one back
     asyncio.run(ub.ask({"id": "a1", "summary": "Delete the event?"}))
-    assert out[-1][1].startswith("Approve? Delete the event?")
+    assert out[-1][1].startswith("I need your OK to: Delete the event.")
     asyncio.run(ub._dm(dm("yes")))
     assert resolved == [("a1", True)] and out[-1] == ("reply", "Approved") and ub.asked is None
     asyncio.run(ub._dm(dm("hi", sender=9)))  # a stranger: ignored

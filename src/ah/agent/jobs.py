@@ -27,6 +27,7 @@ from ah.agent.tools import Tool
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 Kind = Literal["at", "interval", "daily", "weekdays", "weekly", "monthly", "watch"]
 WATCH_DAYS = 7  # a watch that never comes true stops after this long (or at `until`)
+TASK_MAX_MIN = 20  # one background task, run and delivery; the longest seen was a 2-min wrap-up
 
 
 def next_run(kind: str, spec: dict, after: datetime) -> datetime | None:
@@ -87,16 +88,11 @@ ROLES = {
 
 
 class Schedule(BaseModel):
-    prompt: str = Field(description="What to do when it's due, self-contained (e.g. 'Remind the user to call Ana', "
-                                    "'Call the user with call_user: Contagem de votos starts at 17:00'). For "
-                                    "kind=watch: the condition and what to do then ('When the user's phone is at "
-                                    "home, remind them to take the trash out')")
-    kind: Kind | None = Field(None, description="Optional: inferred from the fields given. watch = check every "
-                              "every_minutes (default 15) until the condition is true, then act once")
-    until: str | None = Field(None, description="kind=watch or interval: stop after this local ISO date-time "
-                              "(watch default: 7 days; interval default: never)")
-    at: str | None = Field(None, description="Once: 'HH:MM' (today, or tomorrow if that time has passed) or a local "
-                                             "ISO date-time like 2026-10-20T15:00")
+    prompt: str = Field(description="What to do when due, self-contained ('Remind the user to call Ana'). "
+                                    "watch: the condition and what to do then")
+    kind: Kind | None = Field(None, description="Optional, inferred from the fields")
+    until: str | None = Field(None, description="watch/interval: stop after this local ISO date-time")
+    at: str | None = Field(None, description="Once: 'HH:MM' or a local ISO date-time (2026-10-20T15:00)")
     in_minutes: int | None = Field(None, description="Once, this many minutes from now")
     every_minutes: int | None = Field(None, description="kind=interval")
     time: str | None = Field(None, description="daily/weekdays/weekly/monthly: HH:MM, 24 h")
@@ -111,8 +107,7 @@ class JobId(BaseModel):
 
 class EditJob(BaseModel):
     id: str = Field(description="The job's id (from list_jobs or the Now note)")
-    prompt: str | None = Field(None, description="New instructions, self-contained: what to check, and exactly what "
-                               "to tell the user (its goal). Replaces the old prompt, so keep what still applies")
+    prompt: str | None = Field(None, description="New self-contained instructions; replaces the old prompt")
     every_minutes: int | None = None
     until: str | None = Field(None, description="Stop after this local ISO date-time")
     at: str | None = Field(None, description="A one-off's new time: 'HH:MM' or a local ISO date-time")
@@ -160,21 +155,16 @@ class Jobs:
             Tool("delegate", "Start a task in the background (anything taking more than about 10 seconds). "
                  "Returns at once; the result reaches the user by notify.", self.delegate, Delegate, risk="write"),
             Tool("tasks_status", "List running and queued background tasks.", self.tasks_status),
-            Tool("schedule", "Schedule a reminder or a recurring task. When it's due, you run the prompt yourself, with "
-                 "your tools. \"Call me 15 min before the meeting\" = a job at that time whose prompt says to call them "
-                 "(call_user) and why; \"remind me\" / \"message me\" = notify. Work out the time from the event's start. "
-                 "\"Tell me when X\" / \"when I get home, remind me…\" / \"let me know if the price drops\" = kind watch: "
-                 "checked every few minutes until it's true, then done once. \"Every 20 min update me on X\" / \"keep "
-                 "me posted\" = kind interval, every_minutes, a prompt that checks X with your tools and notifies them, "
-                 "and until when it's surely over (e.g. a few hours for a live event). This is how you do anything "
-                 "later or repeatedly: never promise it without scheduling it.",
+            # The rules of when (call 15 min before, anything later is a job) are in the system prompt.
+            Tool("schedule", "Schedule a reminder or task; when due, you run its prompt with your tools (notify to "
+                 "remind, call_user to call). \"Tell me when X\" / \"when I get home…\" = kind watch, done once when "
+                 "true. \"Every 20 min update me\" = every_minutes plus until when it's surely over.",
                  self.schedule, Schedule, risk="write",
                  summary=lambda a: f"schedule '{a.get('prompt')}' ({a.get('kind')})"),
             Tool("list_jobs", "List scheduled jobs: id, timing, and what each one does (its prompt), with any missed "
                  "while the PC was off.", self.list_jobs),
-            Tool("edit_job", "Change a scheduled job: what it does and tells the user (prompt), how often, until "
-                 "when, or pause/resume it. \"Update the 20 min schedule to give me just the numbers\" = edit_job "
-                 "with a new prompt, not a new job.", self.edit_job, EditJob, risk="write",
+            Tool("edit_job", "Change a scheduled job (its prompt, how often, until when, pause/resume) instead of "
+                 "making a new one.", self.edit_job, EditJob, risk="write",
                  summary=lambda a: f"edit job {a.get('id')}"),
             Tool("cancel_job", "Cancel a scheduled job by id.", self.cancel_job, JobId, risk="write"),
         ]
@@ -341,11 +331,14 @@ class Jobs:
             logger.info("job {} missed while the PC was off", jid)
 
     async def _scheduler(self) -> None:
-        last_cleanup, started = 0.0, time.time()
+        last_cleanup, started, last_moved = 0.0, time.time(), time.time()
         tidied = memory.path("loops").with_name("TIDIED")  # the day it last tidied, across restarts
         while True:
             now = time.time()
             today = time.strftime("%Y-%m-%d")
+            if getattr(self.core, "unloaded_for", ""):  # models unloaded for a game: due jobs wait for it to end
+                await asyncio.sleep(30)
+                continue
             # Memory tidy once a day; not in the first 10 min, when the model is warming its cache.
             if now - started > 600 and (tidied.read_text("utf-8").strip() if tidied.exists() else "") != today:
                 tidied.write_text(today, "utf-8")
@@ -355,6 +348,18 @@ class Jobs:
                     await tidy.tidy(self.core)
                 except Exception as e:
                     logger.warning("tidy: {}", e)
+                from ah.agent import learn
+
+                try:  # habits and places, retrained on the day's log (numpy, a few seconds)
+                    await asyncio.to_thread(learn.fit, self.core)
+                except Exception as e:
+                    logger.warning("learn: {}", e)
+            from ah.agent import phone
+
+            if phone.moved_at > last_moved:  # "when I get home": a place change checks every watch now, not in 15 min
+                last_moved = phone.moved_at
+                if self.db.execute("UPDATE jobs SET next_run=? WHERE kind='watch' AND enabled=1", (now,)).rowcount:
+                    logger.info("watches: the phone changed place; checking them now")
             for jid, kind, spec, prompt, skill in self.db.execute(
                     "SELECT id, kind, spec, prompt, skill FROM jobs WHERE enabled=1 AND next_run <= ?", (now,)).fetchall():
                 n = next_run(kind, json.loads(spec), datetime.now())
@@ -396,64 +401,79 @@ class Jobs:
 
     async def _worker(self) -> None:
         while True:
-            tid, task, deliver, *rest = await self.queue.get()
-            channel = rest[0] if rest else "background"
-            self.tasks.setdefault(tid, {"task": task, "state": "queued", "result": ""})["state"] = "running"
-            text, err, tools_ok, told = [], "", [], False
+            item = await self.queue.get()
+            # One task at a time, so one that never ends holds everything behind it: 2026-11-05 the wrap-up's report
+            # delivery hung at 21:08 and the "when I get home" watch queued from 22:20 never ran once.
             try:
-                async with contextlib.aclosing(self.core.agent.run(f"task:{tid}", task, channel)) as events:
-                    async for ev in events:
-                        if ev.type == "text_delta":
-                            text.append(ev.text)
-                        elif ev.type == "tool_completed":
-                            tools_ok.append(bool(ev.data.get("ok")))
-                            told = told or (bool(ev.data.get("ok")) and ev.data.get("tool") in TELLS)
-                        elif ev.type == "approval_request":
-                            asyncio.create_task(self.core.ask_approval(ev.data))
-                        elif ev.type == "error":
-                            err = ev.data.get("message", "error")
-            except Exception as e:
-                err = str(e)
-                logger.exception("background task {}", tid)
-            err = err or ("" if "".join(text).strip() else "the model returned no answer")  # not "Done.": nothing was done
-            result = "".join(text).strip() or f"The task failed: {err}"
-            self.tasks[tid].update(state="done", result=result)
-            self.db.execute("DELETE FROM work WHERE id=?", (tid,))
-            if (m := TAG.search(task)) and (board := getattr(self.core, "board", None)) and \
-                    (card := board.get(m[1])) and card["status"] not in ("done", "dropped"):  # unless it closed it itself
-                board.update(m[1], status="waiting" if err else "done",
-                             notes=(card["notes"] + f"\n{'Failed' if err else 'Result'}: {result[:600]}").strip())
-            if deliver == "decide":  # webhooks: the model may judge it not worth telling
-                if err or result.strip().upper().rstrip(".") == "SKIP":
-                    logger.info("webhook {}: not delivered ({})", tid, err or "not worth telling")
-                    continue
-                urgent = result.upper().startswith("URGENT:")
-                where = await self.core.notify(result.split(":", 1)[1].strip() if urgent else result,
-                                               "high" if urgent else "normal")
-                logger.info("webhook {}: {}", tid, where)
-            elif deliver.startswith("watch:"):
-                if err or not watched(result):  # not yet (or the check failed): next check as scheduled
-                    logger.debug("watch {}: not yet{}", deliver[6:], f" ({err})" if err else "")
-                    continue
-                self.db.execute("UPDATE jobs SET enabled=0 WHERE id=?", (deliver[6:],))  # done once: off
-                logger.info("watch {} came true", deliver[6:])
-                await self.core.notify(watched(result), "high")
-            elif deliver == "notify":
-                from ah.agent import desk, report
+                await asyncio.wait_for(self._do(*item), TASK_MAX_MIN * 60)
+            except TimeoutError:
+                logger.warning("background task {} ran over {} min; stopped so the queue moves on", item[0], TASK_MAX_MIN)
+                self.tasks.setdefault(item[0], {}).update(state="done", result="stopped: took too long")
+                self.db.execute("DELETE FROM work WHERE id=?", (item[0],))
+            except Exception:
+                logger.exception("background task {}: delivery", item[0])
 
-                if told and not err and not report.is_report(result):
-                    # It already reached them itself (the reminder went out with notify); its closing words are a
-                    # status line, "Done. Reminder sent to your phone", not something to send as a second message.
-                    logger.info("task {}: already told them itself; not sending its status: {}", tid, result[:120])
-                    continue
-                if INITIATIVE in task:  # its own idea, not something they asked for
-                    if err or (tools_ok and not any(tools_ok)):  # every attempt failed: nothing worth their time
-                        logger.info("initiative work {} failed; not telling them: {}", tid, (err or result)[:160])
-                        continue
-                    if not report.is_report(result):  # a note, not an announcement: never read out at the desk
-                        await desk.message_owner(self.core, result, silent=True)
-                        continue
-                if not err and report.is_report(result):  # a brief, research: spoken summary + PDF on Telegram
-                    await report.deliver(self.core, result)
-                else:
-                    await self.core.notify(result, "normal")
+    async def _do(self, tid: str, task: str, deliver: str, *rest) -> None:
+        channel = rest[0] if rest else "background"
+        self.tasks.setdefault(tid, {"task": task, "state": "queued", "result": ""})["state"] = "running"
+        text, err, tools_ok, told = [], "", [], False
+        try:
+            async with contextlib.aclosing(self.core.agent.run(f"task:{tid}", task, channel)) as events:
+                async for ev in events:
+                    if ev.type == "text_delta":
+                        text.append(ev.text)
+                    elif ev.type == "tool_completed":
+                        tools_ok.append(bool(ev.data.get("ok")))
+                        told = told or (bool(ev.data.get("ok")) and ev.data.get("tool") in TELLS)
+                    elif ev.type == "approval_request":
+                        asyncio.create_task(self.core.ask_approval(ev.data))
+                    elif ev.type == "error":
+                        err = ev.data.get("message", "error")
+        except Exception as e:
+            err = str(e)
+            logger.exception("background task {}", tid)
+        err = err or ("" if "".join(text).strip() else "the model returned no answer")  # not "Done.": nothing was done
+        result = "".join(text).strip() or f"The task failed: {err}"
+        self.tasks[tid].update(state="done", result=result)
+        self.db.execute("DELETE FROM work WHERE id=?", (tid,))
+        if (m := TAG.search(task)) and (board := getattr(self.core, "board", None)) and \
+                (card := board.get(m[1])) and card["status"] not in ("done", "dropped"):  # unless it closed it itself
+            board.update(m[1], status="waiting" if err else "done",
+                         notes=(card["notes"] + f"\n{'Failed' if err else 'Result'}: {result[:600]}").strip())
+        if deliver == "decide":  # webhooks: the model may judge it not worth telling
+            if err or result.strip().upper().rstrip(".") == "SKIP":
+                logger.info("webhook {}: not delivered ({})", tid, err or "not worth telling")
+                return
+            urgent = result.upper().startswith("URGENT:")
+            where = await self.core.notify(result.split(":", 1)[1].strip() if urgent else result,
+                                           "high" if urgent else "normal")
+            logger.info("webhook {}: {}", tid, where)
+        elif deliver.startswith("watch:"):
+            if err or not watched(result):  # not yet (or the check failed): next check as scheduled
+                logger.info("watch {}: not yet{}", deliver[6:], f" ({err})" if err else "")
+                return
+            self.db.execute("UPDATE jobs SET enabled=0 WHERE id=?", (deliver[6:],))  # done once: off
+            logger.info("watch {} came true", deliver[6:])
+            await self.core.notify(watched(result), "high")
+        elif deliver == "notify":
+            from ah.agent import desk, report
+
+            result = report.strip_promise(result)
+            if told and not err and not report.is_report(result):
+                # It already reached them itself (the reminder went out with notify); its closing words are a
+                # status line, "Done. Reminder sent to your phone", not something to send as a second message.
+                logger.info("task {}: already told them itself; not sending its status: {}", tid, result[:120])
+                return
+            if INITIATIVE in task:  # its own idea, not something they asked for
+                if err or (tools_ok and not any(tools_ok)):  # every attempt failed: nothing worth their time
+                    logger.info("initiative work {} failed; not telling them: {}", tid, (err or result)[:160])
+                    return
+                if not report.is_report(result) or len(result) < report.INITIATIVE_REPORT_CHARS:
+                    # a note, not an announcement: never read out at the desk, never a PDF
+                    await desk.message_owner(self.core, result, silent=True)
+                    return
+            if not err and report.is_report(result):  # a brief, research: spoken summary + PDF on Telegram
+                logger.info("task {}: delivering a report", tid)
+                await report.deliver(self.core, result)
+            else:
+                await self.core.notify(result, "normal")

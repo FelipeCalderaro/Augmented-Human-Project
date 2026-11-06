@@ -14,6 +14,19 @@ type Conn = { url: string; token: string };
 export default function Avatar() {
   const [conn, setConn] = useState<Conn | null>(null);
   const [err, setErr] = useState("");
+  // Hidden (Show the avatar at start: off, or the tray) is a veil, set in AgentView: until the room connects that
+  // isn't mounted, and "waiting for ah-core: Failed to fetch" sat on screen, retrying every 2 s, whenever ah-core
+  // was down or restarting. The status line obeys the veil too.
+  const [veiled, setVeiled] = useState(false);
+  useEffect(() => {
+    if (!inTauri) return;
+    let un: (() => void) | undefined;
+    import("@tauri-apps/api/core").then(({ invoke }) => invoke<boolean>("avatar_veiled").then(setVeiled, () => {}));
+    import("@tauri-apps/api/event").then(({ listen }) => listen<{ action: string; down?: boolean }>("shell", ({ payload }) => {
+      if (payload.action === "veil") setVeiled(!!payload.down);
+    }).then((u) => { un = u; }));
+    return () => un?.();
+  }, []);
 
   const fetchToken = () =>
     api<Conn>("/api/livekit/token", { method: "POST" }).then(setConn, (e) => {
@@ -25,7 +38,7 @@ export default function Avatar() {
     api("/api/settings").then((c) => applyTheme(c.ui?.theme), () => {});
   }, []);
 
-  if (!conn) return <div className="avatar-status">{err ? `waiting for ah-core: ${err}` : "connecting…"}</div>;
+  if (!conn) return veiled ? null : <div className="avatar-status">{err ? `waiting for ah-core: ${err}` : "connecting…"}</div>;
   return (
     <LiveKitRoom
       serverUrl={conn.url}
@@ -37,7 +50,7 @@ export default function Avatar() {
       onDisconnected={() => { setConn(null); setTimeout(fetchToken, 1000); }} // AVT-02: reconnect
     >
       <RoomAudioRenderer />
-      <AgentView />
+      <AgentView veiled={veiled} />
     </LiveKitRoom>
   );
 }
@@ -69,7 +82,7 @@ function dragOrClick(onClick: () => void) {
   };
 }
 
-function AgentView() {
+function AgentView({ veiled }: { veiled: boolean }) {
   const room = useRoomContext();
   const canvas = useRef<HTMLCanvasElement>(null);
   const sphere = useRef<AvatarRenderer | null>(null);
@@ -77,7 +90,9 @@ function AgentView() {
   const [muted, setMuted] = useState(false);
   // Tray → Show / hide avatar veils the window instead of hiding it: a hidden WebView2 stopped sending the mic,
   // and this window is the only one in the voice room. Transparent and click-through (set by the shell), still live.
-  const [veiled, setVeiled] = useState(false);
+  // Veiled (Show the avatar at start: off, or hidden from the tray), only the voice runs: no orb or VRM is loaded
+  // or drawn, and nothing polls for its look. It loads when shown.
+  const [hideInGame, setHideInGame] = useState(true); // avatar.hide_in_game: veiled while gaming, back to speak
   const { agent, audioTrack, state: lkState } = useVoiceAssistant();
   const { attributes } = useParticipantAttributes({ participant: agent });
   const { microphoneTrack } = useLocalParticipant();
@@ -86,10 +101,11 @@ function AgentView() {
 
   // Which avatar: the orb, or a VRM model from models\avatars (Settings → Appearance → avatar).
   const [model, setModel] = useState<ArrayBuffer | null | undefined>(undefined);
-  useEffect(() => { loadModel().then(setModel, () => setModel(null)); }, []);
+  useEffect(() => { if (!veiled && model === undefined) loadModel().then(setModel, () => setModel(null)); }, [veiled]);
+  const stateNow = useRef<AgentState>("idle");
 
   useEffect(() => {
-    if (model === undefined) return;
+    if (model === undefined || veiled) return;
     let alive = true;
     const orb = () => createOrb(canvas.current!, setCaption);
     const make: Promise<AvatarRenderer> = model
@@ -99,21 +115,22 @@ function AgentView() {
           return orb();
         })
       : Promise.resolve(orb());
-    make.then((r) => { if (alive) sphere.current = r; else r.dispose(); });
+    make.then((r) => { if (alive) { sphere.current = r; r.setState(stateNow.current); } else r.dispose(); });
     // The orb wears the active persona's color; a persona switch re-tints it within a few seconds, and edits to
     // Settings → Appearance → Orb states show up as quickly.
     const tint = () => {
       api("/health").then((h) => h.persona?.color && sphere.current?.setTint(h.persona.color), () => {});
-      api("/api/settings").then((c) => sphere.current?.configure(c.avatar?.orb ?? {}), () => {});
+      api("/api/settings").then((c) => { sphere.current?.configure(c.avatar?.orb ?? {}); setHideInGame(c.avatar?.hide_in_game ?? true); }, () => {});
     };
     tint();
     const t = setInterval(tint, 5000);
     return () => { alive = false; clearInterval(t); sphere.current?.dispose(); sphere.current = null; };
-  }, [model]);
+  }, [model, veiled]);
 
   const forced = new URLSearchParams(location.search).get("state"); // dev: preview a state
   const state = (forced ?? (muted ? "muted" : attributes?.["ah.state"] ?? (lkState === "speaking" ? "speaking" : "idle"))) as AgentState;
-  useEffect(() => { sphere.current?.setState(agent || forced ? state : "error"); }, [state, agent]);
+  stateNow.current = agent || forced ? state : "error";
+  useEffect(() => { sphere.current?.setState(stateNow.current); }, [state, agent]);
   useEffect(() => { sphere.current?.setLevel(state === "speaking" ? agentLevel : state === "listening" ? micLevel : 0); },
     [agentLevel, micLevel, state]);
 
@@ -157,20 +174,15 @@ function AgentView() {
         else if (payload.action === "stop") rpc("ah.control", "stop");
         else if (payload.action === "new_conversation") rpc("ah.control", "new_conversation");
         else if (payload.action === "ptt") rpc("ah.ptt", { down: payload.down });
-        else if (payload.action === "veil") setVeiled(!!payload.down);
-      }).then((u) => {
-        un = u;
-        // The veil may have been set before this listened (Show the avatar at start: off): ask for it.
-        import("@tauri-apps/api/core").then(({ invoke }) => invoke<boolean>("avatar_veiled").then(setVeiled, () => {}));
-      }));
+      }).then((u) => { un = u; }));  // the veil: Avatar listens, it outlives the room
     return () => un?.();
   }, [agent, muted]);
 
   return (
-    <div className="avatar iw-root" style={veiled ? { opacity: 0 } : undefined}
+    <div className="avatar iw-root" style={veiled ? { opacity: 0 } : hideInGame && state === "gaming" ? { opacity: 0, pointerEvents: "none" } : undefined}
       onMouseMove={(e) => sphere.current?.lookAt((e.clientX / innerWidth) * 2 - 1, (e.clientY / innerHeight) * 2 - 1)}>
       {/* A canvas can't switch from a 2D to a WebGL context: a new element per renderer. */}
-      <canvas key={model ? "vrm" : "orb"} ref={canvas} className="sphere" {...dragOrClick(() => rpc("ah.click", {}))} />
+      <canvas key={veiled ? "off" : model ? "vrm" : "orb"} ref={canvas} className="sphere" {...dragOrClick(() => rpc("ah.click", {}))} />
       {state === "muted" && <div className="slash" />}{/* "discord" is its own state now: in a call, not muted */}
       {caption && <div className="caption">{caption}</div>}
       <div className="controls">

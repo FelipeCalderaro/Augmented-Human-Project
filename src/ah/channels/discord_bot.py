@@ -904,6 +904,10 @@ class DiscordBot:
         mentions_owner = owner and any(str(u.id) == owner for u in m.mentions)
         if m.guild is None or mentions_owner or (self.bot.user and self.bot.user in m.mentions):
             where = f"{m.guild.name} #{getattr(m.channel, 'name', '?')}" if m.guild else "DM"
+            if mentions_owner and str(m.author.id) != owner:  # someone reached out to them: relationship cadence
+                with contextlib.suppress(Exception):  # never in the way of the message itself
+                    from ah.agent import graph
+                    graph.touch(self.core.agent.db, _user_name(m.author), "discord")
             self.inbox.append({"ts": m.created_at.timestamp(), "where": where, "from": _user_name(m.author),
                                "text": m.clean_content[:500], "link": m.jump_url})
 
@@ -1159,6 +1163,13 @@ class DiscordBot:
             if (attachment.content_type or "").startswith("audio/"):
                 transcript = await self.transcribe_file(await attachment.read())
                 text = f"{text}\n(voice message) {transcript}".strip()
+            elif str(m.author.id) == str(self.cfg.owner_id):  # files from others in a server are never kept
+                from ah.agent import documents
+
+                if not documents.too_big(attachment.size):
+                    data = await attachment.read()
+                    note = await documents.keep(self.core, attachment.filename, data)
+                    text = f"{text}\n{note}".strip()
 
         if not text:
             return
@@ -1632,6 +1643,9 @@ class DiscordBot:
                     _user_name(user),
                 )
                 return
+            if getattr(self.core, "unloaded_for", ""):  # game unload mode: no ASR until the game ends
+                logger.debug("Discord speech ignored: models unloaded, user={}", _user_name(user))
+                return
 
             # Everyone in the call is recorded here, friends included: only with privacy.store_audio on (12.2),
             # and never into the repository.
@@ -1702,6 +1716,10 @@ class DiscordBot:
                 )
                 return
 
+            if str(uid) != str(self.cfg.owner_id):  # talked in a call together: relationship cadence (who, not what)
+                with contextlib.suppress(Exception):
+                    from ah.agent import graph
+                    graph.touch(self.core.agent.db, _user_name(user), "discord call")
             # Away mode, in code like LEAVE: the owner switches it; anyone else saying the owner's name while away
             # is told and their words passed on, addressed to the persona or not.
             if str(uid) == str(self.cfg.owner_id):

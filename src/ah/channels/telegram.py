@@ -67,6 +67,9 @@ async def ask_agent(core, text: str, approve, react=None) -> str:
 
 
 LIVE: dict = {}  # the live share in progress: until, where it last reacted (lat, lon, place, at), busy
+# "You'll be back around 18:00" (2026-10-31, twice, after checking the calendar): nobody had said so.
+NO_GUESS = ("Never guess where I'm going, why, or when I'll be back or leave: say only what the calendar, the "
+            "weather and the map show.")
 
 
 def _km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -78,20 +81,33 @@ def _km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 12742 * math.asin(math.sqrt(a))
 
 
-async def live_moved(core, approve, send, now: float | None = None) -> str:
+async def live_moved(core, approve, send, now: float | None = None, until: float = 0) -> str:
     """A live-location update. Arriving somewhere (the place changed) gets a reaction at once; moving on, past
     phone.live_move_km and at most every phone.live_every_min (Settings), gets one only if the agent thinks it
-    matters (else it answers SKIP). Returns what was sent, "" for nothing."""
+    matters (else it answers SKIP). Returns what was sent, "" for nothing. `until`: when the share ends, from the
+    update itself, so extending it (15 min → 1 h edits the same message) or an ah-core restart mid-share still
+    follows it (2026-10-30: extended to an hour, every update after the first 15 min was ignored)."""
     import time as _t
 
     now = now or _t.time()
     s = phone.load()
+    if until > now and s.get("lat") is not None:
+        if not LIVE or now > LIVE.get("until", 0):  # not followed yet: from here on
+            LIVE.clear()
+            LIVE.update(lat=s["lat"], lon=s["lon"], place=s.get("place", "away"), at=now)
+        LIVE["until"] = until
     if not LIVE or LIVE.get("busy") or now > LIVE["until"] or s.get("lat") is None:
+        logger.info("live location update: no share being followed ({})", "busy" if LIVE.get("busy") else
+                    "ended" if LIVE else "none started since ah-core started")
         return ""
     place, km = s.get("place", "away"), _km(LIVE["lat"], LIVE["lon"], s["lat"], s["lon"])
     arrived = place != LIVE["place"] and place not in ("away", "unknown")
     ph = core.cfg.phone
-    if not arrived and (km < ph.live_move_km or now - LIVE["at"] < ph.live_every_min * 60):
+    quiet = not arrived and (km < ph.live_move_km or now - LIVE["at"] < ph.live_every_min * 60)
+    # Updates come every ~30 s: only reactions at INFO (70 "quiet" lines per trip drowned the log, 2026-10-31).
+    logger.log("DEBUG" if quiet else "INFO", "live location update: {} ({:.2f} km since the last reaction, "
+               "{:.0f} min ago){}", place, km, (now - LIVE["at"]) / 60, ": quiet" if quiet else ": reacting")
+    if quiet:
         return ""
     LIVE.update(lat=s["lat"], lon=s["lon"], place=place, at=now, busy=True)
     try:
@@ -106,7 +122,7 @@ async def live_moved(core, approve, send, now: float | None = None) -> str:
         reply = await ask_agent(core, (
             f"(Live location update, {left} min of sharing left: {what}. If it matters for what's coming up (an event "
             f"and the time to get there, the weather here, something I should know nearby), tell me in one short line. "
-            f"If not, answer exactly: SKIP)"), approve)
+            f"{NO_GUESS} If not, answer exactly: SKIP)"), approve)
         if reply.strip().upper().rstrip(".") in ("SKIP", "…", ""):
             return ""
         await send(reply)
@@ -141,7 +157,7 @@ async def location_turn(core, live_min: int, approve, react=None) -> str:
         f"(I just shared {kind} with you on Telegram: {s.get('place', 'unknown')}, {where}."
         f"{hint} React briefly and usefully to where I am: what it means for what's coming up (the next event and "
         f"how long to get there, the weather here), or something worth knowing nearby. Don't just repeat the "
-        f"address back.)"), approve, react)
+        f"address back. {NO_GUESS})"), approve, react)
 
 
 class Telegram:
@@ -214,9 +230,10 @@ class Telegram:
             elif "message" in u:
                 await self._message(u["message"])
             elif "edited_message" in u and str(u["edited_message"].get("from", {}).get("id", "")) == self.owner:
-                if self._location(u["edited_message"]):  # live location moving: followed, said only when it matters
+                if self._location(m := u["edited_message"]):  # live location moving: followed, said when it matters
                     send = lambda t: self.call("sendMessage", {"chat_id": self.owner, "text": t[:4096]})  # noqa: E731
-                    asyncio.create_task(live_moved(self.core, self.ask, send))
+                    until = m.get("date", 0) + int((m.get("location") or {}).get("live_period") or 0)
+                    asyncio.create_task(live_moved(self.core, self.ask, send, until=until))
         except Exception:
             logger.exception("Telegram update {}", u.get("update_id"))
 
@@ -248,7 +265,21 @@ class Telegram:
             await self.call("sendChatAction", {"chat_id": chat, "action": "typing"})
             heard = await notes.transcribe(self.core, await self._download(media["file_id"]))
             text, spoken = f"{text}\n{heard}".strip(), True
+        elif doc or m.get("photo"):  # a document or a picture: kept, and the agent told what it is and where
+            from ah.agent import documents
+
+            f = doc or m["photo"][-1]  # the largest size of the photo
+            if f.get("file_size", 0) > 20 * 2**20:
+                await self.call("sendMessage", {"chat_id": chat, "text": "That file is over Telegram's 20 MB limit "
+                                                                         "for bots; send it to my own account instead."})
+                return
+            await self.call("sendChatAction", {"chat_id": chat, "action": "typing"})
+            data = await self._download(f["file_id"])
+            note = await documents.keep(self.core, doc.get("file_name") or "photo.jpg", data)
+            text = f"{text}\n{note}".strip()
         if not text:
+            return
+        if await self._answer(text, chat):
             return
         logger.info("Telegram: message from the owner ({}, {} chars)", "voice/audio" if spoken else "text", len(text))
         await self.call("sendChatAction", {"chat_id": chat, "action": "record_voice" if spoken else "typing"})
@@ -285,8 +316,24 @@ class Telegram:
                    {"text": "No", "callback_data": f"ap:{approval['id']}:n"}]
         if approval.get("can_trust"):  # the trust ledger: approved every time lately
             buttons.append({"text": "Always", "callback_data": f"ap:{approval['id']}:a"})
-        await self.call("sendMessage", {"chat_id": self.owner, "text": f"Approve? {approval['summary']}",
+        from ah.agent.core import approval_text
+        await self.call("sendMessage", {"chat_id": self.owner, "text": f"{approval_text(approval)}\nTap a button or reply yes or no.",
                                         "reply_markup": {"inline_keyboard": [buttons]}})
+
+    async def _answer(self, text: str, chat) -> bool:
+        """A short typed (or spoken, in a voice note) yes / no answers the open approval, like the buttons. Anything
+        else is a new message, and the approval stays open until it times out (denied)."""
+        from ah.voice.addressing import ALWAYS, approval_answer
+
+        ag = self.core.agent
+        pend = ag.pending_approval("telegram") or ag.pending_approval("background")
+        if not pend or len(text.split()) > 4 or (yes := approval_answer(text)) is None:
+            return False
+        always = yes and bool(ALWAYS.search(text)) and pend.risk == "outbound" and ag.trust_offer(pend.tool)
+        done = ag.resolve(pend.id, yes, always=always)
+        await self.call("sendMessage", {"chat_id": chat, "text": ("Approved." if yes else "Declined.") if done
+                                        else "Already decided or expired."})
+        return True
 
     async def _callback(self, q: dict) -> None:
         if str(q.get("from", {}).get("id", "")) != self.owner:

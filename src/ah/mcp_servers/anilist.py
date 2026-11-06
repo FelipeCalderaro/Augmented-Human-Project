@@ -281,7 +281,12 @@ async def list_entries(kind: str, status: list[str] | None, user: str = "") -> t
     c = (await ask(LIST, auth=True, type=kind.upper(), status=status, **v)).get("MediaListCollection")
     if not c:
         raise RuntimeError(f"{user or 'That'} list is private, or there's no AniList user by that name.")
-    return c["user"]["name"], [e for lst in c["lists"] for e in lst["entries"]]
+    # Once per title: a title in a custom list comes back again under it (17 "watching", really 9: 2026-11-04).
+    seen: dict[int, dict] = {}
+    for lst in c["lists"]:
+        for e in lst["entries"]:
+            seen.setdefault(e["media"]["id"], e)
+    return c["user"]["name"], list(seen.values())
 
 
 @server.tool()
@@ -333,9 +338,21 @@ async def anilist_recommend(kind: str = "ANIME", genre: str = "", user: str = ""
                      f"{info[i]['siteUrl']}" for i in best) or "No new recommendations found."
 
 
-SAVE = """mutation ($id: Int, $status: MediaListStatus, $progress: Int, $score: Float) {
-  SaveMediaListEntry(mediaId: $id, status: $status, progress: $progress, score: $score) {
+# scoreRaw is always 0-100; `score` is in the user's own format (a 10-point 7.5 is 7.5/100 on a 100-point profile)
+SAVE = """mutation ($id: Int, $status: MediaListStatus, $progress: Int, $score: Int) {
+  SaveMediaListEntry(mediaId: $id, status: $status, progress: $progress, scoreRaw: $score) {
     status progress score media { title { romaji english } episodes chapters } } }"""
+
+
+def on_list(query: str, entries: list[dict]) -> dict | None:
+    """The title on their own list that the words name, what they're watching first: "Blue Box" is the Season 2
+    they're on, not the global search's top hit (season 1, which then got added to the list).
+    ponytail: substring match on titles; fuzzy matching if nicknames ("SAO") need to work."""
+    q = " ".join(query.casefold().split())
+    hits = [e for e in entries if any(q in " ".join((t or "").casefold().split())
+                                      for t in e["media"]["title"].values())]
+    hits.sort(key=lambda e: e["status"] not in ("CURRENT", "REPEATING"))
+    return hits[0]["media"] if hits else None
 
 
 @server.tool()
@@ -343,12 +360,13 @@ async def anilist_update(title_query: str, kind: str = "ANIME", progress: int = 
                          score: float = -1) -> str:
     """Change the user's own list: set episodes/chapters done (progress), status (CURRENT, PLANNING, COMPLETED,
     PAUSED, DROPPED, REPEATING) and/or score (0-10). Adds the title to the list if it isn't there."""
-    await viewer()
-    found = (await ask(MEDIA, q=title_query, type=kind.upper())).get("Page", {}).get("media") or []
+    _, entries = await list_entries(kind, None)
+    mine = on_list(title_query, entries)
+    found = [mine] if mine else (await ask(MEDIA, q=title_query, type=kind.upper())).get("Page", {}).get("media") or []
     if not found:
         return f"Nothing on AniList matches {title_query!r}."
     v = {"id": found[0]["id"], "status": status.upper() or None,
-         "progress": progress if progress >= 0 else None, "score": score if score >= 0 else None}
+         "progress": progress if progress >= 0 else None, "score": round(score * 10) if score >= 0 else None}
     e = (await ask(SAVE, auth=True, **v))["SaveMediaListEntry"]
     total = e["media"].get("episodes") or e["media"].get("chapters") or "?"
     return f"Saved: {title(e['media']['title'])} is {e['status'].lower()}, {e['progress']}/{total}" + (

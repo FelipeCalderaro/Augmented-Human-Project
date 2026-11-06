@@ -2,7 +2,7 @@
 
 livekit_server = "1.13.9"
 uv = "0.12.20"  # bundled in the installer: makes the Python environment on first run, runs uvx MCP servers
-llama_cpp = "b11476"
+llama_cpp = "b12032"  # b11960+: /v1/systemone for the decision model (agent/decide.py)
 llama_cpp_cuda = "13.4"
 
 cosyvoice_commit = "074ca6dc9e80a2f424f1f74b48bdd7d3fea531cc"

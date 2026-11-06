@@ -28,6 +28,7 @@ dependencies = [
     "davey>=0.1.6",
     "telethon>=1.45.0",
     "py-tgcalls>=3.0.0",
+    "pypdf>=6.21.4",
 ]
 
 [project.scripts]

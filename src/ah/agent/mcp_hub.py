@@ -48,7 +48,10 @@ class Tool:
     timeout_s: float
 
     def openai(self) -> dict:
-        return {"type": "function", "function": {"name": self.llm_name, "description": self.description[:1024],
+        # The first paragraph, at most 400 chars: desktop-commander's run to 1k+ each (usage notes, caveats), and
+        # 89 tools in the prompt were 15k of a 9B's ~20k-token context (2026-10-30). The parameters say the rest.
+        short = " ".join(re.split(r"\n\s*\n", self.description.strip())[0].split())[:400]
+        return {"type": "function", "function": {"name": self.llm_name, "description": short,
                                                  "parameters": self.schema or {"type": "object", "properties": {}}}}
 
 
@@ -257,10 +260,11 @@ def _llm_name(server: str, tool: str) -> str:
 
 
 def _expand(v):
-    """${VAR} in config values, from the environment or `.env`, so tokens never sit in mcp.json."""
+    """${VAR} in config values, from the environment or `.env`, so tokens never sit in mcp.json. ${AH_ROOT} is the
+    install folder, so a shipped mcp.json works wherever it's installed."""
     if isinstance(v, dict):
         return {k: _expand(x) for k, x in v.items()}
     if isinstance(v, str):
-        env = {**env_file(), **os.environ}
+        env = {"AH_ROOT": str(ROOT), **env_file(), **os.environ}
         return re.sub(r"\$\{(\w+)\}", lambda m: env.get(m[1], m[0]), os.path.expandvars(v))
     return v

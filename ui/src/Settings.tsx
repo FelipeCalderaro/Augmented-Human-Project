@@ -3,24 +3,34 @@ import { createContext, useContext, useEffect, useRef, useState, type ReactNode 
 import { invoke } from "@tauri-apps/api/core";
 import { api, coreInfo, inTauri, sse } from "./api";
 import { Button, Field, Meter, Panel, Segmented, Select, Switch, Table, Tag, type Tone } from "./ds";
-import { meta, needsRestart, RESTART_SECTIONS, SECTION_TITLES, type Meta } from "./fields";
+import { meta, needsRestart, RESTART_SECTIONS, SECTION_TITLES, type Meta, type Opt } from "./fields";
+import { GlideMenu, type GItem, type GStep } from "./Memory";
 import { DEFAULT_LOOK, mergeLooks, ORB_ANIMATIONS, type AgentState, type OrbLook } from "./orb";
 import Hotkeys from "./Hotkeys";
 import PersonaTab from "./Persona";
 import Flow from "./Flow";
+import Senses from "./Senses";
+import ModelMap from "./ModelMap";
 import Board from "./Board";
 import Budget from "./Budget";
-import Brain from "./Brain";
-import { openConsole } from "./Console";
+import { SensorPanel } from "./Presence";
+import Shard from "./Shard";
+import Setup, { DownloadDialog } from "./Setup";
+import { GameWatcher, PersonaLines } from "./Profiles";
+
+const HF_STEPS = ["Make a free account at huggingface.co (or sign in).",
+  "Open the model's page (link above) and accept its terms.",
+  "Create a token: huggingface.co/settings/tokens → New token → type Read.",
+  "Paste the token below. It's saved in this PC's .env file only and never shown again."];
 
 /** The active persona's name: the system is generic, the persona is who it talks as. */
 const PersonaName = createContext("the persona");
 
-type Tab = { id: string; group: string; sections?: string[]; title: string; lede: string };
-const TABS: Tab[] = [
+export type Tab = { id: string; group: string; sections?: string[]; title: string; lede: string };
+export const TABS: Tab[] = [
   { id: "Chat", group: "Talk", title: "Chat", lede: "Type to {name}. Same persona and memory as voice, its own session." },
   { id: "Persona", group: "Talk", title: "Persona", lede: "Who the system is: character, voice and color. Switch any time; each persona keeps its own conversations." },
-  { id: "Companion", group: "Talk", sections: ["general", "companion", "autonomy", "senses"], title: "Companion", lede: "How {name} greets you and when it starts a conversation on its own." },
+  { id: "Companion", group: "Talk", sections: ["general", "companion", "autonomy", "senses", "proactive"], title: "Companion", lede: "How {name} greets you and when it starts a conversation on its own." },
   { id: "Behaviour", group: "Voice", sections: ["addressing", "speaker", "turn", "speculation", "asr"], title: "Listening", lede: "When {name} listens, whose voice counts, and how fast the reply starts." },
   { id: "Voices", group: "Voice", sections: ["tts"], title: "Speech", lede: "Text-to-speech engines. Which voice they speak in belongs to the persona." },
   { id: "Audio", group: "Voice", sections: ["audio", "bargein", "vad"], title: "Audio", lede: "Your voiceprint, echo, and interrupting." },
@@ -29,18 +39,20 @@ const TABS: Tab[] = [
   { id: "Tools", group: "Brain", title: "Tools", lede: "Everything {name} can do: its own tools, and those of the MCP servers in config\\mcp.json. It calls them when a request needs them; outbound and destructive ones ask first." },
   { id: "Board", group: "Brain", title: "Board", lede: "What {name} and you are working on, per project: the same cards {name} plans, moves and completes. Drag a card or use its buttons; approvals waiting on you are at the top of Waiting." },
   { id: "Budget", group: "Brain", title: "Budget", lede: "The tokens {name} spends: per day and hour, where they go, the heaviest runs, speed and GPU time, and what the same traffic would cost on paid Claude models." },
-  { id: "Brain", group: "Brain", title: "Brain", lede: "Everything behind the scenes, live: what's arriving, what {name} decided and why, what it's holding back or waiting on, what it has learned of your habits, and what it remembers." },
   { id: "Flow", group: "Brain", title: "Flow", lede: "{name}'s parts at work, live: senses, decisions, tools and messages moving between them. A quiet node is idle; a red one just failed." },
+  { id: "Senses", group: "Brain", title: "Senses", lede: "What your phone and watch are sending {name} right now, message by message: who's connected, each value with its recent trend, and anything the hub rejected." },
+  { id: "Map", group: "Brain", title: "Model map", lede: "Every ML model behind {name}, laid out like a floor plan and wired the way their outputs feed each other. Click one to see what it actually decided: each language model step's prompt, cache, speed, tools and words, d1's probabilities, the turn and voiceprint scores." },
   { id: "Schedule", group: "Brain", title: "Schedule", lede: "Everything {name} does at a set time: your reminders and calls, and its own daily rhythm. Create, change, switch off or delete them here." },
   { id: "Tuning", group: "Brain", sections: ["harness"], title: "Self-tuning", lede: "Each night {name} replays the replies that missed, tests better rules for them, and proposes the winners. Nothing changes until you accept." },
   { id: "Integrations", group: "Connections", sections: ["telegram", "phone", "hub", "discord", "calendar", "anilist", "money", "steam", "scheduler"], title: "Integrations", lede: "Everything {name} is connected to: how it reaches you, what it can see, and the keys each one needs. Keys go to .env and are never shown again." },
-  { id: "Profiles", group: "System", sections: ["games", "presence"], title: "Profiles", lede: "Desk and Game: how {name} behaves while you play, and when you count as away." },
+  { id: "Profiles", group: "System", sections: ["games", "phrases", "presence"], title: "Profiles", lede: "Desk and Game: the game watcher, unloading the models for heavy games, what {name} says around it, and when you count as away." },
+  { id: "Setup", group: "System", title: "Setup", lede: "Everything this install downloads, one button each: the language runtime, hearing, voices. Each says its size, source and licence first, and whether it needs a Hugging Face login." },
   { id: "Hotkeys", group: "System", title: "Hotkeys", lede: "Global shortcuts. They work while a game has focus." },
   { id: "Privacy", group: "System", sections: ["privacy"], title: "Privacy", lede: "What is kept, and for how long." },
   { id: "Logs", group: "System", title: "Logs", lede: "Every log in the logs folder, live." },
   { id: "Appearance", group: "System", sections: ["avatar"], title: "Appearance", lede: "Theme, avatar and starting with Windows." },
 ];
-const GROUPS = [...new Set(TABS.map((t) => t.group))];
+export const GROUPS = [...new Set(TABS.map((t) => t.group))];
 const ALL_SECTIONS = TABS.flatMap((t) => t.sections ?? []);
 const tabOf = (section: string) => TABS.find((t) => t.sections?.includes(section))!;
 
@@ -48,59 +60,26 @@ export function applyTheme(theme?: string) {
   document.documentElement.dataset.theme = theme === "light" ? "light" : "dark";
 }
 
-export default function Settings() {
-  const [saved, setTab] = useState(() => { try { return localStorage.getItem("settings.tab") ?? "Chat"; } catch { return "Chat"; } });
-  const [query, setQuery] = useState("");
+/** One settings page, shown inside the console's main area (settings and the console are one window now).
+ *  `query` set: the search across every setting instead. `onOpen` moves to another page. */
+export function SettingsPage({ tab: saved, query = "", onOpen }: { tab: string; query?: string; onOpen: (id: string) => void }) {
   const [health, setHealth] = useState<any>(null);
   const poll = () => api("/health").then(setHealth, () => setHealth(null));
   useEffect(() => {
-    api("/api/settings").then((c) => applyTheme(c.ui?.theme), () => {});
     poll();
     const t = setInterval(poll, 5000);
     return () => clearInterval(t);
   }, []);
-  const open = (id: string) => {
-    setTab(id); setQuery("");
-    try { localStorage.setItem("settings.tab", id); } catch {}
-  };
-  // On a narrow window the tabs are a scrolling strip: keep the current one in sight. (Braces: WebView2's
-  // scrollIntoView returns a Promise, and an effect must not return it.)
-  const current = TABS.find((t) => t.id === saved) ?? TABS[0];
+  const open = onOpen;
   // Render from the tab that exists: a saved "Awareness" (renamed Brain) matched no view and crashed the page.
+  const current = TABS.find((t) => t.id === saved) ?? TABS[0];
   const tab = current.id;
-  useEffect(() => { document.querySelector(".navitem--on")?.scrollIntoView({ block: "nearest", inline: "nearest" }); }, [tab]);
   const name = health?.persona?.name ?? "the persona";
   const q = query.trim();
 
   return (
     <PersonaName.Provider value={name}>
-    <div className="iw-root shell">
-      <aside className="rail">
-        <div className="brand">
-          <div className="iw-eyebrow">Augmented Human</div>
-          <div className="brand__name iw-slab">
-            <span className="swatch swatch--brand" style={{ background: health?.persona?.color ?? "var(--ink-3)" }} />
-            {health?.persona?.name ?? "—"}
-          </div>
-          <div className="iw-eyebrow">active persona · local</div>
-          <Button size="sm" variant="primary" onClick={openConsole}>Open console</Button>
-        </div>
-        <SystemStatus health={health} />
-        <div className="rail__search">
-          <Field prefix="/" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Find a setting"
-            aria-label="Find a setting" onKeyDown={(e) => e.key === "Escape" && setQuery("")} />
-        </div>
-        <nav className="rail__nav" aria-label="Settings sections">
-          {GROUPS.map((g) => (
-            <div key={g} className="navgroup">
-              <div className="iw-eyebrow navgroup__h">{g}</div>
-              {TABS.filter((t) => t.group === g).map((t) => (
-                <button key={t.id} className={`navitem ${!q && t.id === current.id ? "navitem--on" : ""}`}
-                  aria-current={!q && t.id === current.id ? "page" : undefined} onClick={() => open(t.id)}>{t.title}</button>))}
-            </div>))}
-        </nav>
-      </aside>
-      <main className="view">
+      <div className="view">
         {q ? <>
           <header className="view__head">
             <h1 className="iw-headline">Search</h1>
@@ -112,17 +91,19 @@ export default function Settings() {
             <h1 className="iw-headline">{current.title}</h1>
             <p className="iw-body-sm">{current.lede.replaceAll("{name}", name)}</p>
           </header>
-          {tab === "Persona" ? <PersonaTab onChanged={poll} /> : tab === "Models" ? <Models /> : tab === "Chat" ? <Chat />
+          {tab === "Persona" ? <PersonaTab onChanged={poll} /> : tab === "Models" ? <Models /> : tab === "Setup" ? <Setup onModels={() => open("Models")} /> : tab === "Chat" ? <Chat />
             : tab === "Tools" ? <Tools /> : tab === "Hotkeys" ? <Hotkeys />
-            : tab === "Speak" ? <Speak /> : tab === "Logs" ? <Logs /> : tab === "Brain" ? <Brain name={name} /> : tab === "Schedule" ? <Schedule /> : tab === "Flow" ? <Flow /> : tab === "Board" ? <Board name={name} /> : tab === "Budget" ? <Budget name={name} />
+            : tab === "Speak" ? <Speak /> : tab === "Logs" ? <Logs /> : tab === "Schedule" ? <Schedule /> : tab === "Flow" ? <Flow /> : tab === "Senses" ? <><Panel title="What it senses" index="§sense" meta="switch one off and its wire is cut">
+              <SensorPanel glyph={name[0] ?? "·"} /></Panel><Senses /></> : tab === "Map" ? <ModelMap /> : tab === "Board" ? <Board name={name} /> : tab === "Budget" ? <Budget name={name} />
+            : tab === "Companion" ? <><SectionEditor key={tab} sections={current.sections!} /><LocalOnly /></>
             : tab === "Integrations" ? <><Connections health={health} onChanged={poll} />
               <h2 className="group-h iw-eyebrow">Options</h2><SectionEditor key={tab} sections={current.sections!} /></>
             : tab === "Audio" ? <><VoiceChecks /><SectionEditor key={tab} sections={current.sections!} /></>
             : tab === "Tuning" ? <><Tuning /><SectionEditor key={tab} sections={current.sections!} /></>
+            : tab === "Profiles" ? <><GameWatcher /><PersonaLines /><SectionEditor key={tab} sections={current.sections!} /></>
             : <SectionEditor key={tab} sections={current.sections!} withTheme={tab === "Appearance"} withLanguage={tab === "Behaviour"} />}
         </>}
-      </main>
-    </div>
+      </div>
     </PersonaName.Provider>
   );
 }
@@ -130,11 +111,13 @@ export default function Settings() {
 /** The system at a glance: one summary line ("All systems OK" / "2 warnings"), the details folded under it (open by
  * itself when something's wrong). It used to fill the top of the rail, cut off ("mistral-small…"), and push the
  * sections below the fold. */
-function SystemStatus({ health }: { health: any }) {
+/** The rail's telemetry: ah-core, the language model, voice, the speech engines, issues in 24 h. */
+export function SystemStatus({ health }: { health: any }) {
   const issues = Object.entries((health?.issues ?? {}) as Record<string, number>);
   const lines: [string, Tone, string][] = [
     ["core", health ? "ok" : "err", health ? "up" : "down"],
-    ["llm", health?.llm === "loaded" ? "ok" : health ? "warn" : "idle", health?.model ?? "—"],
+    ["llm", health?.llm === "loaded" ? "ok" : health?.llm === "unloaded" ? "idle" : health ? "warn" : "idle",
+      health?.llm === "unloaded" ? "unloaded for a game" : health?.model ?? "—"],
     ["voice", health?.voice ? "ok" : health ? "warn" : "idle", health?.voice ? "in room" : "not joined"],
     ...Object.entries((health?.tts ?? {}) as Record<string, string>).map(([lang, d]) =>
       [`tts ${lang}`, d.includes("stock") ? "warn" : "ok", d] as [string, Tone, string]),
@@ -149,7 +132,8 @@ function SystemStatus({ health }: { health: any }) {
   };
   return (
     <details className="rail__status" open={open || (!!health && bad > 0)}>
-      <summary className="rail__status-sum" onClick={flip}>
+      <summary className="rail__status-sum" onClick={flip}
+        title={!health ? "Connecting to ah-core…" : bad ? `${bad} down` : warn ? `${warn} warning${warn > 1 ? "s" : ""}` : "All systems OK"}>
         <Tag tone={bad ? "err" : warn ? "warn" : health ? "ok" : "idle"} />
         <span>{!health ? "Connecting to ah-core…" : bad ? `${bad} down` : warn ? `${warn} warning${warn > 1 ? "s" : ""}` : "All systems OK"}</span>
       </summary>
@@ -166,60 +150,185 @@ function StatusLine({ label, tone, text }: { label: string; tone: Tone; text: st
 
 const FIT_TONE: Record<string, Tone> = { "Fits Game": "ok", "Fits Desk": "warn", "Too large": "err" };
 
+const ENGINE_NAME: Record<string, string> = { llama: "llama.cpp", lmstudio: "LM Studio", openrouter: "OpenRouter" };
+
+/** §01: which engine and model answer right now. Browse any engine's models and run one: engine and model switch
+ * in one go. OpenRouter falls back to a local engine when it can't answer or a spending limit is reached. */
 function Models() {
+  const [engine, setEngine] = useState("");
   const [data, setData] = useState<any>(null);
   const [busy, setBusy] = useState("");
   const [msg, setMsg] = useState<{ tone: Tone; text: string } | null>(null);
-  const load = () => api("/api/models").then(setData, (e) => setMsg({ tone: "err", text: e.message }));
+  const [q, setQ] = useState("");
+  const [freeOnly, setFreeOnly] = useState(true);
+  const [url, setUrl] = useState("");
+  const load = (e = engine) => api(`/api/models${e ? `?engine=${e}` : ""}`).then((d) => {
+    setData(d); setUrl((u) => u || d.lmstudio_url); if (!e) setEngine(d.engine);
+  }, (err) => setMsg({ tone: "err", text: err.message }));
   useEffect(() => { load(); }, []);
+  const browse = (e: string) => { setEngine(e); setData((d: any) => d && { ...d, models: [], engine: e }); load(e); };
 
-  const assign = async (id: string, override = false) => {
+  const run = async (id: string, override = false) => {
     setBusy(id);
-    setMsg({ tone: "run", text: `Loading ${id}.` });
+    const same = data.backend === engine;
+    setMsg({ tone: "run", text: same ? `Loading ${id}.` : `Switching to ${ENGINE_NAME[engine]} · ${id}.` });
     try {
-      await api("/api/profiles/desk", { method: "PUT", body: JSON.stringify({ model: id, override }) });
-      setMsg({ tone: "ok", text: `${id} is active.` });
-    } catch (e: any) { setMsg({ tone: "err", text: e.message }); }
+      if (same && engine !== "openrouter")  // the desk model of the engine already running: the hot swap
+        await api("/api/profiles/desk", { method: "PUT", body: JSON.stringify({ model: id, override }) });
+      else
+        await api("/api/llm/backend", { method: "PUT", body: JSON.stringify({ backend: engine, model: id, lmstudio_url: url }) });
+      setMsg({ tone: "ok", text: `${ENGINE_NAME[engine]} · ${id} is answering.` });
+    } catch (e: any) { setMsg({ tone: "err", text: `${e.message} The previous model is still in use.` }); }
     setBusy(""); load();
   };
 
   if (!data) return msg?.tone === "err"
     ? <p className="msg"><Tag tone="err" /> Couldn't read the models: {msg.text} <Button size="sm" onClick={() => { setMsg(null); load(); }}>Retry</Button></p>
-    : <p className="iw-mono">Reading the models folder…</p>;
-  const lmstudio = data.backend === "lmstudio", p = data.profiles;
-  const roles = (id: string) => [id === p.desk && "DESK", id === (p.game || "") && "GAME", id === p.persona?.model && p.persona.name.toUpperCase()]
-    .filter(Boolean) as string[];
+    : <Shard compact label="Reading the models" />;
+  const p = data.profiles, hosted = engine === "openrouter", active = engine === data.backend;
+  const chosen = data.chosen?.[engine];
+  const running = (m: any) => active && m.id === p.loaded;
+  const roles = (id: string) => active && !hosted ? [id === p.desk && "DESK", id === (p.game || "") && "GAME",
+    id === p.persona?.model && p.persona.name.toUpperCase()].filter(Boolean) as string[] : [];
+  const rows = data.models.filter((m: any) => (!hosted || !freeOnly || m.free)
+    && (!q || `${m.id} ${m.name}`.toLowerCase().includes(q.toLowerCase())));
+  const f = data.fallback;
   return (
     <div className="stack">
-      {data.error && <p className="msg"><Tag tone="err" /> {data.error}</p>}
-      <ModelProfiles data={data} reload={load} />
-      <Panel title="Installed models" index="§01.2" meta={`${data.models.length} found · ${data.dir}`}
-        actions={<Button size="sm" onClick={load}>Rescan</Button>}>
+      <Panel title="Engine" index="§01.0" meta={`answering now: ${ENGINE_NAME[data.backend]} · ${p.loaded || "—"}`}>
+        <div className="form-grid">
+          <label className="iw-field">
+            <span className="iw-eyebrow">Browse models of</span>
+            <Segmented label="Engine" value={engine} onChange={browse}
+              options={Object.entries(ENGINE_NAME).map(([value, label]) => ({ value, label: value === data.backend ? `${label} ●` : label }))} />
+          </label>
+          {engine === "lmstudio" && <Field label="LM Studio server" mono value={url} onChange={(e) => setUrl(e.target.value)}
+            hint="Its server must be running. If it requires a token, put LMSTUDIO_API_KEY=… in .env." />}
+        </div>
+        {f.fell_back && <p className="msg"><Tag tone="warn" /> On the local default: {f.fell_back}. It goes back to {ENGINE_NAME[f.wanted]} by itself once that's fixed (checked every 10 min).</p>}
+        <p className="iw-body-sm hint-line">Pick an engine to see its models, then <b>Run</b> one: the engine and the model switch together, and the
+          previous one keeps answering if the new one fails. ● marks the engine in use.</p>
+      </Panel>
+      {active && !hosted && <ModelProfiles data={data} reload={load} />}
+      <Panel title={hosted ? "OpenRouter models" : engine === "lmstudio" ? "LM Studio models" : "Installed models"} index="§01.2"
+        meta={hosted ? `${rows.length} of ${data.models.length} that call tools` : `${data.models.length} found${engine === "llama" ? ` · ${data.dir}` : ""}`}
+        actions={<Button size="sm" onClick={() => load()}>{hosted ? "Refresh" : "Rescan"}</Button>}>
         {msg && <p className="msg"><Tag tone={msg.tone} /> {msg.text}</p>}
-        <Table rows={data.models} rowKey={(m: any) => m.id} activeRow={(m: any) => m.id === p.loaded}
+        {data.error && <p className="msg"><Tag tone="err" /> {data.error}</p>}
+        {hosted && !data.openrouter_key && <p className="msg"><Tag tone="warn" /> No OpenRouter key yet: paste it in “OpenRouter, limits and fallback” below, then Run a model.</p>}
+        {hosted && <div className="or-tools">
+          <Field prefix="/" value={q} placeholder="Search: gemma, nemotron, qwen…" aria-label="Search OpenRouter models" onChange={(e) => setQ(e.target.value)} />
+          <Segmented label="Price" value={freeOnly ? "free" : "all"} onChange={(v) => setFreeOnly(v === "free")}
+            options={[{ value: "free", label: `Free · ${data.models.filter((m: any) => m.free).length}` }, { value: "all", label: `All · ${data.models.length}` }]} />
+          <span className="pc-micro or-tools__note">Free: $0, rate limited; their providers may keep prompts.</span>
+        </div>}
+        <Table rows={rows} rowKey={(m: any) => m.id} activeRow={running}
           columns={[
             { key: "name", label: "Model", render: (m: any) => <><div className="cell-strong">{niceName(m.name)}</div>
-              <div className="iw-mono cell-sub">{m.id}{m.label ? ` · ${m.label}` : ""}{!m.supported ? " · not supported by the installed runtime" : ""}</div></> },
-            { key: "quant", label: "Quant", mono: true },
-            { key: "vram_gb", label: "VRAM", align: "num", render: (m: any) => `${m.vram_gb.toFixed(1)} GB` },
-            { key: "fit", label: "Fits", render: (m: any) => <Tag tone={FIT_TONE[m.fit] ?? "idle"}>{m.fit.replace("Fits ", "").toUpperCase()}</Tag> },
+              <div className="iw-mono cell-sub">{m.id}{m.label && !hosted ? ` · ${m.label}` : ""}{!m.supported ? " · not supported by the installed runtime" : ""}</div></> },
+            ...(hosted ? [
+              { key: "price", label: "Price", render: (m: any) => m.free ? <Tag tone="ok">FREE</Tag>
+                : m.label === "price varies" ? <span className="cell-sub">varies per request</span>
+                : <span className="iw-mono">${m.price_in} · ${m.price_out}<span className="cell-sub"> /M in·out</span></span> },
+              { key: "context_length", label: "Context", align: "num" as const, render: (m: any) => `${Math.round(m.context_length / 1000)}k` },
+            ] : [
+              { key: "quant", label: "Quant", mono: true },
+              { key: "vram_gb", label: "VRAM", align: "num" as const, render: (m: any) => `${m.vram_gb.toFixed(1)} GB` },
+              { key: "fit", label: "Fits", render: (m: any) => <Tag tone={FIT_TONE[m.fit] ?? "idle"}>{m.fit.replace("Fits ", "").toUpperCase()}</Tag> },
+            ]),
             { key: "role", label: "Used for", render: (m: any) => <span className="row-gap">
-              {m.id === p.loaded && <Tag tone="run">LOADED</Tag>}{roles(m.id).map((r) => <Tag key={r} tone="ok">{r}</Tag>)}</span> },
-            { key: "act", label: "", render: (m: any) => m.id === p.desk ? null
-              : <Button size="sm" disabled={!!busy || !m.supported || m.fit === "Too large"}
-                  title={m.fit === "Too large" ? "Needs more VRAM than this GPU has" : "Make it the desk model and load it"}
-                  onClick={() => assign(m.id, !m.tools_ok && confirm("Chat only, not for tools. Assign anyway?"))}>
-                  {busy === m.id ? "Loading…" : "Use at desk"}</Button> },
+              {running(m) && <Tag tone="run">RUNNING</Tag>}{m.id === chosen && !running(m) && <Tag tone="plain">CHOSEN</Tag>}
+              {roles(m.id).map((r) => <Tag key={r} tone="ok">{r}</Tag>)}
+              {m.vision && <span title="Reads photos and scanned pages"><Tag tone="plain">VISION</Tag></span>}</span> },
+            { key: "act", label: "", render: (m: any) => running(m) ? null
+              : <Button size="sm" disabled={!!busy || !m.supported || m.fit === "Too large" || (hosted && !data.openrouter_key)}
+                  title={hosted && !data.openrouter_key ? "Add the OpenRouter key first" : m.fit === "Too large" ? "Needs more VRAM than this GPU has" : `Run it on ${ENGINE_NAME[engine]}`}
+                  onClick={() => run(m.id, !m.tools_ok && confirm("Chat only, not for tools. Run anyway?"))}>
+                  {busy === m.id ? "Starting…" : "Run"}</Button> },
           ]} />
-        <p className="iw-body-sm hint-line">{lmstudio
-          ? <>Models come from LM Studio. Download them there; using one loads it in LM Studio.</>
+        <p className="iw-body-sm hint-line">{hosted
+          ? <>Hosted models only answer with a key (below). Prompts go to OpenRouter and the model's provider: senses marked local-only stay on this PC (Senses tab).</>
+          : engine === "lmstudio" ? <>Models come from LM Studio. Download them there; running one loads it in LM Studio.</>
           : <>Download below, or drop .gguf files into the models folder, then Rescan. VRAM is an estimate: weights plus context.</>}</p>
       </Panel>
-      <ClearContext />
-      <SectionEditor sections={["agent"]} />
-      {!lmstudio && <ModelDownloads data={data} reload={load} />}
-      <Runtime data={data} busy={!!busy} onSwitched={(t) => { setMsg(t); load(); }} setBusy={setBusy} />
+      {(hosted || data.backend === "openrouter" || data.fallback.fell_back) && <Fallback data={data} reload={() => load()} />}
+      {!hosted && <>
+        <ClearContext />
+        <SectionEditor sections={["agent"]} />
+        {engine === "llama" && <ModelDownloads data={data} reload={load} />}
+      </>}
     </div>
+  );
+}
+
+const PRIVATE_SENSES: [string, string][] = [["phone", "Location, health and sleep (phone, watch)"], ["money", "Bank accounts and spending"],
+  ["email", "Unread email"], ["calendar", "Calendar events"], ["travel", "Travel time to your next event"],
+  ["weather", "Weather where you are"], ["apps", "Which app you're in"], ["media", "What's playing"],
+  ["steam", "Steam friends and wishlist"], ["anime", "Anime episodes"], ["pc_health", "PC health"]];
+
+/** Senses that run only while a model on this PC answers (llama.cpp, LM Studio): with OpenRouter they aren't read,
+ * stay out of every prompt, and their tools are hidden, so that data never leaves the PC. */
+function LocalOnly() {
+  const [list, setList] = useState<string[] | null>(null);
+  const [msg, setMsg] = useState<{ tone: Tone; text: string } | null>(null);
+  useEffect(() => { api("/api/settings").then((c) => setList(c.senses?.local_only ?? []), (e) => setMsg({ tone: "err", text: e.message })); }, []);
+  const set = async (name: string, on: boolean) => {
+    const next = on ? [...new Set([...(list ?? []), name])] : (list ?? []).filter((x) => x !== name);
+    setList(next);
+    try { await api("/api/settings", { method: "PATCH", body: JSON.stringify({ senses: { local_only: next } }) }); setMsg(null); }
+    catch (e: any) { setMsg({ tone: "err", text: e.message }); }
+  };
+  return (
+    <Panel title="Private senses" index="§local" meta="only with a model on this PC">
+      <p className="iw-body-sm">On: the sense works with llama.cpp or LM Studio, and switches off while OpenRouter answers (or another hosted
+        model): it isn't read, stays out of every prompt, and its tools are hidden, so that data never leaves this PC.</p>
+      {msg && <p className="msg"><Tag tone={msg.tone} /> {msg.text}</p>}
+      {list && <div className="form-grid">{PRIVATE_SENSES.map(([name, label]) => (
+        <label key={name} className="iw-field"><span className="iw-eyebrow">{label}</span>
+          <Switch label={`${label}: only with a local model`} checked={list.includes(name)} onChange={(v) => set(name, v)} /></label>))}</div>}
+    </Panel>
+  );
+}
+
+/** OpenRouter's key, its spending limits, and the local engine that answers when it can't. */
+function Fallback({ data, reload }: { data: any; reload: () => void }) {
+  const f = data.fallback;
+  const [msg, setMsg] = useState<{ tone: Tone; text: string } | null>(null);
+  const [day, setDay] = useState(String(f.budget_day_usd || ""));
+  const [month, setMonth] = useState(String(f.budget_month_usd || ""));
+  const save = async (patch: object, done: string) => {
+    try { await api("/api/settings", { method: "PATCH", body: JSON.stringify({ llm: patch }) }); setMsg({ tone: "ok", text: done }); reload(); }
+    catch (e: any) { setMsg({ tone: "err", text: e.message }); }
+  };
+  const money = (v: string) => Math.max(0, Number(v.replace(",", ".")) || 0);
+  return (
+    <Panel title="OpenRouter, limits and fallback" index="§01.4"
+      meta={`spent today $${f.spent.day.toFixed(4)} · this month $${f.spent.month.toFixed(4)}`}>
+      {msg && <p className="msg"><Tag tone={msg.tone} /> {msg.text}</p>}
+      {f.over && <p className="msg"><Tag tone="warn" /> {f.over}: answering locally until it resets.</p>}
+      <div className="form-grid">
+        <Field label="OpenRouter API key" type="password" mono autoComplete="off"
+          placeholder={data.openrouter_key ? "saved · paste to replace" : "sk-or-…"}
+          hint="openrouter.ai → Keys. Saved in this PC's .env only, never shown again. A key with $10+ of credit lifts the free models' daily cap."
+          onKeyDown={(e) => e.key === "Enter" && e.currentTarget.blur()}
+          onBlur={async (e) => {
+            const value = e.target.value.trim(); if (!value) return; e.target.value = "";
+            try { await api("/api/secret", { method: "PUT", body: JSON.stringify({ key: "OPENROUTER_API_KEY", value }) });
+              setMsg({ tone: "ok", text: "OpenRouter key saved." }); reload(); }
+            catch (err: any) { setMsg({ tone: "err", text: err.message }); }
+          }} />
+        <Select label="When OpenRouter can't answer" value={f.backend}
+          onChange={(v) => save({ fallback_backend: v }, `Falls back to ${ENGINE_NAME[v]}.`)}
+          options={[["llama", "llama.cpp (its chosen model)"], ["lmstudio", "LM Studio (its chosen model)"]]}
+          hint="Unreachable, out of credit, rate limited, or over a limit below: this engine answers, with the model chosen for it, until OpenRouter is usable again." />
+        <Field label="Daily limit" prefix="$" mono value={day} placeholder="no limit" onChange={(e) => setDay(e.target.value)}
+          onBlur={() => money(day) !== f.budget_day_usd && save({ budget_day_usd: money(day) }, money(day) ? `Daily limit $${money(day)}.` : "No daily limit.")}
+          hint="What OpenRouter may charge per day before the local fallback. Empty: no limit." />
+        <Field label="Monthly limit" prefix="$" mono value={month} placeholder="no limit" onChange={(e) => setMonth(e.target.value)}
+          onBlur={() => money(month) !== f.budget_month_usd && save({ budget_month_usd: money(month) }, money(month) ? `Monthly limit $${money(month)}.` : "No monthly limit.")}
+          hint="Per calendar month. The Budget tab shows where it went." />
+      </div>
+    </Panel>
   );
 }
 
@@ -308,6 +417,9 @@ function ModelDownloads({ data, reload }: { data: any; reload: () => void }) {
   const [dir, setDir] = useState<string>(data.dir);
   const [msg, setMsg] = useState<{ tone: Tone; text: string } | null>(null);
   const [downloads, setDownloads] = useState<any[]>(data.downloads ?? []);
+  const [gated, setGated] = useState(false);
+  const [asking, setAsking] = useState<{ file: string; size: number } | null>(null);
+  const [blocked, setBlocked] = useState("");
   useEffect(() => {  // progress while anything downloads
     if (!downloads.some((d) => d.state === "downloading")) return;
     const t = setInterval(() => api("/api/models").then((r) => {
@@ -323,15 +435,16 @@ function ModelDownloads({ data, reload }: { data: any; reload: () => void }) {
   };
   const open = async (r: string) => {
     setRepo(r); setFiles([]); setMsg({ tone: "run", text: `Reading ${r}.` });
-    try { setFiles((await api(`/api/models/hf?repo=${encodeURIComponent(r)}`)).files); setMsg(null); }
+    try { const x = await api(`/api/models/hf?repo=${encodeURIComponent(r)}`); setFiles(x.files); setGated(!!x.gated); setMsg(null); }
     catch (e: any) { setMsg({ tone: "err", text: e.message }); }
   };
-  const download = async (file: string, size: number) => {
-    if (!confirm(`Download ${file} (${gb(size)}) from ${repo} into ${data.dir}?`)) return;
+  const download = async () => {
+    if (!asking) return;
     try {
-      const st = await api("/api/models/download", { method: "POST", body: JSON.stringify({ repo, file }) });
-      setDownloads((ds) => [...ds.filter((d) => d.file !== file), st]);
-    } catch (e: any) { setMsg({ tone: "err", text: e.message }); }
+      const st = await api("/api/models/download", { method: "POST", body: JSON.stringify({ repo, file: asking.file }) });
+      setDownloads((ds) => [...ds.filter((d) => d.file !== asking.file), st]);
+      setAsking(null);
+    } catch (e: any) { setBlocked(e.message); }
   };
   const saveDir = async () => {
     try {
@@ -372,44 +485,21 @@ function ModelDownloads({ data, reload }: { data: any; reload: () => void }) {
         <Table rows={files} rowKey={(f: any) => f.file} columns={[
           { key: "file", label: "File", mono: true },
           { key: "size", label: "Size", align: "num", render: (f: any) => gb(f.size) },
-          { key: "fit", label: "", render: (f: any) => <Tag tone={f.size / 1e9 + 1.5 <= 10 ? "ok" : f.size / 1e9 + 1.5 <= 22 ? "warn" : "err"}>
+          { key: "fit", label: "", render: (f: any) => f.vision
+            ? <span title="Lets this repo's model read photos and scanned pages. Download it alongside the model."><Tag tone="plain">VISION ADD-ON</Tag></span>
+            : <Tag tone={f.size / 1e9 + 1.5 <= 10 ? "ok" : f.size / 1e9 + 1.5 <= 22 ? "warn" : "err"}>
             {f.size / 1e9 + 1.5 <= 10 ? "FITS GAME" : f.size / 1e9 + 1.5 <= 22 ? "FITS DESK" : "TOO LARGE"}</Tag> },
           { key: "go", label: "", render: (f: any) => <Button size="sm" variant="primary"
-            disabled={downloads.some((d) => d.file === f.file && d.state === "downloading")} onClick={() => download(f.file, f.size)}>Download</Button> }]} />
-        <p className="iw-body-sm hint-line">Q4_K_M is the usual sweet spot; the fit tag is a rough guess (weights + 1.5 GB), Rescan shows the real estimate.</p>
+            disabled={downloads.some((d) => d.file === f.file && d.state === "downloading")} onClick={() => { setBlocked(""); setAsking({ file: f.file, size: f.size }); }}>Download</Button> }]} />
+        <p className="iw-body-sm hint-line">Q4_K_M is the usual sweet spot; the fit tag is a rough guess (weights + 1.5 GB), Rescan shows the real estimate.
+          {files.some((f) => f.vision) && <> The <span className="iw-mono">mmproj</span> file is the vision add-on: it goes beside the model and works with any of its quants.</>}</p>
       </>}
-    </Panel>
-  );
-}
-
-function Runtime({ data, busy, setBusy, onSwitched }: {
-  data: any; busy: boolean; setBusy: (b: string) => void; onSwitched: (m: { tone: Tone; text: string }) => void;
-}) {
-  const [backend, setBackend] = useState<string>(data.backend);
-  const [url, setUrl] = useState<string>(data.lmstudio_url);
-  const apply = async () => {
-    setBusy("backend");
-    onSwitched({ tone: "run", text: backend === "lmstudio" ? `Connecting to LM Studio at ${url}.` : "Starting llama-server." });
-    try {
-      await api("/api/llm/backend", { method: "PUT", body: JSON.stringify({ backend, lmstudio_url: url }) });
-      onSwitched({ tone: "ok", text: `Now using ${backend === "lmstudio" ? "LM Studio" : "llama.cpp"}.` });
-    } catch (e: any) { onSwitched({ tone: "err", text: `${e.message} The previous runtime is still in use.` }); }
-    setBusy("");
-  };
-  const changed = backend !== data.backend || (backend === "lmstudio" && url !== data.lmstudio_url);
-  return (
-    <Panel title="Runtime" index="§01.4" meta={data.backend === "lmstudio" ? "LM Studio" : "llama.cpp (llama-server, run by ah-core)"}
-      actions={<Button size="sm" variant="primary" disabled={busy || !changed} onClick={apply}>Apply</Button>}>
-      <div className="form-grid">
-        <label className="iw-field">
-          <span className="iw-eyebrow">Backend</span>
-          <Segmented label="Backend" value={backend} onChange={setBackend}
-            options={[{ value: "llama", label: "llama.cpp" }, { value: "lmstudio", label: "LM Studio" }]} />
-        </label>
-        {backend === "lmstudio" && (
-          <Field label="LM Studio server" mono value={url} onChange={(e) => setUrl(e.target.value)}
-            hint="Its server must be running. If it requires a token, put LMSTUDIO_API_KEY=… in .env." />)}
-      </div>
+      <DownloadDialog open={!!asking} title={asking?.file ?? ""} source={`https://huggingface.co/${repo}`} dest={data.dir}
+        what={asking?.file.toLowerCase().includes("mmproj")
+          ? `The vision add-on for ${repo}'s model: it lets the agent read photos you send and scanned pages. It's saved beside the model, and the model reloads with it when done.`
+          : `A language model from ${repo}. Check its model card for the licence and the prompt format.`}
+        size={asking?.size} login={gated} steps={gated ? HF_STEPS : undefined} blocked={blocked}
+        onToken={() => setBlocked("")} onConfirm={download} onClose={() => setAsking(null)} />
     </Panel>
   );
 }
@@ -534,11 +624,12 @@ const link = (href: string, text: string) => <a href={href} target="_blank" rel=
 
 /** One integration, always the same shape: name and state, one status line, its keys and action, then feedback
  * right where the action happened (not at the top of a long page), then how to set it up. */
-function Card({ title, tone, status, msg, help, steps, children }: {
+function Card({ title, tone, status, msg, help, steps, children, guide = "Docs\\INTEGRATIONS.md", wide }: {
   title: string; tone: Tone; status: ReactNode; msg?: Msg; help?: ReactNode; steps?: ReactNode[]; children?: ReactNode;
+  guide?: string; wide?: boolean;
 }) {
   return (
-    <article className="card">
+    <article className={`card${wide ? " card--wide" : ""}`}>
       <header className="card__head"><h3 className="card__title">{title}</h3><Tag tone={tone} /></header>
       <p className="card__status">{status}</p>
       {children && <div className="card__ctl">{children}</div>}
@@ -548,7 +639,7 @@ function Card({ title, tone, status, msg, help, steps, children }: {
         <details className="card__setup" open={tone === "idle" || tone === "warn" || tone === "err" || undefined}>
           <summary>How to set it up</summary>
           <ol>{steps.map((s, i) => <li key={i}>{s}</li>)}</ol>
-          <p className="card__guide">The same steps, with troubleshooting: <span className="iw-mono">Docs\INTEGRATIONS.md</span></p>
+          <p className="card__guide">The same steps, with troubleshooting: <span className="iw-mono">{guide}</span></p>
         </details>)}
     </article>
   );
@@ -586,6 +677,17 @@ const STEPS: Record<string, ReactNode[]> = {
   money: [<>On {link("https://meu.pluggy.ai", "meu.pluggy.ai")}, sign in and connect your banks (each asks for consent in its app).</>,
     <>On {link("https://dashboard.pluggy.ai", "dashboard.pluggy.ai")}, create an application with the MeuPluggy connector; its Client ID and Secret go here.</>,
     <>Press <b>Find my banks</b>: each bank shows up in the dropdown at its next daily sync (within 24 h). Pick the ones to use. Or add one by its Item ID right away.</>],
+  companion: [<>Have the tunnel working first (the <b>Phone location</b> card): the app reaches this hub through it, over {code("wss://")}. Sharing the app with a friend? Their own hub fills in its own address here.</>,
+    <>No adb yet? Press <b>Get adb</b> (Google's platform-tools, about 7 MB).</>,
+    <><b>Phone:</b> Settings → About phone → Software information → tap Build number 7 times. Then Developer options → <b>Wireless debugging</b> on (same Wi-Fi as this PC).</>,
+    <><b>Watch:</b> Settings → About watch → Software → tap Software version 5 times. Then Developer options → <b>ADB debugging</b> and <b>Wireless debugging</b> on.</>,
+    <>On the device, Wireless debugging → <b>Pair new device</b> (on the watch: Pair new device): type the ip:port and 6-digit code it shows under <b>Pair</b>, then the ip:port on the Wireless debugging screen itself under <b>Connect</b>.</>,
+    <>The device appears in the list: <b>Install</b>, then <b>Configure</b>. That sends the address, token and intervals below, and opens the app.</>,
+    <>On the device, tap <b>Connect</b> and allow everything it asks: location <b>all the time</b> and Health Connect (steps, sleep, HRV) on the phone, heart rate on the watch, and no battery optimisation. It shows <b>Connected</b>; here it shows up as live.</>,
+    <>Change an interval below, then <b>Configure</b> again: the app restarts with it.</>],
+  routes: [<>In {link("https://console.cloud.google.com/apis/library/routes.googleapis.com", "Google Cloud")}, enable the <b>Routes API</b> (billing must be on; the monthly free tier covers personal use).</>,
+    <>APIs &amp; Services → Credentials → Create credentials → <b>API key</b>; restrict it to the Routes API.</>,
+    <>Paste it here. Your start point and destination go to Google for each route.</>],
   steam: [<>Your profile in <b>Options → Steam</b>: the 17-digit SteamID64, the profile URL or your custom profile name.</>,
     <>Steam → Edit Profile → Privacy Settings: Game details and Friends list Public.</>,
     <>For friends online, a {link("https://steamcommunity.com/dev/apikey", "Web API key")} (any domain name) here.</>],
@@ -667,10 +769,16 @@ function Connections({ health, onChanged }: { health: any; onChanged: () => void
           ? `${ph.place}${ph.activity ? ` · ${ph.activity}` : ""}${ph.battery != null ? ` · battery ${ph.battery}%` : ""} · ${ph.age_min} min ago`
           : "No recent location"}
         help="Where you are, and from a watch: steps, heart rate, sleep, workouts." steps={STEPS.phone} />
+      <Companion msg={msgs.companion} say={(tone, text) => say("companion", tone, text)} setting={setting} />
       <GoogleCard cal={cal} msg={msgs.cal} say={(tone, text) => say("cal", tone, text)} onChanged={onChanged}
         clientId={setting("cal", (v) => ({ calendar: { client_id: v, ...(cal?.provider ? {} : { provider: "google" }) } }),
           "OAuth client ID", cal?.client_id ?? "", "….apps.googleusercontent.com")}
         clientSecret={secret("cal", "GOOGLE_CLIENT_SECRET", "OAuth client secret")} />
+      <Card title="Routes" tone={has("GOOGLE_MAPS_API_KEY") ? "ok" : "idle"} msg={msgs.routes}
+        status={has("GOOGLE_MAPS_API_KEY") ? "Google Routes: live traffic" : "No key: routes from Valhalla (OpenStreetMap), without traffic"}
+        help="Directions and how long to get somewhere with live traffic, and when to leave for your next event." steps={STEPS.routes}>
+        {secret("routes", "GOOGLE_MAPS_API_KEY", "Google Maps API key")}
+      </Card>
       <Card title="AniList" tone={al?.connected ? "ok" : al?.client_set ? "warn" : "idle"} msg={msgs.al}
         status={al?.connected ? "Connected: notifications, lists, recommendations" : al?.client_set ? "Ready to connect" : "Off"}
         help="New episodes of what you watch, your lists, recommendations." steps={STEPS.al}>
@@ -761,6 +869,87 @@ function GoogleCard({ cal, msg, say, onChanged, clientId, clientSecret }: {
 
 /** The banks Pluggy reads. The personal plan can't list them (GET /items is refused), so they're added by Item ID
  * and each is shown by its bank's name once Pluggy confirms it. */
+/** The phone and watch app (android/): live connections, its settings, and adb to pair, install and configure. */
+function Companion({ msg, say, setting }: {
+  msg?: Msg; say: Say; setting: (card: string, patch: (v: string) => object, label: string, value: string, placeholder?: string) => ReactNode;
+}) {
+  type Dev = { serial: string; state: string; model: string; kind: string };
+  const [st, setSt] = useState<{ adb: string | null; apk: boolean; devices: Dev[]; live: Record<string, any>; url: string; token_set: boolean } | null>(null);
+  const [ph, setPh] = useState<any>(null);
+  const [pairAddr, setPairAddr] = useState(""), [pin, setPin] = useState(""), [addr, setAddr] = useState("");
+  const [busy, setBusy] = useState("");
+  const load = () => { api("/api/companion").then(setSt, (e) => say("err", e.message)); api("/api/settings").then((c) => setPh(c.phone)); };
+  useEffect(() => { load(); const t = setInterval(load, 10000); return () => clearInterval(t); }, []);
+  const run = async (action: string, extra: object, working: string) => {
+    setBusy(action); say("run", working);
+    try { const r = await api("/api/companion", { method: "POST", body: JSON.stringify({ action, ...extra }) }); say("ok", r.said); load(); }
+    catch (e: any) { say("err", e.message); }
+    finally { setBusy(""); }
+  };
+  const live = Object.entries(st?.live ?? {}).filter(([, v]: any) => v.connected);
+  const num = (key: string, label: string, min: number) => ph && setting("companion",
+    (v) => ({ phone: { [key]: Math.max(min, parseInt(v, 10) || min) } }), label, String(ph[key] ?? ""));
+  const tone: Tone = live.length ? "ok" : st?.devices.length ? "warn" : "idle";
+
+  return (
+    <Card title="Companion app (phone and watch)" wide tone={tone} msg={msg} guide="Docs\COMPANION_APP.md" steps={STEPS.companion}
+      status={!st ? "Checking…" : live.length
+        ? live.map(([k, v]: any) => `${k.replace("ws-", "")} live · ${ago(v.last)}`).join(" · ")
+        : "No device connected"}
+      help={<>Sends in real time: from the phone, place, battery, screen, calls, Do Not Disturb, earbuds, next alarm, and steps, sleep and HRV
+        from Health Connect; from the watch, heart rate, arm movement and whether it's worn. The agent reads them in its Now note and with phone_health;
+        the pattern models compare each number with your own usual (Docs\COMPANION_APP.md → How it's used).</>}>
+      <div className="comp__grid">
+        <div className="comp__col">
+          <span className="iw-eyebrow">What the app sends</span>
+          {ph && setting("companion", (v) => ({ phone: { app_url: v } }), "Hub address (empty: the tunnel's)", ph.app_url ?? "",
+            st?.url || "wss://your-tunnel.example.com/phone/ws")}
+          {st && <span className="iw-body-sm">Devices connect to {code(st.url || "— set the tunnel address first")}{!st.token_set && " · no WEBHOOK_TOKEN in .env yet"}</span>}
+          {num("hr_every_s", "Watch: heart rate every (s)", 1)}
+          {ph && <div className="comp__switch"><span className="iw-eyebrow">Watch: arm movement</span>
+            <Switch label="Watch: arm movement" checked={!!ph.motion} onChange={async (v) => {
+              await api("/api/settings", { method: "PATCH", body: JSON.stringify({ phone: { motion: v } }) }); load();
+              say("ok", "Saved. Configure each watch to send it.");
+            }} /></div>}
+          {num("location_every_s", "Phone: location every (s)", 10)}
+          {num("health_every_min", "Phone: Health Connect every (min)", 1)}
+          {ph && <div className="comp__switch"><span className="iw-eyebrow">Phone: foreground app (name only)</span>
+            <Switch label="Phone: foreground app" checked={!!ph.apps} onChange={async (v) => {
+              await api("/api/settings", { method: "PATCH", body: JSON.stringify({ phone: { apps: v } }) }); load();
+              say("ok", v ? "Saved. Configure the phone, then allow Usage access for AH Senses in Android's settings → Apps → Special access."
+                : "Saved. Configure the phone to stop sending it.");
+            }} /></div>}
+        </div>
+        <div className="comp__col">
+          <span className="iw-eyebrow">Install over adb</span>
+          {!st ? null : !st.adb
+            ? <Button size="sm" variant="primary" disabled={!!busy} onClick={() => run("get_adb", {}, "Downloading Google's platform-tools…")}>Get adb (about 7 MB from Google)</Button>
+            : <>
+              <div className="comp__row">
+                <Field label="Pair: ip:port" mono value={pairAddr} onChange={(e) => setPairAddr(e.target.value)} placeholder="192.168.0.20:37251" />
+                <Field label="Code" mono value={pin} onChange={(e) => setPin(e.target.value)} placeholder="123456" inputMode="numeric" maxLength={6} />
+                <Button size="sm" disabled={!!busy || !pairAddr || pin.length !== 6}
+                  onClick={() => run("pair", { address: pairAddr.trim(), code: pin.trim() }, "Pairing…").then(() => setPin(""))}>Pair</Button>
+              </div>
+              <div className="comp__row">
+                <Field label="Connect: ip:port" mono value={addr} onChange={(e) => setAddr(e.target.value)} placeholder="192.168.0.20:41023" />
+                <Button size="sm" disabled={!!busy || !addr} onClick={() => run("connect", { address: addr.trim() }, "Connecting…")}>Connect</Button>
+              </div>
+              {!st.apk && <span className="iw-body-sm"><Tag tone="warn" /> The app isn't in this install: build it with {code("deploy\\build-installer.ps1")}.</span>}
+              {st.devices.length === 0 ? <span className="iw-body-sm">No device yet: pair and connect one (or plug it in by USB).</span>
+                : <ul className="acct-list" aria-label="Devices adb sees">{st.devices.map((d) => (
+                  <li key={d.serial} className="acct">
+                    <span className="acct__name"><b>{d.model || d.serial}</b> <span className="iw-mono cell-sub">{d.kind} · {d.state === "device" ? d.serial : d.state}</span></span>
+                    <Button size="sm" disabled={!!busy || d.state !== "device" || !st.apk} onClick={() => run("install", { serial: d.serial }, `Installing on ${d.model}…`)}>Install</Button>
+                    <Button size="sm" variant="primary" disabled={!!busy || d.state !== "device"} onClick={() => run("configure", { serial: d.serial }, `Configuring ${d.model}…`)}>Configure</Button>
+                  </li>))}</ul>}
+            </>}
+        </div>
+      </div>
+    </Card>
+  );
+}
+
 function PluggyItems({ say, onChanged, publicUrl }: { say: Say; onChanged: () => void; publicUrl: ReactNode }) {
   type St = { using: any[]; found: any[]; public_url: string };
   const [st, setSt] = useState<St | null>(null);
@@ -855,7 +1044,7 @@ function Schedule() {
       : api("/api/jobs", { method: "POST", body: JSON.stringify(body) }), f.id ? "Job saved." : "Job scheduled.");
     if (ok) setForm(null);
   };
-  if (!jobs) return <p className="iw-mono">{msg?.text ?? "loading_"}</p>;
+  if (!jobs) return msg ? <p className="iw-mono">{msg.text}</p> : <Shard compact label="Loading the schedule" />;
   const builtinName: Record<string, string> = { "morning-brief": "Morning brief", "daily-wrapup": "Daily wrap-up", "memory-tidy": "Memory tidy-up" };
 
   return (
@@ -947,7 +1136,7 @@ function Tuning() {
   useEffect(() => {
     if (msg?.tone === "run" && data && !data.running) setMsg({ tone: "ok", text: `Review done: ${data.proposals.length} proposal(s).` });
   }, [data]);
-  if (!data) return <p className="iw-mono">{msg?.text ?? "loading_"}</p>;
+  if (!data) return msg ? <p className="iw-mono">{msg.text}</p> : <Shard compact label="Loading" />;
   return (
     <div className="stack">
       <Panel title="Proposals" index="§tune.1" meta={`last review ${data.last_run || "never"} · ${data.missed_24h} of ${data.traces_24h} replies missed in 24 h`}
@@ -1131,7 +1320,7 @@ function Tools() {
   };
   const validate = () => run("Checking", "/api/mcp/validate");  // ping each server, reconnect the silent ones
   useEffect(() => { load().then(validate); }, []);
-  if (!data) return <p className="iw-mono">{err || "loading_"}</p>;
+  if (!data) return err ? <p className="iw-mono">{err}</p> : <Shard compact label="Loading" />;
   const builtin: any[] = data.builtin ?? [];
   const mcpCount = data.servers.reduce((n: number, s: any) => n + s.tools.length, 0);
   const shown = (t: any) => !find || `${t.name} ${t.description}`.toLowerCase().includes(find.toLowerCase());
@@ -1209,7 +1398,7 @@ function SectionEditor({ sections, withTheme, withLanguage, filter, onOpen }: {
     api("/api/settings?defaults=1").then(setDefaults, () => {});
     if (sections.includes("avatar")) api("/api/avatars").then(setAvatars, () => {});
   }, []);
-  if (!cfg) return <p className="iw-mono">{err ? `[ERR] ${err}` : "loading_"}</p>;
+  if (!cfg) return err ? <p className="iw-mono">[ERR] {err}</p> : <Shard compact label="Loading the settings" />;
 
   const save = async (section: string, key: string, value: unknown) => {
     const id = `${section}.${key}`;
@@ -1380,6 +1569,7 @@ function Value({ value, m, label, avatars, onChange }: {
   value: unknown; m: Meta; label: string; avatars: string[]; onChange: (v: unknown) => void;
 }) {
   if (m.kind === "hours") return <QuietHours value={String(value ?? "")} onChange={onChange} />;
+  if (m.kind === "engine" && Array.isArray(m.options)) return <EngineGlide value={String(value ?? "")} options={m.options} onChange={onChange} />;
   if (m.kind === "pairs") {
     const shown = Object.entries((value ?? {}) as Record<string, string>).map(([k, v]) => `${k} = ${v}`).join("; ");
     const parse = (s: string) => Object.fromEntries(s.split(";").map((p) => p.split("=").map((x) => x.trim()))
@@ -1406,6 +1596,21 @@ function Value({ value, m, label, avatars, onChange }: {
       onBlur={(e) => { const v = e.target.value.split(",").map((x) => x.trim()).filter(Boolean); if (v.join() !== value.join()) onChange(v); }} />;
   return <Field mono aria-label={label} defaultValue={String(value ?? "")} placeholder="empty" onKeyDown={commit}
     onBlur={(e) => e.target.value !== String(value ?? "") && onChange(e.target.value)} />;
+}
+
+/** An engine picker (speech, hearing): the blur-glide menu, engines grouped by where they run (Local · CPU, Local ·
+ *  GPU, Hosted), each with a one-line note. A new hosted or recognition engine is one more option in its group. */
+function EngineGlide({ value, options, onChange }: { value: string; options: Opt[]; onChange: (v: unknown) => void }) {
+  const cur = options.find((o) => String(o.value) === value);
+  const groups = [...new Set(options.map((o) => o.group ?? ""))].filter(Boolean);
+  const item = (o: Opt): GItem => ({ key: String(o.value) || "same", label: o.label, value: o.note, checked: String(o.value) === value, close: true,
+    on: () => onChange(o.value) });
+  const steps: Record<string, GStep> = { root: { title: "", items: [
+    ...options.filter((o) => !o.group).map(item),
+    ...groups.map((g): GItem => { const inG = options.filter((o) => o.group === g), here = inG.find((o) => String(o.value) === value);
+      return { key: g, label: g, value: here ? here.label : `${inG.length} engine${inG.length === 1 ? "" : "s"}`, to: g }; })] } };
+  for (const g of groups) steps[g] = { title: g, items: options.filter((o) => o.group === g).map(item) };
+  return <div className="engine-glide"><GlideMenu label={cur ? `${cur.label}${cur.group ? ` · ${cur.group}` : ""}` : value || "Choose an engine"} steps={steps} /></div>;
 }
 
 const HOUR_OPTS: [string, string][] = Array.from({ length: 24 }, (_, h) => [String(h), `${String(h).padStart(2, "0")}:00`]);

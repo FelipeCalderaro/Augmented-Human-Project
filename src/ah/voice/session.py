@@ -130,6 +130,8 @@ class VoiceSession:
         self.lang = _default_language(cfg)  # the output language (phrases, greetings, acknowledgements)
         self.muted = False
         self.in_discord = False  # in a Discord voice call: desk mic off (set_mic)
+        self.unloaded = False  # game unload mode: no ASR, so no mic (set_mic)
+        self._muted_by_unload = False  # a GPU voice was switched off for the game: speech goes to the phone
         self.agent_state = "idle"
         self.user_speaking = False
         self.working = False  # a tool is running (6.8 `working`)
@@ -370,6 +372,7 @@ class VoiceSession:
                 self.agent.note(SESSION_ID, "user", text)
                 if said := reply.spoken_text():
                     self.agent.note(SESSION_ID, "assistant", said)
+                    self._to_stream(said, text)
                 if last := self.agent.recent(SESSION_ID, 1):  # its own turn: nothing to catch up on
                     s2s.synced = last[-1][0]
                 logger.info("s2s: reply done {:.0f} ms after the turn: \"{}\"", (time.monotonic() - t0) * 1000, said)
@@ -441,7 +444,8 @@ class VoiceSession:
         self.approving = True
         self._set_state()
         if self.session:
-            self.say_proactive(f"{approval['summary']}. {self.phrases.text('yes_or_no', self.lang)}")
+            from ah.agent.core import approval_text
+            self.say_proactive(f"{approval_text(approval, self.lang == 'pt')} {self.phrases.text('yes_or_no', self.lang)}")
 
     def hold_approval(self, approval: dict, rest) -> None:
         """The bridge spoke the question and ended its reply, so the answer can reach on_turn (LiveKit drops
@@ -509,6 +513,18 @@ class VoiceSession:
                 except Exception as e:
                     logger.debug("phrase cache {} {}: {}", key, lang, e)
 
+    def _to_stream(self, said: str, asked: str = "") -> None:
+        """Speech outside an agent run (speech-to-speech replies, greetings, queued lines): published as a run so the
+        console's Stream and last reply have it too; before, only run-made replies showed up there."""
+        said = TAG.sub("", said).strip()
+        if not (self.publish and said):
+            return
+        rid = os.urandom(8).hex()
+        self.publish("run", phase="start", run=rid, channel="voice", persona=self.agent.persona.name,
+                     text=asked or "(said on its own)")
+        self.publish("run", phase="text_delta", run=rid, text=said)
+        self.publish("run", phase="done", run=rid)
+
     def say_proactive(self, text: str) -> None:
         """DM-03: queued, spoken only when nobody is talking (notify, speak, background approvals)."""
         self._proactive.put_nowait(text)
@@ -525,7 +541,9 @@ class VoiceSession:
             while not (self.session and not self.user_speaking and self.agent_state in ("idle", "listening")
                        and not (self.muted or self.in_discord)):
                 await asyncio.sleep(0.3)
+            logger.info("desk: speaking a queued line ({} chars)", len(text))
             self.session.say(TAG.sub("", text), allow_interruptions=False, add_to_chat_ctx=False)
+            self._to_stream(text)
             self._open_window()
 
     def gate(self):
@@ -659,16 +677,29 @@ class VoiceSession:
         if self.session and not (self.muted or self.in_discord):
             logger.info("greeting: {}", text)
             self.session.say(text, allow_interruptions=False, add_to_chat_ctx=False)
+            self._to_stream(text)
             self._open_window()
 
-    def set_mic(self, muted: bool | None = None, discord: bool | None = None) -> None:
-        """The desk mic is off when the user muted it or while the persona is in a Discord call (she hears
-        them there; the desk mic would hear the call's audio a second time)."""
+    def set_mic(self, muted: bool | None = None, discord: bool | None = None, unloaded: bool | None = None,
+                speaker_off: bool | None = None) -> None:
+        """The desk mic is off when the user muted it, while the persona is in a Discord call (it hears them
+        there; the desk mic would hear the call's audio a second time), or while the models are unloaded for a
+        game. speaker_off: a GPU voice can't speak during the game either; muted routes speech to the phone."""
         if muted is not None:
-            self.muted = muted
+            self.muted, self._muted_by_unload = muted, False
         if discord is not None:
             self.in_discord = discord
-        off = self.muted or self.in_discord
+        if unloaded is not None:
+            self.unloaded = unloaded
+        if speaker_off and not self.muted:
+            self.muted = self._muted_by_unload = True
+        elif speaker_off is False and self._muted_by_unload:
+            self.muted = self._muted_by_unload = False
+        off = self.muted or self.in_discord or self.unloaded
+        if off:
+            # No mic, nobody heard: a turn cut off mid-word left "speaking" set for good, and queued speech (the
+            # unload line when Cyberpunk started, 2026-10-30) waited for silence forever.
+            self.user_speaking = False
         if self.session:
             self.session.input.set_audio_enabled(not off)
             if self.muted:  # not for Discord: the reply saying "joined" is the run that joined

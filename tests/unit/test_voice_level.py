@@ -89,6 +89,27 @@ def test_console_follows_the_voice_state_like_the_floating_sphere():
                    ("voice_event", {"event": "emotion", "name": "happy", "intensity": 1})]
 
 
+def test_mic_off_for_a_game_clears_a_half_heard_turn():
+    """The game's sound started a turn, the unload cut the mic mid-word: "speaking" stayed, and the unload line
+    queued for the desk waited for silence forever."""
+    from ah.voice.session import VoiceSession
+    v = object.__new__(VoiceSession)
+    v.cfg, v.room, v.session, v.muted, v.in_discord, v.approving, v.working = Config(), None, None, False, False, False, False
+    v.agent_state, v.user_speaking, v.profile, v.unloaded, v._muted_by_unload = "idle", True, "game", False, False
+    v.cfg.companion.quiet_hours = ""
+    v.away = lambda: False
+    v.publish = None
+    v.set_mic(unloaded=True)
+    assert not v.user_speaking  # the queued line can be spoken now
+
+
+def test_cpu_voices_stay_on_during_a_game():
+    t = object.__new__(te.TTS)
+    for live, cpu in (("pocket", True), ("kokoro", True), ("fishspeech", False), ("cosyvoice", False)):
+        t.live = live
+        assert t.cpu_live() is cpu, live
+
+
 def test_send_to_me_and_leave_the_call():
     from ah.agent import desk
     from ah.channels.discord_bot import LEAVE
@@ -111,3 +132,26 @@ def test_send_to_me_and_leave_the_call():
         assert LEAVE.search(t), t
     for t in ("I'll leave it to you", "Can you call my mom", "leave a note", "sair para jantar"):
         assert not LEAVE.search(t), t
+
+
+def test_game_unload_keeps_a_cpu_voice_and_says_why(monkeypatch):
+    """2026-10-30: every Cyberpunk unload muted the desk (Pocket counted as a GPU voice), cutting off its own line."""
+    from ah.agent import desk, rank
+    from ah.main import Core
+    from ah.speech import tts_engine as te
+    c = object.__new__(Core)
+    c.cfg, c.unloaded_for, c.game, c.llm_status = Config(), "", "Cyberpunk 2077", "loaded"
+    c.runtime = types.SimpleNamespace(kind="lmstudio")
+    c.events = types.SimpleNamespace(publish=lambda *a, **k: None)
+    c.agent = types.SimpleNamespace(persona=types.SimpleNamespace(id="p", name="P", phrases={}))
+    calls, said = [], []
+    engines = object.__new__(te.TTS)
+    engines.live = "pocket"
+    c.voice = types.SimpleNamespace(set_mic=lambda **k: calls.append(k), engines=engines, session=object(), muted=False,
+                                    asr=types.SimpleNamespace(unload=lambda: None), say_proactive=said.append)
+    monkeypatch.setattr(rank, "stop", lambda: None)
+    monkeypatch.setattr(desk, "presence", lambda core: {"at_pc": True})
+    monkeypatch.setattr("ah.agent.phrases.say", lambda *a, **k: "Entering lowest budget mode.")
+    asyncio.run(c.unload_models("you're playing Cyberpunk 2077"))
+    assert said == ["Entering lowest budget mode."]
+    assert calls == [{"unloaded": True}]  # no speaker_off: the line isn't cut off and the desk isn't muted

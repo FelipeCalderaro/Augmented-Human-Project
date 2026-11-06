@@ -20,7 +20,24 @@ import time
 from loguru import logger
 
 SAMPLE_S = 30
+SUSPEND_S = 120  # a sample loop this much late: the PC was asleep (a blocked loop never stalls 2 min)
 ACTIVE_S = 120  # input this recent: actively using the PC
+_FRIEND_SAID: dict[tuple[str, str], float] = {}  # (friend, game) -> when friend_alert last told the user
+LOCAL = {"llama", "lmstudio"}  # runtimes on this PC: nothing in a prompt leaves it
+# The tools that read a sense's data: hidden too while that sense is local-only and a hosted model answers.
+SENSE_TOOLS = {"email": {"read_email"}, "phone": {"phone_health", "phone_location", "route"},
+               "steam": {"steam_friends", "steam_watch"}, "calendar": {"list_events", "get_event", "find_free_slots"}}
+
+
+def allowed(cfg, name: str) -> bool:
+    """A sense may run and reach the prompt: it's on, and if it's marked local-only (senses.local_only), the model
+    answering runs on this PC. With OpenRouter in use its data stays here: not refreshed, not in the Now note, and
+    its tools hidden. `name` is a senses toggle, or "phone" (location, health) / "calendar", which have none."""
+    return bool(getattr(cfg.senses, name, True)) and not (name in cfg.senses.local_only and cfg.llm.backend not in LOCAL)
+
+
+def hidden_tools(cfg) -> set[str]:
+    return {t for s, ts in SENSE_TOOLS.items() if not allowed(cfg, s) and s in cfg.senses.local_only for t in ts}
 
 
 def last(db, kind: str) -> tuple[float, str] | None:
@@ -49,10 +66,9 @@ def sample(core) -> dict[str, str]:
            "activity": ph.get("activity", "unknown") if not ph.get("stale", True) else "unknown"}
     if "sleeping" in ph:  # present only while fresh (phone.state)
         out["sleep"] = "asleep" if ph["sleeping"] else "awake"
-    senses = core.cfg.senses
-    if senses.apps and pc != "away" and out["game"] == "none":  # the program, never its window title
+    if allowed(core.cfg, "apps") and pc != "away" and out["game"] == "none":  # the program, never its window title
         out["app"] = desk.app_name(desk.foreground_exe()) or "none"
-    if senses.media:
+    if allowed(core.cfg, "media"):
         out["media"] = desk.now_playing() or "none"
     d = getattr(core, "discord", None)
     out["call"] = f"#{d.vc.channel.name}" if d and d.in_call() else "none"
@@ -77,11 +93,20 @@ async def friend_alert(core, name: str, value: str) -> None:
     ws = steam.watches()
     for w in ws:
         if w["name"] == name and steam.matches(w, value) and not steam.matches(w, rows[1][0]):
-            text = f"{name} just started playing {value} on Steam."
+            # Steam flips to "online" when they tab out or idle: Kairan "started" Stellaris 3 times between 23:58
+            # and 02:37 (2026-10-31). Once per game every 3 h, and a silent note in quiet hours.
+            now = time.time()
+            if not steam.in_hours(w, time.localtime(now).tm_hour) or now - _FRIEND_SAID.get((name, value), 0) < 3 * 3600:
+                continue
+            _FRIEND_SAID[(name, value)] = now
+            from ah.agent.companion import quiet
+            text = f"{name} just came online on Steam." if value == "online" else f"{name} just started playing {value} on Steam."
             flow.emit("signal:friend", "notify", text)
-            await core.notify(text, "normal")
-            if w["once"]:
-                steam._save([x for x in ws if x is not w])
+            cfg = getattr(core, "cfg", None)
+            night = cfg and quiet(cfg.companion.quiet_hours, time.localtime().tm_hour)
+            await core.notify(text, "low" if night else "normal")
+            if w["once"]:  # done: the watch goes, and so does what was recorded of them for it
+                steam._save([x for x in ws if x is not w], core.agent.db)
 
 
 def record_night(db, ph: dict) -> bool:
@@ -126,7 +151,12 @@ def value_at(db, kind: str, t: float) -> str | None:
 
 
 def predict(db, kind: str, t: float) -> tuple[str, str, int, int] | None:
-    """(value, "Thursdays" | "most days", times, seen) when `kind` at time `t` is a habit, else None."""
+    """(value, "Thursdays" | "most days", times, seen) when `kind` at time `t` is a habit, else None. The learned
+    model (learn.habit, "learned", percent of 100) first; the frequency rule when it has none or isn't sure."""
+    from ah.agent import learn
+
+    if m := learn.habit(db, kind, t):
+        return m[0], "learned", round(m[1] * 100), 100
     first = db.execute("SELECT MIN(ts) FROM events WHERE kind=?", (kind,)).fetchone()[0]
     if first is None:
         return None
@@ -156,13 +186,14 @@ def likely_next(db, current: dict[str, str], now: float) -> list[str]:
     for h in HORIZON_H:
         t = now + h * 3600
         for kind, cur in current.items():
-            if kind in done or kind in ("activity", "media", "app"):  # these flip too often to predict by the hour
+            # these flip too often to predict by the hour; a watched friend is never predicted (an alert, not a habit)
+            if kind in done or kind in ("activity", "media", "app") or kind.startswith("friend:"):
                 continue
             p = predict(db, kind, t)
             if p and p[0] != cur and say(kind, p[0]) != say(kind, cur):
                 done.add(kind)
                 out.append(f"{say(kind, p[0])} around {time.strftime('%H:00', time.localtime(t))} "
-                           f"({p[1]}, {p[2]}/{p[3]})")
+                           + (f"(learned, {p[2]}% sure)" if p[1] == "learned" else f"({p[1]}, {p[2]}/{p[3]})"))
     return out
 
 
@@ -238,15 +269,16 @@ def now_block(core, now: float | None = None) -> str:
                      f"{_for(db, 'call', now)}.")
     elif getattr(getattr(core, "discord", None), "status", "") == "ready":  # else "I'm in the channel" from history
         lines.append("Not in a Discord call (discord_join_call joins the user's).")
-    if agenda := upcoming(getattr(core, "agenda", []), now):
+    cfg = core.cfg
+    if allowed(cfg, "calendar") and (agenda := upcoming(getattr(core, "agenda", []), now)):
         lines.append("Calendar: " + "; ".join(agenda) + ".")
     w = getattr(core, "weather", None)
-    if w and now - w["ts"] < 3 * 3600:
+    if w and now - w["ts"] < 3 * 3600 and allowed(cfg, "weather"):
         lines.append(f"Weather: {w['summary']}" + (f"; heads-up: {'; '.join(w['alerts'])}" if w["alerts"] else "") + ".")
     if talked := last_talk(db, now):
         lines.append(f"Last talked with you {talked}.")
-    ph = phone.state(core.cfg)
-    if s["place"] != "unknown":
+    ph = phone.state(core.cfg) if allowed(cfg, "phone") else {}  # location and health: local-only keeps them here
+    if s["place"] != "unknown" and ph:
         bits = [f"phone at {s['place']}{_for(db, 'place', now)}"]
         if s["activity"] not in ("unknown", "still"):
             bits.append(s["activity"])
@@ -254,19 +286,25 @@ def now_block(core, now: float | None = None) -> str:
             bits.append(f"battery {ph['battery']}%{' charging' if ph.get('charging') else ''}")
         lines.append("; ".join(bits).capitalize() + ".")
     woke_today = str(ph.get("woke", "")).startswith(time.strftime("%Y-%m-%d", time.localtime(now)))
-    health = [f"heart rate {ph['heart_rate']}" if "heart_rate" in ph else "",
+    health = ["not wearing the watch" if ph.get("worn") is False else "",
+              f"heart rate {ph['heart_rate']}" if "heart_rate" in ph and ph.get("worn") is not False else "",
+              phone.moving(ph["motion"]) if "motion" in ph and ph.get("worn") is not False else "",
               f"{ph['steps']} steps today" if "steps" in ph else "",
               f"{ph['distance'] / 1000:.1f} km today" if ph.get("distance") else "",
               f"{ph['steps_yesterday']} steps yesterday" if ph.get("steps_yesterday") else "",
               f"{ph['active_calories']} active kcal today" if ph.get("active_calories") else "",
               _workout(ph.get("workout"), now),
               "asleep" if ph.get("sleeping") else "",
-              f"slept {ph['slept_h']} h, woke at {ph['woke'][11:]}" if woke_today and "slept_h" in ph else ""]
+              f"slept {ph['slept_h']} h, woke at {ph['woke'][11:]}" if woke_today and "slept_h" in ph else "",
+              f"{ph['deep_min']} min deep and {ph.get('rem_min', 0)} min REM sleep"
+              if woke_today and "deep_min" in ph else ""]
     if any(health):
         lines.append("Watch: " + ", ".join(h for h in health if h) + ".")
-    if nxt := likely_next(db, s, now):
+    if allowed(cfg, "phone") and (nxt := likely_next(db, s, now)):  # routines: where they usually go next
         lines.append("Usually next: " + "; ".join(nxt) + ".")
-    lines += senses_lines(core, ph, now)
+    from ah.agent import insights
+    lines += insights.now_lines(s)  # session length, the usual next program, a hard week (nightly, a file read)
+    lines += senses_lines(core, ph, now, at_pc=s["pc"] == "active")
     if loops := memory.due_loops():
         # Background, not a script: it brought them up in reply after reply, done ones too.
         lines.append("Open follow-ups (bring one up only if it fits the conversation; if it's done or they said "
@@ -284,12 +322,15 @@ def own_status(core, db) -> str:
     """What the agent itself has coming, running and just did, so it can say so."""
     try:
         nxt = db.execute("SELECT id, skill, prompt, next_run FROM jobs WHERE enabled=1 ORDER BY next_run LIMIT 3").fetchall()
-        last = db.execute("SELECT ts, reply FROM traces WHERE channel='background' AND reply != '' "
+        last = db.execute("SELECT ts, user_text FROM traces WHERE channel='background' AND reply != '' "
                           "ORDER BY ts DESC LIMIT 1").fetchone()
     except sqlite3.OperationalError:
         return ""
+    # The task, never its reply: "Background check on the unread emails is in progress" rode along with every
+    # message, and chat after chat went back to the emails (2026-10-30, 17 read_email calls answering "4").
+    task = lambda t: re.sub(r"^\(On your own initiative, because:.*?\.\)\s*", "", t or "", flags=re.S)  # noqa: E731
     jobs = getattr(core, "jobs", None)
-    busy = [t["task"][:60] for t in (getattr(jobs, "tasks", None) or {}).values() if t.get("state") != "done"]
+    busy = [task(t["task"])[:60] for t in (getattr(jobs, "tasks", None) or {}).values() if t.get("state") != "done"]
     bits = []
     if nxt:
         # With the job id: "move my morning brief" called edit_job("morning-brief"), failed, and made a duplicate.
@@ -297,9 +338,12 @@ def own_status(core, db) -> str:
                                            f"{time.strftime('%a %H:%M', time.localtime(n))}" for j, s, p, n in nxt))
     if busy:
         bits.append("working on " + "; ".join(busy[:2]))
-    if last:
-        bits.append(f"last background work ({time.strftime('%a %H:%M', time.localtime(last[0]))}): "
-                    + " ".join(last[1].split())[:90])
+    # Finished and recent only: "last background work (Wed 15:00): (Scheduled job, due now.) Remind Felipe to
+    # contact Base T1" sat in every Now note for hours, read as an open order, and was sent twice more (2026-11-04).
+    if last and time.time() - last[0] < 2 * 3600:
+        job = re.sub(r"^\(Scheduled job, due now\.\)\s*", "", last[1] or "")
+        bits.append(f"finished background work ({time.strftime('%a %H:%M', time.localtime(last[0]))}, done, "
+                    "nothing left to do about it): " + " ".join(task(job).split())[:90])
     return ("What you're doing yourself: " + "; ".join(bits) + ".") if bits else ""
 
 
@@ -326,10 +370,11 @@ def awareness(core, now: float | None = None) -> dict:
     now, db, cfg = now or time.time(), core.agent.db, core.cfg
     day = now - 86400
     first = db.execute("SELECT MIN(ts) FROM events").fetchone()[0]
-    kinds = [k for (k,) in db.execute("SELECT DISTINCT kind FROM events")]
+    # the owner's own signals; a watched friend's state exists only for its alert and is never shown as their life
+    kinds = [k for (k,) in db.execute("SELECT DISTINCT kind FROM events WHERE kind NOT LIKE 'friend:%'")]
     timeline = [{"ts": day, "kind": k, "value": v} for k in kinds if (v := value_at(db, k, day))] + [
         {"ts": ts, "kind": k, "value": v} for ts, k, v in
-        db.execute("SELECT ts, kind, value FROM events WHERE ts > ? ORDER BY ts", (day,))]
+        db.execute("SELECT ts, kind, value FROM events WHERE ts > ? AND kind NOT LIKE 'friend:%' ORDER BY ts", (day,))]
     counts = dict(db.execute("SELECT kind, COUNT(*) FROM events WHERE ts > ? GROUP BY kind", (day,)).fetchall())
     ini = getattr(core, "initiative", None)
     rounds = Counter(r for ts, r in (ini.rounds if ini else []) if ts > day)
@@ -380,6 +425,28 @@ def awareness(core, now: float | None = None) -> dict:
             "why": why}
 
 
+OFF_VALUES = {"none", "away", "offline", "still", "home", "awake", "unknown", ""}  # nothing going on, for the heatmap
+
+
+def heat(db, kind: str, now: float, weeks: int = 6) -> list[list[float]]:
+    """Hour-of-week heatmap of a signal: 7 rows (Monday first) × 24 hours, each the share of the last `weeks` weeks
+    that hour had something going on (at the PC, in a game, away from home, asleep…). -1: never sampled."""
+    start = now - weeks * 7 * 86400
+    rows = db.execute("SELECT ts, value FROM events WHERE kind=? AND ts > ? ORDER BY ts", (kind, start)).fetchall()
+    cur, i = value_at(db, kind, start), 0
+    on, seen = [[0] * 24 for _ in range(7)], [[0] * 24 for _ in range(7)]
+    t = start - start % 3600 + 1800  # the middle of each hour
+    while t < now:
+        while i < len(rows) and rows[i][0] <= t:
+            cur, i = rows[i][1], i + 1
+        if cur is not None:
+            lt = time.localtime(t)
+            seen[lt.tm_wday][lt.tm_hour] += 1
+            on[lt.tm_wday][lt.tm_hour] += cur not in OFF_VALUES
+        t += 3600
+    return [[round(on[d][h] / seen[d][h], 2) if seen[d][h] else -1 for h in range(24)] for d in range(7)]
+
+
 def brain(core, now: float | None = None) -> dict:
     """Settings → Brain: everything happening behind the scenes. Awareness (24 h of signals, why) plus the gate as it
     stands, what it held back and why, its recent decisions, background work and approvals waiting, the schedule,
@@ -409,13 +476,39 @@ def brain(core, now: float | None = None) -> dict:
     out["schedule"] = [j for j in (jobs.all_jobs() if jobs else []) if j["enabled"]][:10]
     today = time.strftime("%Y-%m-%d", time.localtime(now))
     habits = []
-    for (k,) in db.execute("SELECT DISTINCT kind FROM events ORDER BY kind"):
+    for (k,) in db.execute("SELECT DISTINCT kind FROM events WHERE kind NOT LIKE 'friend:%' ORDER BY kind"):
         days = db.execute("SELECT COUNT(DISTINCT date(ts,'unixepoch','localtime')), MIN(ts) FROM events WHERE kind=?",
                           (k,)).fetchone()
         nxt = [{"in_h": h, "value": p[0], "when": p[1], "times": p[2], "seen": p[3]}
                for h in HORIZON_H if (p := predict(db, k, now + h * 3600))]
         habits.append({"kind": k, "now": value_at(db, k, now), "days": days[0], "since": days[1], "next": nxt,
-                       "changes_24h": out["counts"].get(k, 0)})
+                       "changes_24h": out["counts"].get(k, 0), "heat": heat(db, k, now)})
+    from ah.agent import learn
+
+    try:
+        out["models"] = json.loads(learn.HABITS.read_text("utf-8")).get("report", {})
+    except (OSError, ValueError):
+        out["models"] = {}
+    out["places"] = learn.spots()
+    from ah.agent import graph, rank, series
+    graph.init(db)
+    rank.init(db)
+    out["ranked"] = [dict(zip(("ts", "kind", "text", "impact", "urgency", "alignment", "confidence", "novelty", "score", "sent"), r))
+                     for r in db.execute("SELECT ts, kind, text, impact, urgency, alignment, confidence, novelty, score, sent FROM candidates "
+                                         "WHERE ts > ? ORDER BY ts DESC, score DESC LIMIT 25", (now - 86400,))]
+    out["goals_measured"] = [p for g in graph.goals(db) if (p := graph.progress(db, g, now))]
+    out["people"], out["skills"], out["deadlines"] = graph.cadence(db, now)[:10], graph.recall(db, now)[:10], graph.deadline_risk(db, now)[:5]
+    out["metrics_tracked"] = len(series.metrics(db))
+    out["embeddings"] = "EmbeddingGemma" if rank.ready() else "hashed n-grams (download EmbeddingGemma in Setup for better matching)"
+    from ah.agent import insights
+    out["insights"] = {k: v for k, v in insights.get().items() if k != "days"}
+    m = getattr(core, "money", None) or {}
+    out["money"] = {"forecast_month": m.get("forecast_month"), "recurring": m.get("recurring", []), "spent_month": m.get("spent_month")}
+    try:
+        out["styles"] = [{"channel": c, "arm": a, "n": n, "won": r} for c, a, n, r in db.execute(
+            "SELECT channel, arm, COUNT(*), COALESCE(SUM(reward), 0) FROM styles WHERE reward IS NOT NULL GROUP BY channel, arm")]
+    except sqlite3.OperationalError:  # no written replies since this shipped
+        out["styles"] = []
     out["habits"], out["habit_rule"] = habits, {"min_seen": MIN_SEEN, "min_share": MIN_SHARE, "weeks": WEEKS, "days": DAYS}
     loops = []
     for ln in (memory.path("loops").read_text("utf-8").splitlines() if memory.path("loops").exists() else []):
@@ -462,7 +555,7 @@ def blind_spots(core) -> list[str]:
     return out
 
 
-def senses_lines(core, ph: dict, now: float) -> list[str]:
+def senses_lines(core, ph: dict, now: float, at_pc: bool = False) -> list[str]:
     """Travel, email, anime, PC health, the phone's own extras: one short line each, only when there's news."""
     out = []
     if reach := reach_line(core):
@@ -470,34 +563,51 @@ def senses_lines(core, ph: dict, now: float) -> list[str]:
     if blind := blind_spots(core):  # without this, an unconnected calendar reads as an empty day
         out.append("Not set up, so you can't see it (say so if asked; it's set up in Settings → Integrations): "
                    + ", ".join(blind) + ".")
-    if (t := getattr(core, "travel", None)) and t["start"] > now:
+    cfg = getattr(core, "cfg", None)  # (a bare test core has none: everything shows)
+    on = lambda name: cfg is None or allowed(cfg, name)  # noqa: E731 (cached before a switch to a hosted model: stays out)
+    if (t := getattr(core, "travel", None)) and t["start"] > now and on("travel"):
         leave = time.strftime("%H:%M", time.localtime(t["leave"]))
         out.append(f"To get to {t['title']}: about {t['minutes']} min by car, leave by {leave}"
                    + (" (now!)" if t["leave"] <= now else "") + ".")
-    if new := [e for ts, e in getattr(core, "new_events", []) if now - ts < 86400]:
+    if on("calendar") and (new := [e for ts, e in getattr(core, "new_events", []) if now - ts < 86400]):
         out.append("Added to the calendar today: " + "; ".join(
             f"{e['title']} ({e['start'][:16].replace('T', ' ')}{', ' + e['account'] if e.get('account') else ''})"
             for e in new[:3]) + ".")
-    if mail := getattr(core, "mail", None):
-        out.append("Unread email: " + "; ".join(f"{m['from']}: {m['subject']}" for m in mail[:3]) + ".")
-    if eps := [e for ts, e in getattr(core, "new_episodes", []) if now - ts < 86400]:
-        out.append("New episodes: " + "; ".join(eps[:3]) + ".")
-    if pc := getattr(core, "pc", None):
-        bits = [f"disk {d}" for d in pc["low_disks"]] + [f"downloaded {f}" for f in pc["downloaded"]]
+    if on("email") and (mail := getattr(core, "mail", None)):
+        from ah.agent.senses import READ_BY_AGENT
+        new = [m for m in mail if m.get("id") not in READ_BY_AGENT]
+        seen = len(mail) - len(new)
+        if new:
+            out.append("Unread email: " + "; ".join(f"{m['from']}: {m['subject']}" for m in new[:3]) + ".")
+        if seen:
+            out.append(f"{seen} more unread email{'s' if seen > 1 else ''} you already read and reported on: "
+                       "nothing to do unless they ask.")
+    if on("anime") and (eps := [e for ts, e in getattr(core, "new_episodes", []) if now - ts < 86400]):
+        seen = {w["title"]: w["progress"] for w in getattr(core, "watching", None) or []}
+        out.append("New episodes: " + "; ".join(
+            e + (f" (they've seen {seen[t]})" if (t := e.rsplit(" episode ", 1)[0]) in seen else "")
+            for e in eps[:3]) + ".")
+    if on("pc_health") and (pc := getattr(core, "pc", None)):
+        from ah.agent.initiative import muted
+        bits = ([] if "disk" in muted() else [f"disk {d}" for d in pc["low_disks"]]) \
+            + [f"downloaded {f}" for f in pc["downloaded"]]
         if (pc.get("gpu_c") or 0) >= 85:
             bits.append(f"GPU at {pc['gpu_c']}°C")
         if bits:
             out.append("PC: " + "; ".join(bits) + ".")
-    if m := getattr(core, "money", None):
+    if on("money") and (m := getattr(core, "money", None)):
         from ah.agent.money import money
         out.append("Money: " + "; ".join(m["accounts"]) + f"; spent this month {money(m['spent_month'])}"
+                   + (f" (on pace for {money(m['forecast_month'])} by month end)" if m.get("forecast_month") else "")
+                   + "".join(f"; {r['what']} {money(r['amount'])} expected {r['next']}" for r in m.get("recurring", [])
+                             if r["next"] <= time.strftime("%Y-%m-%d", time.localtime(now + 3 * 86400)))
                    + "".join(f"; {b['card']} bill {money(b['amount'])} due {b['due']}" for b in m["bills_due"]) + ".")
-    if fr := getattr(core, "friends", None):  # was the first 6 names only: "who's online?" got 6 of 27
+    if on("steam") and (fr := getattr(core, "friends", None)):  # was the first 6 names only: "who's online?" got 6 of 27
         playing = [f for f in fr if f["game"]]
         out.append(f"Steam: {len(fr)} friends online, {len(playing)} in a game"
                    + (": " + "; ".join(f"{f['name']} ({f['game']})" for f in playing[:12]) if playing else "")
                    + ". steam_friends has everyone.")
-    if sales := getattr(core, "sales", None):
+    if on("steam") and (sales := getattr(core, "sales", None)):
         out.append("Wishlist on sale: " + "; ".join(f"{x['name']} -{x['discount']}% {x['price']}" for x in sales[:3]) + ".")
     if isinstance(ph.get("hrv"), int) and ph.get("hrv_base") and ph["hrv"] < 0.7 * ph["hrv_base"]:
         out.append(f"Heart-rate variability {ph['hrv']} ms, well below their usual {round(ph['hrv_base'])}: "
@@ -510,8 +620,15 @@ def senses_lines(core, ph: dict, now: float) -> list[str]:
                         f"using {ph['foreground_app']}" if ph.get("foreground_app") else "",
                         f"next alarm {ph['next_alarm'][5:]}" if ph.get("next_alarm") else "") if b]
     hour = time.localtime(now).tm_hour
-    if ph.get("charging") and ph.get("screen_on") is False and (hour >= 22 or hour < 7) and not ph.get("in_call"):
-        bits.append("probably asleep (charging overnight, screen off)")
+    # Not while they're using the PC: at 06:50 with the phone still charging and the watch still, they were typing
+    # at the desk and the Now note said "probably asleep", so the persona told them to go back to sleep.
+    if (hour >= 22 or hour < 7) and not at_pc and not ph.get("in_call") and ph.get("screen_on") is not True:
+        # Health Connect only reports a night after it ends; the watch's arm movement says it now (sleep keeps the
+        # wrist under ~15 mg). ponytail: a threshold, not a sleep classifier (van Hees 2015) over the night's series.
+        if ph.get("worn") and isinstance(ph.get("motion"), int) and ph["motion"] < 15:
+            bits.append("probably asleep (wrist still, screen off)")
+        elif ph.get("charging") and ph.get("screen_on") is False:
+            bits.append("probably asleep (charging overnight, screen off)")
     if bits:
         out.append("Phone: " + "; ".join(bits) + ".")
     if isinstance(ph.get("screen_time_min"), int) and ph["screen_time_min"] >= 180:
@@ -553,7 +670,7 @@ async def _new_events(core):
 
 async def _weather(core):
     from ah.agent import phone, weather
-    if core.cfg.senses.weather and (loc := weather.where(core.cfg, phone.load())):
+    if allowed(core.cfg, "weather") and (loc := weather.where(core.cfg, phone.load())):
         core.weather = weather.analyze(await weather.fetch(*loc))
         return f"{len(core.weather.get('alerts', []))} alerts"
 
@@ -562,7 +679,7 @@ async def _travel(core):
     from ah.agent import phone, senses
     s = phone.load()
     here = (round(s["lat"], 3), round(s["lon"], 3)) if isinstance(s.get("lat"), (int, float)) else None
-    if core.cfg.senses.travel and getattr(core, "agenda", None):
+    if allowed(core.cfg, "travel") and getattr(core, "agenda", None):
         core.travel = await senses.travel(core.agenda, here, time.time())
         return f"{core.travel['minutes']} min to {core.travel['title']}" if core.travel else "no event with a place"
 
@@ -570,27 +687,36 @@ async def _travel(core):
 async def _mail(core):
     from ah.agent import senses
     cal = getattr(core, "calendar", None)
-    if core.cfg.senses.email and cal and cal.connected() and core.cfg.calendar.provider == "google":
+    if allowed(core.cfg, "email") and cal and cal.connected() and core.cfg.calendar.provider == "google":
         core.mail = await senses.important_mail(cal)
+        from ah.agent import graph
+        graph.init(core.agent.db)
+        for m in core.mail:  # who writes to them: the counterpart only, for relationship cadence
+            graph.touch(core.agent.db, re.sub(r"\s*<[^>]*>", "", m.get("from", "")).strip('" '), "email")
         return f"{len(core.mail)} unread"
 
 
 async def _anime(core):
     from ah import config
     from ah.agent import senses
-    if core.cfg.senses.anime and config.secret("ANILIST_TOKEN"):
-        now_watching = await senses.watching()
-        if before := getattr(core, "watching", None):
-            core.new_episodes = [(time.time(), e) for e in senses.new_episodes(before, now_watching)] + [
-                x for x in getattr(core, "new_episodes", []) if time.time() - x[0] < 86400]
-        core.watching = now_watching
-        return f"watching {len(now_watching)}, {len(getattr(core, 'new_episodes', []))} new episodes today"
+    if allowed(core.cfg, "anime") and config.secret("ANILIST_TOKEN"):
+        core.watching = await senses.watching()
+        core.new_episodes = await senses.aired()
+        return f"{len(core.watching)} airing on their list, {len(core.new_episodes)} new episodes in 24 h"
 
 
 async def _pc(core):
     from ah.agent import senses
-    if core.cfg.senses.pc_health:
+    if allowed(core.cfg, "pc_health"):
+        from ah.agent import learn
+
         core.pc = await asyncio.to_thread(senses.pc_health)
+        hist = core.__dict__.setdefault("gpu_hist", [])  # a day of readings at one per refresh
+        if (g := core.pc.get("gpu_c")) is not None:
+            core.pc["gpu_unusual"] = g >= 75 and learn.robust_z(hist, g) >= learn.UNUSUAL_Z  # hot *for this PC*
+            hist[:] = (hist + [g])[-288:]
+        from ah.agent import insights
+        insights.record_disks(core.pc.get("free", {}), time.time())  # for the disk-full forecast
         hot = (core.pc.get("gpu_c") or 0) >= 85  # not the temperature itself: it'd log a change every refresh
         return f"{len(core.pc['low_disks'])} disks low, GPU {'hot' if hot else 'ok'}"
 
@@ -599,7 +725,7 @@ async def _money(core):
     from ah import config
     from ah.agent import money
     m = core.cfg.money
-    if core.cfg.senses.money and m.item_ids and config.secret("PLUGGY_CLIENT_ID"):
+    if allowed(core.cfg, "money") and m.item_ids and config.secret("PLUGGY_CLIENT_ID"):
         core.money = money.summarize(await money.fetch(m.item_ids), m.big_purchase)
         return f"{len(core.money['accounts'])} accounts"
 
@@ -607,7 +733,7 @@ async def _money(core):
 async def _friends(core):
     from ah import config
     from ah.agent import steam
-    if core.cfg.senses.steam and core.cfg.steam.steam_id and config.secret("STEAM_API_KEY"):
+    if allowed(core.cfg, "steam") and core.cfg.steam.steam_id and config.secret("STEAM_API_KEY"):
         core.friends = await steam.friends(core.cfg.steam.steam_id)
         return f"{len(core.friends)} friends online"
 
@@ -615,7 +741,7 @@ async def _friends(core):
 async def _wishlist(core):
     from ah.agent import steam
     st = core.cfg.steam
-    if core.cfg.senses.steam and st.steam_id:
+    if allowed(core.cfg, "steam") and st.steam_id:
         core.sales = [x for x in await steam.wishlist_sales(st.steam_id, st.country) if x["discount"] >= st.min_discount]
         return f"{len(core.sales)} on sale"
 
@@ -630,15 +756,27 @@ async def _tunnel(core):
     if not (hub.public_url and hub.public_port):
         return None
     u = urlsplit(hub.public_url)
-    async with aiohttp.ClientSession() as s, s.get(f"{u.scheme}://{u.netloc}/phone",
-                                                   timeout=aiohttp.ClientTimeout(total=15)) as r:
-        if r.status in (502, 503, 504, 530):  # Cloudflare: the tunnel is up, nothing answers behind it
-            raise RuntimeError(f"the tunnel answers {r.status}: it doesn't reach the hub on port {hub.public_port}; "
-                               "the tunnel's service URL and hub.public_port must match")
+    try:
+        async with aiohttp.ClientSession() as s, s.get(f"{u.scheme}://{u.netloc}/phone",
+                                                       timeout=aiohttp.ClientTimeout(total=15)) as r:
+            if r.status in (502, 503, 504, 530):  # Cloudflare: the tunnel is up, nothing answers behind it
+                raise RuntimeError(f"the tunnel answers {r.status}: it doesn't reach the hub on port {hub.public_port}; "
+                                   "the tunnel's service URL and hub.public_port must match")
+    except (TimeoutError, aiohttp.ClientConnectorError) as e:
+        # 2026-11-05: Vivo stopped routing to the Cloudflare IPs of the hostname (even /cdn-cgi/trace hung) while the
+        # tunnel itself stayed connected; "TimeoutError:" told nobody anything
+        raise RuntimeError(f"{u.netloc} doesn't answer from this network ({type(e).__name__}): the tunnel may be fine "
+                           "and the internet provider not routing to Cloudflare's address for it; the phone on mobile "
+                           "data, or Cloudflare WARP, gets around it") from e
     return f"reaches the hub (port {hub.public_port})"
 
 
-REFRESH = [(_agenda, 600), (_new_events, 300), (_weather, 1800), (_travel, 300), (_mail, 600), (_anime, 1800), (_pc, 300),
+async def _feeds(core):
+    from ah.agent import feeds
+    return await feeds.fetch_feeds(core)
+
+
+REFRESH = [(_feeds, 3600), (_agenda, 600), (_new_events, 300), (_weather, 1800), (_travel, 300), (_mail, 600), (_anime, 1800), (_pc, 300),
            (_money, 7200), (_friends, 300), (_wishlist, 21600), (_tunnel, 900)]  # Pluggy data only updates daily
 
 
@@ -691,8 +829,27 @@ async def watch(core) -> None:
             if time.time() >= due[fn]:
                 due[fn] = time.time() + every
                 await refresh(core, fn)
+        try:  # every number the senses now know, over time (series.py): at most every 15 min per metric
+            from ah.agent import series
+            series.record(db, series.snapshot(core))
+        except Exception as e:
+            logger.debug("series: {}", e)
         if time.time() - pruned > 86400:
             keep = core.cfg.privacy.event_retention_days * 86400
             db.execute("DELETE FROM events WHERE ts < ?", (time.time() - keep,))
             pruned = time.time()
+        before = time.time()
         await asyncio.sleep(SAMPLE_S)
+        slept_through(db, before, time.time())
+
+
+def slept_through(db, before: float, after: float) -> bool:
+    """A 30 s sleep that took much longer: Windows suspended (ah-core froze with it). Nothing was sampled meanwhile,
+    so "at the PC" ran on from the evening: on waking, the Now note said they'd been at the PC all night ("since
+    23:10, 8 h") and the persona told them to go to bed. The gap is logged as away, from when it began; the next
+    sample logs them back at the PC, now."""
+    if after - before < SAMPLE_S + SUSPEND_S:
+        return False
+    record(db, "pc", "away", now=before)
+    logger.info("context: the PC was asleep for {:.0f} min", (after - before) / 60)
+    return True

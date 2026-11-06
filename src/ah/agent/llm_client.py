@@ -14,14 +14,20 @@ from collections.abc import AsyncIterator
 import aiohttp
 
 speaking = 0  # spoken turns in progress, counted by the Agent: background requests wait for them
+FALLBACK_STATUS = {401, 402, 403, 429, 500, 502, 503, 504}  # a hosted API that can't answer now: the local default
 
 
 class LlamaClient:
-    def __init__(self, url: str, api_key: str = ""):
+    name = "llama-server"
+    on_fail = None  # (why) -> None: a hosted API that failed (OpenRouterRuntime: the core falls back to local)
+
+    def __init__(self, url: str, api_key: str = "", name: str = "", headers: dict | None = None):
         self.url = url.rstrip("/")
-        self.headers = {"Accept-Encoding": "identity"}
+        self.headers = {"Accept-Encoding": "identity", **(headers or {})}
         if api_key:
             self.headers["Authorization"] = f"Bearer {api_key}"
+        if name:
+            self.name = name
         self._session: aiohttp.ClientSession | None = None
 
     def session(self) -> aiohttp.ClientSession:
@@ -49,7 +55,7 @@ class LlamaClient:
         if not self.meter:
             return
         rec = {"kind": "call", "source": source, "model": model, "ms": round((time.perf_counter() - t0) * 1000)}
-        rec.update({k: v for k, v in u.items() if isinstance(v, int)})
+        rec.update({k: v for k, v in u.items() if isinstance(v, (int, float)) and not isinstance(v, bool)})
         if "output_tokens" not in rec:  # the server didn't count: about a token per streamed piece
             rec.update(output_tokens=pieces, estimated=True)
         self.meter(rec)
@@ -61,7 +67,8 @@ class LlamaClient:
             return {"prompt_tokens": t.get("prompt_n"), "cached_tokens": t.get("cache_n"), "output_tokens": t.get("predicted_n")}
         if u := ev.get("usage"):
             return {"prompt_tokens": u.get("prompt_tokens"), "output_tokens": u.get("completion_tokens"),
-                    "cached_tokens": (u.get("prompt_tokens_details") or {}).get("cached_tokens")}
+                    "cached_tokens": (u.get("prompt_tokens_details") or {}).get("cached_tokens"),
+                    "cost_usd": u.get("cost")}  # OpenRouter (usage.include): what the request cost, in dollars
         return {}
 
     async def stream_chat(self, body: dict, read_timeout: float = 30, source: str = "other") -> AsyncIterator[dict]:
@@ -75,7 +82,10 @@ class LlamaClient:
         try:
             async with self.session().post(self.url + "/v1/chat/completions", json=body, timeout=timeout) as resp:
                 if resp.status != 200:
-                    raise RuntimeError(f"llama-server {resp.status}: {(await resp.text())[:300]}")
+                    text = (await resp.text())[:300]
+                    if self.on_fail and resp.status in FALLBACK_STATUS:  # out of credit, rate limited, provider down
+                        self.on_fail(f"{resp.status}: {text[:160]}")
+                    raise RuntimeError(f"{self.name} {resp.status}: {text}")
                 buf = b""
                 async for data in resp.content.iter_any():
                     buf += data
@@ -91,6 +101,10 @@ class LlamaClient:
                             u = self._usage(ev) or u
                             pieces += sum(1 for c in ev.get("choices", []) if (c.get("delta") or {}).get("content"))
                             yield ev
+        except (aiohttp.ClientConnectionError, TimeoutError) as e:
+            if self.on_fail:
+                self.on_fail(f"unreachable ({type(e).__name__})")
+            raise
         finally:  # cancelled mid-reply (barge-in) still used the prompt
             self._meter(source, body.get("model", ""), u, pieces, t0)
 

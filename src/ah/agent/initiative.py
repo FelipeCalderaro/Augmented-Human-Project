@@ -8,12 +8,13 @@ view: DO: <task> (work on it in the background, then tell them; write tools stil
 saying, or NONE.
 
 Learning from outcomes: whatever it says is logged; if the user answers within 15 minutes it landed, otherwise it
-was ignored. A kind of trigger ignored 3 of its last 4 times in a week is dropped until it lands again.
+was ignored. Each kind of trigger goes through a Thompson-sampling draw over those outcomes (learn.worth_trying).
 """
 from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 
 from loguru import logger
@@ -38,6 +39,36 @@ def spoken(text: str) -> str:
     return ""
 
 
+PLAIN_KINDS = {"calendar", "leave", "weather", "battery", "bill", "deadline", "money", "gpu", "disk"}  # goal/feeds need words
+
+
+def plain(found: list[tuple[str, str]]) -> str:
+    """Models unloaded for a game: the trigger's own words, no LLM ("SAY: Heads up: calendar: Dentist starts in
+    12 min."). Kinds whose text carries instructions for the model (email: "DO: read_email...") never go out."""
+    items = [what.split(" (")[0] for kind, what in found if kind in PLAIN_KINDS]
+    return f"SAY: Heads up: {'; '.join(items[:2])}." if items else "NONE"
+
+
+def recent_owner(db, now: float, hours: float = 6) -> list[str]:
+    """The owner's last few messages from real conversations (not background tasks, evals or tests), oldest first."""
+    rows = db.execute("SELECT content FROM messages WHERE role='user' AND ts > ? AND session_id NOT LIKE '%:task:%' "
+                      "AND session_id NOT LIKE '%:eval%' AND session_id NOT LIKE '%:pe-%' "
+                      "AND session_id NOT LIKE '%:sbx-%' ORDER BY id DESC LIMIT 4", (now - hours * 3600,)).fetchall()
+    return [" ".join(str(c).split())[:120] for (c,) in reversed(rows) if c]
+
+
+def subjects(text: str, user: str = "") -> set[str]:
+    """What a task is about: names mid-sentence (Pierre, Vivo, Nexus) and ids (read_email 1a19…), not the user.
+    ponytail: capitalised words as a proxy for subjects; an entity extractor if this drops real new work."""
+    skip = {w.lower() for w in re.findall(r"\w+", user)}
+    out = set()
+    for m in re.finditer(r"\b[A-Z][\wÀ-ú]{2,}|\b[0-9a-f]{12,}\b", text):
+        before = text[:m.start()].rstrip()
+        if before and before[-1] not in ".!?:;(\"" and m.group().lower().split("'")[0] not in skip:
+            out.add(m.group().lower().split("'")[0])
+    return out
+
+
 SPOKE = "said != '' AND said NOT LIKE 'DO:%'"  # it interrupted them; DO: is background work (its own daily cap)
 
 
@@ -49,8 +80,34 @@ def paused(now: float | None = None) -> bool:
         return False
 
 
+def _live_said(place: str, now: float) -> bool:
+    """A live Telegram share already reacted to arriving there: once is enough (2026-10-30, home got two messages
+    six seconds apart, the live reaction and this loop's)."""
+    from ah.channels.telegram import LIVE
+
+    return LIVE.get("place") == place and now - LIVE.get("at", 0) < 300
+
+
+def _state() -> dict:
+    try:
+        return json.loads(PAUSE.read_text("utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
 def set_pause(minutes: int) -> None:
-    PAUSE.write_text(json.dumps({"until": time.time() + minutes * 60 if minutes else 0}), "utf-8")
+    PAUSE.write_text(json.dumps({**_state(), "until": time.time() + minutes * 60 if minutes else 0}), "utf-8")
+
+
+def muted() -> set[str]:
+    """Kinds the user said to stop bringing up ("disable disk checks"): never raised, never worked on."""
+    return set(_state().get("muted", []))
+
+
+def set_muted(kind: str, on: bool) -> set[str]:
+    m = muted() | {kind} if on else muted() - {kind}
+    PAUSE.write_text(json.dumps({**_state(), "muted": sorted(m)}), "utf-8")
+    return m
 
 
 class Initiative:
@@ -75,12 +132,16 @@ class Initiative:
             except TimeoutError:
                 pass
             self.event.clear()
-            if getattr(self.core, "llm_status", "loaded") != "loaded":  # loading or switching: "model is not loaded"
+            if getattr(self.core, "llm_status", "loaded") != "loaded" and not getattr(self.core, "unloaded_for", ""):
                 self.rounds.append((time.time(), "model loading"))  # the changes wait for the next round
                 continue
             changed, self.pending = self.pending, []
             try:
                 self.rounds.append((time.time(), await self.consider(changed)))
+            except TimeoutError:  # the model was busy (warming after a restart, a long voice turn): try them next round
+                self.pending = changed + self.pending
+                logger.warning("initiative: the model didn't answer in time; {} changes wait for the next round", len(changed))
+                self.rounds.append((time.time(), "model timeout"))
             except Exception as e:
                 logger.exception("initiative")
                 self.rounds.append((time.time(), f"error: {e}"))
@@ -96,7 +157,7 @@ class Initiative:
         out, self.urgent = [], False
         before = set(self.mentioned)  # what this round marks as handled; given back if the gate holds it (consider)
         for kind, value in changed:
-            if kind == "place" and value not in ("unknown",):
+            if kind == "place" and value not in ("unknown",) and not _live_said(value, now):
                 out.append(("place", f"their phone is now at {value}"))
             elif kind == "game":
                 out.append(("game", "they stopped playing" if value == "none" else f"they started playing {value}"))
@@ -147,7 +208,8 @@ class Initiative:
                                      "need to know or do)"))
                 self.mentioned.add(key)
         for ts, ep in getattr(core, "new_episodes", None) or []:
-            if (key := f"ep:{ep}") not in self.mentioned:
+            # fresh ones only: the day's list comes back whole after a restart, and `mentioned` doesn't
+            if now - ts < 3 * 3600 and (key := f"ep:{ep}") not in self.mentioned:
                 out.append(("anime", ep))
                 self.mentioned.add(key)
         pc = getattr(core, "pc", None) or {}
@@ -159,13 +221,15 @@ class Initiative:
             if (key := f"disk:{day}:{d[:2]}") not in self.mentioned:
                 out.append(("disk", f"disk almost full: {d}"))
                 self.mentioned.add(key)
-        if (pc.get("gpu_c") or 0) >= 85 and (key := f"gpu:{day}:{time.localtime(now).tm_hour}") not in self.mentioned:
-            out.append(("gpu", f"the GPU is at {pc['gpu_c']}°C"))
+        if ((pc.get("gpu_c") or 0) >= 85 or pc.get("gpu_unusual")) \
+                and (key := f"gpu:{day}:{time.localtime(now).tm_hour}") not in self.mentioned:
+            out.append(("gpu", f"the GPU is at {pc['gpu_c']}°C" + (", well above its usual" if pc.get("gpu_unusual") else "")))
             self.mentioned.add(key)
         m = getattr(core, "money", None) or {}
         for b in m.get("big", []):
             if (key := f"big:{b['id']}") not in self.mentioned:
-                out.append(("money", f"a big purchase: {b['what']}, R$ {b['amount']:.2f} on {b['date']}"))
+                out.append(("money", f"{'an unusual' if b.get('unusual') else 'a big'} purchase: {b['what']}, "
+                                     f"R$ {b['amount']:.2f} on {b['date']}"))
                 self.mentioned.add(key)
         for b in m.get("bills_due", []):
             if b["days"] <= 3 and (key := f"bill:{b['card']}:{b['due']}:{day}") not in self.mentioned:  # daily till paid
@@ -214,7 +278,15 @@ class Initiative:
             if 0 <= now - ended <= 30 * 60:
                 out.append(("workout", f"they finished a workout: {w.get('type')}, {w.get('min')} min"))
                 self.mentioned.add(key)
+        from ah.agent import insights
+        out += insights.triggers(now, day, self.mentioned)  # drift, drop-off, strain, a drive filling, an odd day
         out += self._situation(now, day)
+        from ah.agent import inner  # drives past their bar: missing them, curious (once per 6 h each)
+        persona = getattr(getattr(getattr(self.core, "agent", None), "persona", None), "id", "")
+        for kind, what in inner.reasons(persona, now) if isinstance(persona, str) and persona else []:
+            if (key := f"{kind}:{day}:{time.localtime(now).tm_hour // 6}") not in self.mentioned:
+                out.append((kind, what))
+                self.mentioned.add(key)
         self.added = self.mentioned - before
         return [t for t in out if not self._ignored_lately(t[0], now)
                 and not (t[0] == "followup" and self._handled_today(t[1], now))]
@@ -256,11 +328,10 @@ class Initiative:
         return len(rows) == 2 and rows[1][0] == value
 
     def _ignored_lately(self, kind: str, now: float) -> bool:
-        rows = self.core.agent.db.execute(  # `trigger` is "kind,kind: what happened"
-            "SELECT outcome FROM initiatives WHERE ',' || substr(trigger, 1, instr(trigger, ':') - 1) || ',' LIKE ? "
-            f"AND ts > ? AND outcome IN ('answered', 'ignored') AND {SPOKE} ORDER BY ts DESC LIMIT 4",
-            (f"%,{kind},%", now - 7 * 86400)).fetchall()
-        return sum(o == "ignored" for (o,) in rows) >= 3
+        """The bandit's draw (learn.worth_trying) said this kind isn't worth an interruption right now."""
+        from ah.agent import learn
+
+        return not learn.worth_trying(self.core.agent.db, kind, now, SPOKE)
 
     # --- the gate: no model, cheap ------------------------------------------------------------------------------
     def blocked(self, now: float, urgent: bool, kinds: set[str] = frozenset()) -> str:
@@ -277,10 +348,11 @@ class Initiative:
         db = core.agent.db
         # Only what interrupted them counts: background work (DO:) used up all 8 by 14:00 and then nothing at all.
         last = db.execute(f"SELECT MAX(ts) FROM initiatives WHERE {SPOKE}").fetchone()[0] or 0
-        if now - last < cfg.cooldown_min * 60 and not urgent:
+        pace = self.pace()  # the Mood and the act level scale how often it may speak up (agent/mood.py)
+        if now - last < pace["cooldown_min"] * 60 and not urgent:
             return "cooldown"
-        if self._today(now, SPOKE) >= cfg.daily_max:
-            return "daily max"
+        if self._today(now, SPOKE) >= pace["daily_max"] and not urgent:
+            return "quiet mode" if self.mode() == "quiet" else "daily max"
         voice = getattr(core, "voice", None)
         if voice and (voice.user_speaking or voice.window_open() or voice.agent_state not in ("idle", "listening")):
             return "in a conversation"
@@ -294,6 +366,22 @@ class Initiative:
         if getattr(core, "profile", "desk") == "game" and not urgent and "late" not in kinds:
             return "gaming"  # except "still up at 3 AM": the game is exactly what's keeping them up
         return ""
+
+    def mode(self) -> str:
+        agent = getattr(self.core, "agent", None)
+        try:
+            return agent.mode() if agent and hasattr(agent, "mode") else "focused"
+        except Exception:
+            return "focused"
+
+    def pace(self) -> dict:
+        from ah.agent import mood
+
+        try:
+            return mood.pacing(self.core.cfg, self.mode())
+        except Exception:  # a bare test config: the autonomy settings as they are
+            a = self.core.cfg.autonomy
+            return {"cooldown_min": a.cooldown_min, "daily_max": a.daily_max, "may_act": True, "eager": False}
 
     def _today(self, now: float, where: str) -> int:
         today = time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
@@ -317,6 +405,13 @@ class Initiative:
         now = now or time.time()
         self.settle(now)
         found = self.triggers(changed, now)
+        from ah.agent import rank
+        before = set(self.mentioned)  # the ranked stream: anomalies, goals, people, skills, deadlines, opportunities
+        ranked = await asyncio.to_thread(rank.top, self.core, now, self.mentioned)  # embeddings: off the loop
+        self.added = getattr(self, "added", set()) | (self.mentioned - before)
+        found += [t for t in ranked if not self._ignored_lately(t[0], now)]
+        off = muted()  # 2026-10-30: "Disable disk checks" changed nothing, and it called about the D: drive anyway
+        found = [t for t in found if t[0] not in off]
         if not found:
             return "nothing"
         from ah import flow
@@ -338,39 +433,77 @@ class Initiative:
         from ah.agent import memory
 
         goals = memory.path("goals").read_text("utf-8").strip() if memory.path("goals").exists() else ""
-        text = await core.agent.one_line(
+        # Background work of the last 12 h: the same unread email from Pierre was read 6 times on 2026-10-31, each
+        # round ("back", "review", "anomaly") seeing it in the Now block again.
+        done = [s[3:].strip() for (s,) in core.agent.db.execute(
+            "SELECT said FROM initiatives WHERE said LIKE 'DO:%' AND ts > ? ORDER BY ts DESC LIMIT 8", (now - 43200,))]
+        did = ("\nBackground work you already did (never do it again): " + " | ".join(d[:120] for d in done)
+               if done else "")
+        # What it already told them, and what they said since: the Base T1 reminder went out 3 times in 2 h,
+        # the last one 8 min after "Thx, just contacted them" (2026-11-04).
+        told = [s for (s,) in core.agent.db.execute(
+            "SELECT said FROM initiatives WHERE said != '' AND said NOT LIKE 'DO:%' AND ts > ? ORDER BY ts DESC "
+            "LIMIT 6", (now - 43200,))]
+        if told:
+            did += "\nAlready told them today (never repeat it): " + " | ".join(
+                re.sub(r"\[\[\w+\]\]\s*", "", s)[:100] for s in told)  # stored lines are the words, no SAY:
+        if heard := recent_owner(core.agent.db, now):
+            did += f"\nWhat {user} said to you lately (it settles anything it answers): " + " | ".join(heard)
+        pace, mode = self.pace(), self.mode()
+        from ah.agent.mood import NOTES
+        if getattr(core, "unloaded_for", ""):  # no LLM during a heavy game: only what got past the gate (urgent)
+            text = plain(found)
+        else:
+            # The act level decides whether starting work on its own is an option at all, and how readily.
+            do = (f"- If you can do useful work on it for them first (read the email and pull out what matters, look "
+                  f"something up, compare options, prepare a draft, move one of their goals a step, or, when what would "
+                  f"help needs a capability you don't have, build it with build_capability, which asks them first), "
+                  f"write DO: then the task, self-contained. You'll do it in the background and tell them the result; "
+                  f"anything that changes things for them still asks first."
+                  + (" Prefer this whenever there's real work you can take off their plate." if pace["eager"] else "")
+                  + "\n") if pace["may_act"] else ""
+            text = await core.agent.one_line(
             f"You're deciding on your own what to do about what just happened, for {user}. What's going on: "
-            f"{context.now_block(core, now)}\n{goals or 'No goals written down yet.'}\nWhat just happened: "
-            f"{happened}.\nChoose one:\n- If you can do useful work on it for them first (read the email and pull out "
-            f"what matters, look something up, compare options, prepare a draft, move one of their goals a step, "
-            f"or, when what would help needs a capability you don't have, build it with build_capability, which "
-            f"asks them first), "
-            f"write DO: then the task, self-contained. You'll do it in the background and tell them the result; "
-            f"anything that changes things for them still asks first.\n- If it's simply worth bringing up now (a "
-            f"heads-up, a reminder, a caring word), write SAY: then the one or two sentences you'd say, in "
-            f"character, to them.\n- If it would just be noise, write exactly: NONE\nAnswer with only one of those "
-            f"three; no reasoning.",
+            f"{context.now_block(core, now)}\n{goals or 'No goals written down yet.'}{did}\nWhat just happened: "
+            f"{happened}.\n({NOTES.get(mode, '')} That's also how much to speak up.)\nChoose one:\n{do}- If it's simply "
+            f"worth bringing up now (a heads-up, a reminder, a caring word), write SAY: then the one or two sentences "
+            f"you'd say, in character, to them.\n- If it would just be noise, write exactly: NONE\nAnswer with only one "
+            f"of those {'three' if do else 'two'}; no reasoning.",
             channel="background", max_tokens=120)
         said = spoken(text)
         kinds = ",".join(sorted({k for k, _ in found}))
         task = said[3:].strip() if said.upper().startswith("DO:") else ""
-        if task and self._today(now, "said LIKE 'DO:%'") >= core.cfg.autonomy.daily_max:
+        from ah.agent.core import CLAIM, STARTED
+        dropped = ""  # why a decision was thrown away: the Brain tab shows it instead of a bare "skipped"
+        if task and (subs := subjects(task, user)) and any(subs & subjects(d, user) for d in done):
+            logger.info("initiative: already did this in the last 12 h; not again: {}", task[:200])
+            flow.emit("initiative", "gate", "dropped: already done")
+            task, said, dropped = "", "", "dropped: already done"
+        # "I have processed the unread email from Vivo…" (2026-10-31): a task is an order, never "I …".
+        if task and (CLAIM.search(task) or STARTED.search(task) or re.match(r"[a-z]+_[a-z_]+\s*\(|I\b", task)):
+            # A task is an instruction. 2026-10-30, Qwen 3.5 9B: "DO: I have initiated a background check on those
+            # emails… I will report back" and "DO: task_add (Goal: Inbox Triage…)" were run as tasks; their replies
+            # came back as the next round's context and every chat drifted to the emails.
+            logger.warning("initiative: dropped a DO that isn't a task: {}", task[:200])
+            flow.emit("initiative", "gate", "dropped: DO wasn't a task", ok=False)
+            task, said, dropped = "", "", "dropped: not a task"
+        if task and not pace["may_act"]:  # the act level says talk, not act
+            task, said, dropped = "", "", "dropped: act level only talks"
+        if task and self._today(now, "said LIKE 'DO:%'") >= max(1, pace["daily_max"]):
             logger.info("initiative: enough background work today; not starting: {}", task)
             return "daily max (work)"
         if task:
             said = "DO: " + task  # the prefix SPOKE looks for, however the model cased it
         elif said:
-            from ah.agent.core import CLAIM, STARTED
-
             if CLAIM.search(said) or STARTED.search(said):
                 # SAY is words only, no tools: "I have deleted the newsletters from your inbox" and "I am clearing
                 # temporary cache" were sent as true with nothing done (2026-10-27). Acting goes through DO:.
                 logger.warning("initiative: dropped a SAY that claims an action it can't take: {}", said[:200])
                 flow.emit("initiative", "gate", "dropped: claimed an action", ok=False)
-                said = ""
+                said, dropped = "", "dropped: claimed an action"
         core.agent.db.execute("INSERT INTO initiatives(ts, trigger, said, outcome) VALUES (?,?,?,?)",
                               (now, f"{kinds}: {happened}"[:300], said,
-                               "delegated" if task else None if said else "none"))
+                               "delegated" if task else None if said else dropped or "none"))
         for kind, what in found:  # raised once is enough (ALV-03), or judged noise: either way it's dealt with.
             if kind == "followup":  # It came back every day until it expired, and again after every restart.
                 memory.drop_loop(what.removeprefix("a follow-up is due: "))
@@ -383,11 +516,18 @@ class Initiative:
             flow.emit("initiative", "tools", f"{kinds}: doing it")
             await core.jobs.delegate(f"(On your own initiative, because: {happened}.) {task}", deliver="notify")
             return "doing"
+        if mode == "quiet" and not urgent:  # Quiet mode (Mood): held, it speaks only when asked
+            logger.info("initiative ({}): held, quiet mode: {}", kinds, said)
+            flow.emit("initiative", "notify", f"{kinds}: held (quiet mode)")
+            return "held"
         logger.info("initiative ({}): {}", kinds, said)
         flow.emit("initiative", "notify", f"{kinds} ({'urgent' if urgent else 'normal'})")
         where = await desk.notify(core, said, "high" if urgent else "normal")
         if urgent and "phone" in where and core.cfg.autonomy.call_if_unanswered_min:
             asyncio.create_task(self.escalate(said, now))
+        from ah.agent import inner
+        if isinstance(persona := getattr(getattr(core.agent, "persona", None), "id", ""), str) and persona:
+            inner.shared(persona, now)  # it brought them something: curiosity rests
         return "told"
 
     def answered(self, since: float, until: float) -> bool:

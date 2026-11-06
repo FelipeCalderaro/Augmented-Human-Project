@@ -257,6 +257,16 @@ class Userbot:
             async with self.tg.action(ev.chat_id, "typing"):
                 heard = await notes.transcribe(self.core, await ev.download_media(bytes))
             text, spoken = f"{text}\n{heard}".strip(), True
+        elif doc or getattr(ev, "photo", None):  # a document or a picture: kept, and the agent told what it is and where
+            from ah.agent import documents
+
+            if why := documents.too_big(ev.file.size or 0):
+                await ev.reply(why)
+                return
+            async with self.tg.action(ev.chat_id, "typing"):
+                data = await ev.download_media(bytes)
+                note = await documents.keep(self.core, ev.file.name or f"photo{ev.file.ext or '.jpg'}", data)
+            text = f"{text}\n{note}".strip()
         if not text:
             return
         if self.asked and await self._answer(text, ev):
@@ -286,7 +296,9 @@ class Userbot:
         if self._location(ev):
             from ah.channels.telegram import live_moved
 
-            await live_moved(self.core, self.ask, self.send_owner)
+            period = int(getattr(getattr(ev.message, "media", None), "period", 0) or 0)  # MessageMediaGeoLive
+            until = ev.message.date.timestamp() + period if period else 0  # sent at + period: the end, as extended
+            await live_moved(self.core, self.ask, self.send_owner, until=until)
 
     def _location(self, ev) -> bool:
         """A shared location (or a live-location update) from the owner: into the phone state."""
@@ -300,7 +312,8 @@ class Userbot:
     async def ask(self, approval: dict) -> None:
         self.asked = approval
         always = ", or \"always\"" if approval.get("can_trust") else ""
-        await self.tg.send_message(self.owner, f"Approve? {approval['summary']}\nReply yes or no{always}.")
+        from ah.agent.core import approval_text
+        await self.tg.send_message(self.owner, f"{approval_text(approval)}\nReply yes or no{always}.")
         logger.info("Telegram userbot: approval asked in the DM: {}", approval.get("summary", ""))
 
     async def _answer(self, text: str, ev) -> bool:
@@ -333,9 +346,12 @@ class Userbot:
         if not (self.ready() and self.owner):
             return False
         if voice and self.core.voice:
-            await self._send_voice(self.owner, summary)
+            try:  # the voice note is extra: a stuck synthesis skips it, never the report (2026-11-05 a delivery hung)
+                await asyncio.wait_for(self._send_voice(self.owner, summary), 90)
+            except TimeoutError:
+                logger.warning("Telegram userbot: the report's voice note took over 90 s; sending the report without it")
         if pdf:
-            await self.tg.send_file(self.owner, str(pdf), caption=summary[:1024], force_document=True)
+            await asyncio.wait_for(self.tg.send_file(self.owner, str(pdf), caption=summary[:1024], force_document=True), 120)
         else:
             await self.tg.send_message(self.owner, f"{summary}\n\n{text}"[:4096])
         logger.info("Telegram userbot: sent the owner a report ({}{})", "PDF" if pdf else "text", ", voice note" if voice else "")
@@ -529,6 +545,11 @@ class Userbot:
         t0 = time.monotonic()
         if listen:  # streamed while they talked: only the tail is left
             text = (await listen.finish()).strip()
+            if not text and self.pending:
+                # Streaming gave nothing for a short "yes" three times running (2026-10-30, 1.1-1.4 s each) while
+                # an approval waited: once more over the whole clip before giving up.
+                hyp = await asyncio.to_thread(self.core.voice.asr.transcribe, to_16k(pcm, RATE), True)
+                text = (getattr(hyp, "text", "") or "").strip()
         else:
             hyp = await asyncio.to_thread(self.core.voice.asr.transcribe, to_16k(pcm, RATE), True)
             text = (getattr(hyp, "text", "") or "").strip()
@@ -568,6 +589,9 @@ class Userbot:
         elif from_barge:  # it stopped talking for its own echo: the next interruption has to be louder
             self.barge_level *= 1.5
             logger.info("Telegram call: that barge-in was echo; barge-in level now {:.3f}", self.barge_level)
+        elif self.pending:  # silence back made them repeat "yes" with nothing happening
+            logger.info("Telegram call: ASR returned nothing while asking; asking again")
+            await self.say("Sorry, I didn't catch that. Yes or no?")
         else:
             logger.info("Telegram call: ASR returned nothing; not answering")
 
@@ -594,7 +618,7 @@ class Userbot:
                         await asyncio.wait({nxt}, timeout=max(0.0, deadline - time.monotonic())))[0]:
                     logger.info("Telegram call: reply not ready {:.2f} s after they stopped; filler",
                                 time.monotonic() - start)
-                    yield random.choice(FILLERS["en"]) + " "
+                    yield random.choice(getattr(getattr(self.core.agent, "persona", None), "lines", {}).get("filler") or FILLERS["en"]) + " "
                 while (ev := await nxt) is not None:
                     if ev.type == "text_delta":
                         if not said:

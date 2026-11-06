@@ -6,7 +6,9 @@ import { api } from "./api";
 import { Field, Panel, Segmented, Table, Tag } from "./ds";
 
 type Sum = { input: number; output: number; cached: number; requests: number; runs: number; lines: number; gen_s: number;
-  tok_s: number; estimated_pct: number };
+  tok_s: number; estimated_pct: number; cost_usd: number };
+type OR = { spent: { day: number; month: number }; limit_day: number; limit_month: number; fell_back: string; wanted: string;
+  over: string; account: { usage?: number; limit?: number | null; is_free_tier?: boolean; limit_remaining?: number | null } | null };
 type Run = { ts: number; session: string; channel: string; prompt_tokens: number; output_tokens: number; requests: number;
   ms: number; model: string };
 type Paid = { model: string; period: number; period_cached: number; month: number; month_cached: number;
@@ -15,7 +17,7 @@ type B = { days: number; active_days: number; totals: Sum; today: Sum; week: Sum
   hours: number[]; per_request: { input: number; output: number; steps_per_run: number };
   latency_ms: { p50: number; p95: number; mean: number }; by_source: Record<string, Sum>; by_channel: Record<string, Sum>;
   by_model: Record<string, Sum>; by_runtime: Record<string, Sum>; cache_hit_pct: number; top_runs: Run[]; tools: { tool: string; calls: number; failed: number }[];
-  local: { gen_hours: number; kwh: number }; paid: Paid[]; cached_share: number; prices_as_of: string };
+  local: { gen_hours: number; kwh: number }; paid: Paid[]; cached_share: number; prices_as_of: string; openrouter: OR };
 
 const PERIODS = [{ value: "1", label: "Today" }, { value: "7", label: "7 days" }, { value: "30", label: "30 days" },
   { value: "90", label: "90 days" }];
@@ -46,6 +48,9 @@ export default function Budget({ name }: { name: string }) {
     { key: "requests", label: "Requests", align: "num" as const },
     { key: "share", label: "Share", align: "num" as const, render: (r: Sum) => total ? `${Math.round(100 * (r.input + r.output) / total)}%` : "—" },
   ];
+  const costCols = [...groupCols, { key: "cost_usd", label: "Spent", align: "num" as const, render: (r: Sum) => r.cost_usd ? usd(r.cost_usd) : "—" }];
+  const o = b.openrouter, acct = o.account;
+  const pct = (v: number, lim: number) => lim ? ` of $${lim} (${Math.min(100, Math.round(100 * v / lim))}%)` : " · no limit";
   return (
     <div className="bd">
       <div className="bd-bar">
@@ -62,6 +67,19 @@ export default function Budget({ name }: { name: string }) {
         <Stat k="Latency" v={`${(b.latency_ms.p50 / 1000).toFixed(1)} s`} d={`p95 ${(b.latency_ms.p95 / 1000).toFixed(1)} s · mean ${(b.latency_ms.mean / 1000).toFixed(1)} s`} />
         <Stat k="GPU time" v={`${b.local.gen_hours} h`} d={`≈ ${b.local.kwh} kWh${local != null ? ` · ${local.toFixed(2)} in power` : ""}`} />
       </div>
+
+      <Panel title="OpenRouter spending" index="00" meta={o.wanted === "openrouter" ? "in use" : "not the chosen engine"}>
+        <div className="bd-stats">
+          <Stat k="Today" v={usd(o.spent.day)} d={`charged by OpenRouter${pct(o.spent.day, o.limit_day)}`} />
+          <Stat k="This month" v={usd(o.spent.month)} d={pct(o.spent.month, o.limit_month).replace(/^ · /, "")} />
+          {acct && <Stat k="Key credit" v={acct.limit != null ? usd(acct.limit_remaining ?? 0) : usd(acct.usage ?? 0)}
+            d={acct.limit != null ? `left of $${acct.limit}` : `used on this key${acct.is_free_tier ? " · free tier" : ""}`} />}
+        </div>
+        {(o.over || o.fell_back) && <p className="iw-body-sm"><Tag tone="warn" /> {o.over || o.fell_back}: answering with the local
+          model until it's back under the limit. Limits are in Settings → Models.</p>}
+        <p className="iw-body-sm hint-line">Every request's real charge, as OpenRouter reports it (free models count $0). The limits move {name} to the
+          local model when they're reached.</p>
+      </Panel>
 
       <Panel title="If it ran on a paid model" index="01" meta={`same traffic, prices of ${b.prices_as_of}`}>
         <p className="iw-body-sm bd-verdict">At this period's pace, {name} on <b>{cheapest.model}</b> would cost about
@@ -93,9 +111,9 @@ export default function Budget({ name }: { name: string }) {
         <Panel title="By channel" index="05"><Table rowKey={(r) => r.k} rows={groups(b.by_channel)} columns={groupCols} /></Panel>
       </div>
       <div className="bd-cols">
-        <Panel title="By runtime" index="06" meta="embedded llama-server, LM Studio or an external API">
-          <Table rowKey={(r) => r.k} rows={groups(b.by_runtime)} columns={groupCols} /></Panel>
-        <Panel title="By model" index="06b"><Table rowKey={(r) => r.k} rows={groups(b.by_model)} columns={groupCols} /></Panel>
+        <Panel title="By runtime" index="06" meta="embedded llama-server, LM Studio or OpenRouter">
+          <Table rowKey={(r) => r.k} rows={groups(b.by_runtime)} columns={costCols} /></Panel>
+        <Panel title="By model" index="06b"><Table rowKey={(r) => r.k} rows={groups(b.by_model)} columns={costCols} /></Panel>
       </div>
 
       <Panel title="Heaviest runs" index="07" meta="most tokens in one run">

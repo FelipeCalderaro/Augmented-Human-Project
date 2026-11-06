@@ -126,11 +126,12 @@ export function rowTone(node: string, r: string, events: Ev[], senses: Record<st
   const e = [...events].reverse().find((x) => x.src === prefix + r || x.dst === prefix + r);
   return !e ? "idle" : !e.ok ? "err" : Date.now() / 1000 - e.ts < 30 ? "live" : "ok";
 }
-const height = (n: Node) => HEAD + (n.rows ? n.rows.length * ROW : 2 * ROW) + 8;
+export const height = (n: Node) => HEAD + (n.rows ? n.rows.length * ROW : 2 * ROW) + 8;
+export { W as FLOW_W, H as FLOW_H };
 const port = (n: Node, row: number, side: "out" | "in") =>
   [side === "out" ? n.x + n.w : n.x, n.y + HEAD + (row >= 0 ? row * ROW + ROW / 2 : ROW)] as const;
 
-function wire(src: string, dst: string): string | null {
+export function wire(src: string, dst: string): string | null {
   const a = where(src, "out"), b = where(dst, "in");
   if (!a || !b || (a[0] === b[0] && a[1] === b[1])) return null;
   const [x1, y1] = port(a[0], a[1], "out"), [x2, y2] = port(b[0], b[1], "in");
@@ -139,15 +140,12 @@ function wire(src: string, dst: string): string | null {
 }
 export const ago = (ts: number) => { const s = Math.round(Date.now() / 1000 - ts); return s < 60 ? `${s} s` : s < 3600 ? `${Math.round(s / 60)} min` : `${Math.round(s / 3600)} h`; };
 
-export default function Flow() {
-  const modules = useModules();
-  const [dots, setDots] = useState<{ key: number; d: string; ok: boolean }[]>([]);
-  const [pick, setPick] = useState<string>("agent");
+/** The pannable, zoomable canvas both diagrams use (Flow, the model map): drag the background, wheel or + − to zoom,
+ * 0 or a double-click to fit, arrows to move. `nodeSel` marks what stays clickable instead of starting a drag. */
+export function usePanZoom(W: number, H: number, nodeSel: string) {
   const [view, setView] = useState({ k: 1, x: 0, y: 0 });  // zoom and pan of the canvas
   const box = useRef<HTMLDivElement>(null);
-  const seq = useRef(0);
   const drag = useRef<{ px: number; py: number; x: number; y: number } | null>(null);
-
   const fit = () => {
     const el = box.current;
     if (!el) return;
@@ -161,7 +159,6 @@ export default function Flow() {
     return { k, x: px - (px - v.x) * (k / v.k), y: py - (py - v.y) * (k / v.k) };
   });
   const pan = (dx: number, dy: number) => setView((v) => ({ ...v, x: v.x + dx, y: v.y + dy }));
-
   useEffect(() => {  // the wheel needs a non-passive listener to stop the page scrolling while zooming
     const el = box.current;
     if (!el) return;
@@ -176,7 +173,42 @@ export default function Flow() {
     ro.observe(el);
     return () => { el.removeEventListener("wheel", wheel); ro.disconnect(); };
   }, []);
+  const bind = {
+    ref: box, tabIndex: 0,
+    onPointerDown: (e: React.PointerEvent) => {
+      if ((e.target as HTMLElement).closest(`${nodeSel}, .flow__tools`)) return;  // nodes and buttons stay clickable
+      drag.current = { px: e.clientX, py: e.clientY, x: view.x, y: view.y };
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    },
+    onPointerMove: (e: React.PointerEvent) => { const d = drag.current; if (d) setView((v) => ({ ...v, x: d.x + e.clientX - d.px, y: d.y + e.clientY - d.py })); },
+    onPointerUp: () => { drag.current = null; }, onPointerCancel: () => { drag.current = null; },
+    onDoubleClick: (e: React.MouseEvent) => { if (!(e.target as HTMLElement).closest(nodeSel)) fit(); },
+    onKeyDown: (e: React.KeyboardEvent) => {
+      const step = 60, keys: Record<string, () => void> = {
+        "+": () => zoom(1.2), "=": () => zoom(1.2), "-": () => zoom(1 / 1.2), "0": fit,
+        ArrowLeft: () => pan(step, 0), ArrowRight: () => pan(-step, 0), ArrowUp: () => pan(0, step), ArrowDown: () => pan(0, -step) };
+      if (keys[e.key]) { e.preventDefault(); keys[e.key](); }
+    },
+  };
+  const tools = (
+    <div className="flow__tools" role="toolbar" aria-label="Zoom">
+      <button type="button" onClick={() => zoom(1.2)} aria-label="Zoom in">+</button>
+      <button type="button" onClick={() => zoom(1 / 1.2)} aria-label="Zoom out">−</button>
+      <button type="button" onClick={fit} aria-label="Fit to view">Fit</button>
+      <button type="button" onClick={() => { const el = box.current!; setView({ k: 1, x: (el.clientWidth - W) / 2, y: 0 }); }}
+        aria-label="Actual size">100%</button>
+      <span className="flow__zoom" aria-live="polite">{Math.round(view.k * 100)}%</span>
+    </div>);
+  const canvasStyle = { width: W, height: H, transform: `translate(${view.x}px, ${view.y}px) scale(${view.k})` };
+  return { bind, tools, canvasStyle };
+}
 
+export default function Flow() {
+  const modules = useModules();
+  const [dots, setDots] = useState<{ key: number; d: string; ok: boolean }[]>([]);
+  const [pick, setPick] = useState<string>("agent");
+  const seq = useRef(0);
+  const { bind, tools, canvasStyle } = usePanZoom(W, H, ".fnode");
   const { events, senses } = useFlowFeed((ev) => {
     const d = wire(ev.src, ev.dst);
     if (!d) return;
@@ -201,30 +233,9 @@ export default function Flow() {
     <div className="stack">
       <p className="iw-body-sm">Each dot is something moving between two parts right now. A node shows the last thing it did and how
         much went through it in 10 min; red means its last step failed. Click a node for its traffic.</p>
-      <div className="flow" ref={box} tabIndex={0} aria-label="Flow graph: drag to pan, wheel or + and − to zoom, 0 to fit, arrows to move"
-        onPointerDown={(e) => {
-          if ((e.target as HTMLElement).closest(".fnode, .flow__tools")) return;  // nodes and buttons stay clickable
-          drag.current = { px: e.clientX, py: e.clientY, x: view.x, y: view.y };
-          (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-        }}
-        onPointerMove={(e) => { const d = drag.current; if (d) setView((v) => ({ ...v, x: d.x + e.clientX - d.px, y: d.y + e.clientY - d.py })); }}
-        onPointerUp={() => { drag.current = null; }} onPointerCancel={() => { drag.current = null; }}
-        onDoubleClick={(e) => { if (!(e.target as HTMLElement).closest(".fnode")) fit(); }}
-        onKeyDown={(e) => {
-          const step = 60, keys: Record<string, () => void> = {
-            "+": () => zoom(1.2), "=": () => zoom(1.2), "-": () => zoom(1 / 1.2), "0": fit,
-            ArrowLeft: () => pan(step, 0), ArrowRight: () => pan(-step, 0), ArrowUp: () => pan(0, step), ArrowDown: () => pan(0, -step) };
-          if (keys[e.key]) { e.preventDefault(); keys[e.key](); }
-        }}>
-        <div className="flow__tools" role="toolbar" aria-label="Zoom">
-          <button type="button" onClick={() => zoom(1.2)} aria-label="Zoom in">+</button>
-          <button type="button" onClick={() => zoom(1 / 1.2)} aria-label="Zoom out">−</button>
-          <button type="button" onClick={fit} aria-label="Fit to view">Fit</button>
-          <button type="button" onClick={() => { const el = box.current!; setView({ k: 1, x: (el.clientWidth - W) / 2, y: 0 }); }}
-            aria-label="Actual size">100%</button>
-          <span className="flow__zoom" aria-live="polite">{Math.round(view.k * 100)}%</span>
-        </div>
-        <div className="flow__canvas" style={{ width: W, height: H, transform: `translate(${view.x}px, ${view.y}px) scale(${view.k})` }}>
+      <div className="flow" {...bind} aria-label="Flow graph: drag to pan, wheel or + and − to zoom, 0 to fit, arrows to move">
+        {tools}
+        <div className="flow__canvas" style={canvasStyle}>
           <svg className="flow__wires" width={W} height={H} aria-hidden="true">
             {wires.map((d, i) => <path key={i} d={d} className="flow__wire" />)}
           </svg>

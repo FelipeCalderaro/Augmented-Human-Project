@@ -144,6 +144,10 @@ class SmartTurnStream:
             p = await asyncio.to_thread(self.owner.m.probability, audio)
             ms = (time.perf_counter() - t0) * 1000
             self.owner.on_prediction(p, ms)  # TURN-05: the tuning log
+            from ah import flow
+            th = self.owner.m.threshold
+            flow.model("turn", f"{'your turn is done' if p >= th else 'still talking'} (bar {th:.2f})", ms, p=p, threshold=th,
+                       seconds=round(len(audio) / SR, 2))
             return TurnDetectionEvent(type="eot_prediction", end_of_turn_probability=p,
                                       last_speaking_time=time.time(), inference_duration=ms / 1000)
 

@@ -146,7 +146,7 @@ def test_delegate_delivers_with_role():
     assert sent == [("Found it: 42.", "normal")]
     task = jobs.core.agent.llm.bodies[0]["messages"][-1]["content"]
     # the reply-language reminder comes first, then the role, then the task
-    assert task.startswith("(Reply in English.)\n" + ROLES["researcher"]) and task.endswith("find the answer")
+    assert ("(Reply in English.)\n" + ROLES["researcher"]) in task and task.endswith("find the answer")
 
 
 def test_webhook_decides_skip_urgent_and_normal():

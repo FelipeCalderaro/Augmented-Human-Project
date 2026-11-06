@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { api, inTauri } from "./api";
 import { Button, Panel, Table, Tag } from "./ds";
+import Shard from "./Shard";
 
 type Keys = Record<string, string>;
 type Status = Record<string, string | null>;
@@ -83,7 +84,7 @@ export default function Hotkeys() {
     return () => removeEventListener("keydown", onKey, true);
   }, [recording]);
 
-  if (!keys) return <p className="iw-mono">{msg || "loading_"}</p>;
+  if (!keys) return msg ? <p className="iw-mono">{msg}</p> : <Shard compact label="Loading the hotkeys" />;
   return (
     <div className="stack">
       <Panel title="Shortcuts" index="§04.1" meta="click, then press the combination · esc cancels · backspace clears">

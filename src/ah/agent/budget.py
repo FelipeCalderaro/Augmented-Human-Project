@@ -19,7 +19,18 @@ PRICES = {"Claude Haiku 5.5": (0.10, 0.50, 0.01), "Claude Sonnet 5.5": (2.0, 10.
           "Claude Opus 5.5": (4.0, 20.0, 0.20), "Claude Fable 5.1": (10.0, 50.0, 0.25)}
 CACHED_SHARE = 0.8  # a hosted model with prompt caching: system prompt, tools and history are a stable prefix
 GPU_KW = 0.35  # an RTX 4090 generating: ~350 W. ponytail: a constant; read the GPU's power draw if it matters
-RUNTIMES = {"llama": "embedded llama-server", "lmstudio": "LM Studio"}
+RUNTIMES = {"llama": "embedded llama-server", "lmstudio": "LM Studio", "openrouter": "OpenRouter"}
+
+
+def openrouter_spend(now: float | None = None) -> dict:
+    """{"day", "month"}: dollars OpenRouter charged today and this calendar month, from the metered requests."""
+    now = now or time.time()
+    today, month = time.strftime("%Y-%m-%d", time.localtime(now)), time.strftime("%Y-%m", time.localtime(now))
+    calls = records(time.localtime(now).tm_mday, now)[0]  # this month's days only
+    paid = [(time.strftime("%Y-%m-%d", time.localtime(r["ts"])), r.get("cost_usd") or 0) for r in calls
+            if r.get("backend") == "openrouter"]
+    return {"day": round(sum(c for d, c in paid if d == today), 6),
+            "month": round(sum(c for d, c in paid if d.startswith(month)), 6)}
 
 
 def records(days: int, now: float | None = None) -> tuple[list[dict], list[dict], list[dict]]:
@@ -71,6 +82,7 @@ def _sum(rs: list[dict]) -> dict:
             "requests": sum(r.get("requests") or 1 for r in rs),
             "lines": sum(r.get("source", "").startswith("line:") for r in rs), "gen_s": round(gen),
             "tok_s": round(tout / gen, 1) if gen else 0,
+            "cost_usd": round(sum(r.get("cost_usd") or 0 for r in rs), 4),  # what OpenRouter actually charged
             "estimated_pct": round(100 * sum(bool(r.get("estimated")) for r in rs) / len(rs)) if rs else 0}
 
 

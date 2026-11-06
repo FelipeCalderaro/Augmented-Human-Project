@@ -236,6 +236,14 @@ def test_a_live_location_is_followed_and_only_spoken_up_when_it_matters(monkeypa
     assert move(lat=-23.66, _dt=1600).startswith("Rain")  # asked again, and it matters
     assert move(place="home", _dt=4000) == ""  # the hour is over: no longer followed
     assert sent == ["You're at work, 5 min early.", "Rain here in 20 min."] and len(asked) == 4
+    # Extended to another hour in Telegram (an edit, not a new share): the update's own end time follows it again.
+    pos.update(place="away")
+    asyncio.run(telegram.live_moved(core, None, send, now=t0 + 4100, until=t0 + 7700))
+    assert telegram.LIVE["until"] == t0 + 7700
+    answers.append("Welcome home.")
+    assert move(place="home", _dt=4200) == "Welcome home." and len(asked) == 5  # arriving reacts again
+    from ah.agent.initiative import _live_said
+    assert _live_said("home", t0 + 4300) and not _live_said("home", t0 + 4600)  # the loop doesn't say it twice
 
 
 def test_newcomer_greeting_is_spoken(monkeypatch):

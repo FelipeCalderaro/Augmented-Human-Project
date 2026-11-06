@@ -55,3 +55,18 @@ def test_probably_asleep_from_night_charging(monkeypatch, tmp_path):
     night = time.mktime(time.localtime()[:3] + (2, 30, 0, 0, 0, -1))
     lines = " ".join(context.senses_lines(types.SimpleNamespace(cfg=cfg), phone.state(cfg, night), night))
     assert "probably asleep" in lines
+    # typing at the PC at 06:50, phone still on the charger: awake, whatever the phone says
+    lines = " ".join(context.senses_lines(types.SimpleNamespace(cfg=cfg), phone.state(cfg, night), night, at_pc=True))
+    assert "probably asleep" not in lines
+
+
+def test_pc_sleep_ends_the_at_the_pc_stretch():
+    """Windows suspended overnight: the evening's "at the PC" must not run on into the morning."""
+    import sqlite3
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE events(id INTEGER PRIMARY KEY, ts REAL, kind TEXT, value TEXT, data TEXT)")
+    context.record(db, "pc", "active", now=1000.0)
+    assert not context.slept_through(db, 2000.0, 2031.0)  # a normal 30 s tick
+    assert context.slept_through(db, 2000.0, 2000.0 + 8 * 3600)
+    assert context.last(db, "pc") == (2000.0, "away")  # away from when it went to sleep
+    assert context.record(db, "pc", "active", now=2000.0 + 8 * 3600)  # back at the PC: a fresh stretch, from now

@@ -121,3 +121,80 @@ def test_hub_port_serves_phone_and_webhooks_only(monkeypatch):
                 r = await c.get(path, headers=bearer("hook-secret"))
                 assert r.status in (401, 404, 405), path  # nothing but the hub routes
     asyncio.run(go())
+
+
+def test_phone_websocket_feeds_update_and_survives_junk(monkeypatch):
+    """The companion app's socket: webhook token only, each JSON object goes through phone.update, junk is skipped."""
+    import aiohttp
+    from aiohttp.test_utils import TestClient, TestServer
+    from ah.api import server
+    monkeypatch.setattr(server.config, "secret", lambda k: "hook-secret" if k == "WEBHOOK_TOKEN" else "")
+    got = []
+    monkeypatch.setattr(phone, "update", lambda cfg, raw, src: got.append((raw, src)) or {})
+    core = types.SimpleNamespace(cfg=Config(), events=server.Events())
+    server.FEED.clear()
+
+    async def go():
+        async with TestClient(TestServer(server.make_public_app(core))) as c:
+            assert (await c.get("/api/senses", headers={"Authorization": "Bearer hook-secret"})).status in (401, 404)
+            with __import__("pytest").raises(aiohttp.WSServerHandshakeError):
+                await c.ws_connect("/phone/ws", headers={"Authorization": "Bearer api-token"})
+            ws = await c.ws_connect("/phone/ws?source=watch", headers={"Authorization": "Bearer hook-secret"})
+            for m in ("not json", "[1]", '{"heart_rate": 71, "worn": true}'):
+                await ws.send_str(m)
+            await ws.close()
+        assert got == [({"heart_rate": 71, "worn": True}, "ws-watch")]
+        # Settings → Senses sees all three, the rejected ones with why
+        feed = list(server.FEED)
+        assert [m.get("text") for m in feed[:2]] == ["not json", "[1]"] and all("error" in m for m in feed[:2])
+        assert feed[2]["raw"] == {"heart_rate": 71, "worn": True} and server.LIVE["ws-watch"]["count"] == 3
+    asyncio.run(go())
+
+
+def test_sense_detail_covers_real_senses_and_trims():
+    """Console → Mind expands a sense from what its refresh kept: every mapped sense exists, and big data is cut."""
+    from ah.agent import context
+    from ah.api import server
+    assert set(server.SENSE_DATA) <= {fn.__name__.lstrip("_") for fn, _ in context.REFRESH}
+    out = server._trim({"rows": list(range(100)), "deep": {"a": {"b": {"c": {"d": {"e": 1}}}}}, "obj": object()})
+    assert len(out["rows"]) == 41 and out["rows"][-1] == "… 60 more"
+    assert out["deep"]["a"]["b"]["c"] == "…" and isinstance(out["obj"], str)
+
+
+def test_watch_fields_are_bounded(tmp_path, monkeypatch):
+    monkeypatch.setattr(phone, "FILE", tmp_path / "phone.json")
+    cfg = Config()
+    phone.update(cfg, {"worn": "yes", "watch_battery": 140}, "ws-watch")
+    assert "worn" not in phone.load() and "watch_battery" not in phone.load()
+    phone.update(cfg, {"worn": False, "watch_battery": 42}, "ws-watch")
+    assert phone.state(cfg)["worn"] is False and phone.state(cfg)["watch_battery"] == 42
+
+
+def test_companion_health_fields(tmp_path, monkeypatch):
+    """The companion app's flat Health Connect fields: whole-hour sleep as an int, stages, HRV with its baseline."""
+    monkeypatch.setattr(phone, "FILE", tmp_path / "phone.json")
+    cfg = Config()
+    phone.update(cfg, {"slept_h": 7, "woke": "2026-11-01 07:30", "deep_min": 80, "rem_min": 95, "hrv": 50,
+                       "steps": 4200, "steps_yesterday": 9100, "motion": 120}, "ws-phone")
+    s = phone.load()
+    assert (s["slept_h"], s["deep_min"], s["rem_min"]) == (7.0, 80, 95)
+    assert (s["hrv"], s["hrv_base"]) == (50, 50.0) and (s["steps"], s["steps_yesterday"]) == (4200, 9100)
+    assert phone.moving(s["motion"]) == "moderate movement" and "ts" not in s  # health only: no location freshness
+    phone.update(cfg, {"hrv": 30, "motion": 9999, "deep_min": 5}, "ws-phone")  # stages only with a night
+    s = phone.load()
+    assert s["hrv"] == 30 and s["hrv_base"] == 48.0 and s["motion"] == 120 and s["deep_min"] == 80
+
+
+def test_companion_configure_is_quoted_and_validated():
+    from ah import companion
+    args = companion.configure_args("wss://h.example/phone/ws", "a'b c", Config().phone)
+    assert args[args.index("token") + 1] == "'a'\"'\"'b c'"  # the device's sh sees the token as one word
+    assert args[args.index("hr_every_s") + 1] == "10" and "--include-stopped-packages" in args
+    ok, said = asyncio.run(companion.configure("bad serial;rm", "wss://x", "t", Config().phone))
+    assert not ok
+    ok, said = asyncio.run(companion.configure("R5CX", "ws://plain", "t", Config().phone))
+    assert not ok and "wss://" in said
+    assert not asyncio.run(companion.pair("1.2.3.4:5", "12345"))[0]
+    cfg = Config()
+    cfg.hub.public_url = "https://t.example.com"
+    assert companion.app_url(cfg) == "wss://t.example.com/phone/ws"

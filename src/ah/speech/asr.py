@@ -116,6 +116,7 @@ class NemotronASR:
             )
         )
 
+        self.ocfg = ocfg
         self.model = og.Model(ocfg)
         self.tokenizer = og.Tokenizer(self.model)
 
@@ -161,6 +162,22 @@ class NemotronASR:
         # A directory name alone cannot establish multilingual capability.
         # Check the checkpoint's documentation/configuration if Portuguese
         # recognition continues to fail.
+
+    def unload(self) -> None:
+        """Frees the model's memory (game unload mode); the next segment loads it again."""
+        with self.lock:
+            self.model = self.tokenizer = None
+        import gc
+
+        gc.collect()
+
+    def ensure(self) -> None:
+        if self.model is None:
+            with self.lock:
+                if self.model is None:
+                    self.model = self.og.Model(self.ocfg)
+                    self.tokenizer = self.og.Tokenizer(self.model)
+                    logger.info("Nemotron ASR reloaded")
 
     def set_language(self, language: str) -> None:
         """Set a fixed recognition language, or 'auto' for automatic selection."""
@@ -234,6 +251,7 @@ class Segment:
 
     def __init__(self, asr: NemotronASR, lang_id: int):
         self.asr = asr
+        asr.ensure()  # unloaded while a heavy game ran
         og = asr.og
 
         self.proc = og.StreamingProcessor(asr.model)

@@ -169,7 +169,7 @@ def test_failed_tools_and_no_words_still_tell_the_user():
     async def render(n):
         raise RuntimeError("scene.py:20\nTypeError: next_to() got an unexpected keyword argument 'aligned'")
 
-    a = agent_with(Script(("render", {"n": 1}), " "), render=Tool("render", "x", render, Args, risk="write"))
+    a = agent_with(Script(("render", {"n": 1}), " ", " "), render=Tool("render", "x", render, Args, risk="write"))
     evs = asyncio.run(collect(a.run("s", "animate it", "telegram")))
     said = "".join(e.text for e in evs if e.type == "text_delta")
     assert said.strip().startswith("I couldn't finish that: render failed") and "aligned" in said

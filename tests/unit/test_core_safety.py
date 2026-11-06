@@ -95,7 +95,7 @@ def test_trace_records_failed_tool_and_max_steps():
     assert "more steps than I can take" in "".join(e.text for e in evs)
     flags, tools = a.db.execute("SELECT flags, tools FROM traces").fetchone()
     assert set(flags.split(",")) >= {"tool_failed", "max_steps"}
-    assert json.loads(tools)[0] == {"name": "bad", "ok": False, "out": "Tool error: ValueError: boom"}
+    assert json.loads(tools)[0] == {"name": "bad", "ok": False, "out": "Tool error: ValueError: boom", "fault": "tool"}
 
 
 def test_repeat_and_interrupt_flags():
@@ -204,6 +204,21 @@ def test_lmstudio_voice_requests_take_the_voice_model_and_draft():
     v, t = a.request("s", "voice", "hi"), a.request("s", "text", "hi")
     assert (v["model"], v["draft_model"]) == ("gemma-small", "gemma-draft")
     assert t["model"] == a.model and "draft_model" not in t  # text keeps the big model, no draft
+
+
+def test_prefill_skips_the_per_message_lookups(monkeypatch):
+    """A prefill runs every ~560 ms while the user talks: no d1, no moments' embeddings (blocking calls on the
+    loop), and the last-request file keeps the real request, not a half-sentence."""
+    from ah.agent import decide, memory
+    calls = []
+    monkeypatch.setattr(decide, "hits", lambda t: calls.append("d1") or set())
+    monkeypatch.setattr(memory, "recall_moments", lambda *a, **k: calls.append("moments") or [])
+    a = agent(Script())
+    a.persona.bond = "friend"
+    a.request("s", "voice", "so I was thinking", light=True)
+    assert calls == []
+    a.request("s", "voice", "so I was thinking about it")
+    assert calls == ["d1", "moments"]
 
 
 def test_voice_requests_use_the_voice_slot_and_no_thinking():

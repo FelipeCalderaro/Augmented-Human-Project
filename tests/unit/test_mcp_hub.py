@@ -76,3 +76,13 @@ def test_anilist_text_cleanup():
     from ah.mcp_servers.anilist import clean, day
     assert clean("Hi<br>there ~!secret end!~ [a link](http://x) __bold__") == "Hi there [spoiler hidden] a link bold"
     assert day({"year": 2020, "month": 4}) == "2020-4" and day(None) == "?"
+
+
+def test_shipped_template_points_at_the_install():
+    """The installer seeds config/mcp.json from the example; its paths must follow the install, not this PC."""
+    from ah.agent.mcp_hub import ROOT, _expand
+    spec = McpHub(ROOT / "config" / "mcp.example.json").load_config()
+    assert _expand(spec["files"]["cwd"]) == str(ROOT) + "\\workspace"  # relative paths land in the workspace
+    assert spec["workspace"]["disabled"]  # replaced by files
+    on = [n for n, o in spec["files"]["tools"].items() if o.get("enabled", True)]
+    assert len(on) == 8 and spec["files"]["tools"]["start_process"]["risk"] == "destructive"  # asks every time

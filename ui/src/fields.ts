@@ -1,12 +1,14 @@
 // Human labels, hints and choices for config/ah.toml keys (UX layer of the Settings editor).
 // Keys not listed here still show, under "Advanced", with their raw name.
 
-export type Opt = { value: string | number; label: string };
+export type Opt = { value: string | number; label: string; group?: string; note?: string };
 export type Meta = {
   label: string;
   hint?: string;
   options?: Opt[] | "avatars";  // a dropdown; "avatars" = the .vrm files in models\avatars
-  kind?: "hours" | "pairs";     // "23-08": a from/to pair of hour dropdowns | {k: v} as "k = v; k2 = v2"
+  // "23-08": a from/to pair of hour dropdowns | {k: v} as "k = v; k2 = v2" | an engine picker: the options grouped
+  // (Local · CPU, Local · GPU, Hosted…) in the blur-glide menu, so new hosted or speech engines slot in by group
+  kind?: "hours" | "pairs" | "engine";
   unit?: string;
   min?: number; max?: number; step?: number;
   advanced?: boolean;  // folded under "Advanced"
@@ -21,7 +23,7 @@ export const SECTION_TITLES: Record<string, string> = {
   general: "You and greetings", addressing: "Listening", turn: "Turn taking", asr: "Speech recognition",
   speculation: "Speed tricks", speaker: "Voice check", tts: "Speech engines", hub: "Public endpoint (tunnel)", autonomy: "Initiative and trust",
   senses: "What it notices on this PC", audio: "Audio device",
-  vad: "Voice detection", bargein: "Interrupting", games: "Game profile", presence: "At the PC",
+  vad: "Voice detection", bargein: "Interrupting", games: "Game profile", proactive: "What it watches for you", phrases: "Unload-mode lines (templates)", presence: "At the PC",
   telegram: "Telegram", calendar: "Calendar", discord: "Discord", scheduler: "Scheduled jobs",
   companion: "Starting conversations", privacy: "Privacy", avatar: "Avatar", phone: "Phone location", harness: "Nightly review", anilist: "AniList",
   money: "Money (Open Finance)", steam: "Steam", agent: "Conversation memory and limits",
@@ -30,12 +32,17 @@ export const SECTION_TITLES: Record<string, string> = {
 const SECONDS = (xs: number[]): Opt[] => xs.map((s) => ({ value: s, label: s < 60 ? `${s} s` : `${s / 60} min` }));
 const MINUTES = (xs: number[]): Opt[] => xs.map((m) => ({ value: m, label: m < 60 ? `${m} min` : `${m / 60} h` }));
 
-const TTS_ENGINES = [{ value: "pocket", label: "Pocket TTS (cloned voice)" }, { value: "kokoro", label: "Kokoro (stock voices)" },
-  { value: "cosyvoice", label: "CosyVoice (server)" }, { value: "fishspeech", label: "Fish Speech (GPU, cloned voice)" },
-  { value: "chatterbox", label: "Chatterbox Turbo (GPU, cloned, English)" },
-  { value: "indextts2", label: "IndexTTS-2 (GPU, cloned, emotional)" },
-  { value: "qwen3", label: "Qwen3-TTS 1.7B (GPU, cloned, 10 languages)" },
-  { value: "ming", label: "Ming-3.0-tts 0.5B (GPU, cloned, streamed, 7 languages, no Portuguese)" }];
+const CPU = "Local · CPU", GPU = "Local · GPU", HOSTED = "Hosted";
+const TTS_ENGINES: Opt[] = [
+  { value: "pocket", label: "Pocket TTS", group: CPU, note: "cloned voice · ~0.15 s to first word" },
+  { value: "kokoro", label: "Kokoro", group: CPU, note: "stock voices · ~0.15 s" },
+  { value: "cosyvoice", label: "CosyVoice", group: GPU, note: "its own server · cloned" },
+  { value: "fishspeech", label: "Fish Speech", group: GPU, note: "cloned voice" },
+  { value: "chatterbox", label: "Chatterbox Turbo", group: GPU, note: "cloned · English" },
+  { value: "indextts2", label: "IndexTTS-2", group: GPU, note: "cloned · emotional" },
+  { value: "qwen3", label: "Qwen3-TTS 1.7B", group: GPU, note: "cloned · 10 languages" },
+  { value: "ming", label: "Ming-3.0-tts 0.5B", group: GPU, note: "cloned · streamed · no Portuguese" }];
+const HOSTED_TTS: Opt[] = [{ value: "openrouter", label: "Fish Audio S2.1 Pro", group: HOSTED, note: "OpenRouter · cloned · many languages · whole sentences" }];
 
 export const FIELDS: Record<string, Meta> = {
   // general
@@ -69,7 +76,7 @@ export const FIELDS: Record<string, Meta> = {
   "turn.resume_grace_ms": { label: "Resume grace", unit: "ms", advanced: true },
 
   // asr
-  "asr.engine": { label: "Engine", options: [{ value: "nemotron35", label: "Nemotron 3.5 streaming" }] },
+  "asr.engine": { label: "Engine", kind: "engine", options: [{ value: "nemotron35", label: "Nemotron 3.5 streaming", group: "Local · CPU", note: "on this PC · streamed" }] },
   "asr.model_dir": { label: "Model folder", advanced: true },
   "asr.threads": { label: "CPU threads", options: [1, 2, 3, 4, 6, 8].map((v) => ({ value: v, label: String(v) })), advanced: true },
 
@@ -85,14 +92,19 @@ export const FIELDS: Record<string, Meta> = {
   "speaker.allow_guests": { label: "Also answer guests", hint: "Other voices may talk to the agent too." },
 
   // tts
-  "tts.engine": { label: "Main engine", hint: "Voice notes and Speak. Live conversation uses the live engine below.", options: TTS_ENGINES },
+  "tts.engine": { label: "Main engine", hint: "Voice notes and Speak. Live conversation uses the live engine below.",
+    kind: "engine", options: [...TTS_ENGINES, ...HOSTED_TTS] },
+  "tts.openrouter_voice_model": { label: "OpenRouter voice", hint: "Clones the persona's clip on every request (the clip and each sentence go to OpenRouter and Fish Audio). Free: Fish Audio's non-commercial terms, rate limited. Needs the OpenRouter key (Models tab). Whole sentences, no streaming: not for live talk.",
+    options: [{ value: "fish-audio/s2.1-pro-free:free", label: "Fish Audio S2.1 Pro, free" }, { value: "fish-audio/s2.1-pro", label: "Fish Audio S2.1 Pro, paid ($15 per million bytes of text)" }] },
   "tts.live_engine": { label: "Live conversation engine", hint: "Desk voice and Discord calls, where the first word should come in well under a second. Pocket TTS (with emotion clips) or Kokoro start in ~0.15 s; the GPU engines take seconds.",
-    options: [{ value: "", label: "Same as the main engine" }, ...TTS_ENGINES] },
+    kind: "engine", options: [{ value: "", label: "Same as the main engine", group: "" }, ...TTS_ENGINES] },
+  "tts.fallback_engine": { label: "Fallback engine", hint: "Always loadable, no cloning: speaks when the chosen one can't.", kind: "engine", options: TTS_ENGINES.filter((o) => o.group === CPU) },
   "autonomy.enabled": { label: "Bring things up on its own", hint: "When something changes (you arrive somewhere, a game ends, a meeting is near, a follow-up is due), the agent decides whether it's worth telling you. Say \"pause\" anywhere to stop it for a while." },
   "autonomy.check_every_min": { label: "Also check every", unit: "min", options: [2, 5, 10, 15, 30].map((v) => ({ value: v, label: `${v} min` })), advanced: true },
   "autonomy.cooldown_min": { label: "At most once every", hint: "A meeting about to start still gets through.", options: [15, 30, 45, 60, 120].map((v) => ({ value: v, label: `${v} min` })) },
   "autonomy.daily_max": { label: "At most per day", options: [2, 4, 8, 12, 20].map((v) => ({ value: v, label: String(v) })) },
   "autonomy.trust_after": { label: "Offer \"always\" after", hint: "This many approvals in a row of the same action (sending a message...) before it offers to stop asking. Deleting things always asks.", options: [0, 3, 5, 10].map((v) => ({ value: v, label: v ? `${v} approvals` : "Never" })) },
+  "senses.local_only": { label: "Only with a local model", hidden: true },  // its own panel: Settings.LocalOnly
   "senses.apps": { label: "Which app you're in", hint: "The program's name only (VS Code, Chrome), never its window title." },
   "senses.media": { label: "What's playing on Spotify" },
   "senses.travel": { label: "Travel time to your next event", hint: "Drive time from your phone's location to the next event's place (OpenStreetMap), so it can say when to leave." },
@@ -125,8 +137,6 @@ export const FIELDS: Record<string, Meta> = {
   "tts.fishspeech_url": { label: "Fish Speech server", advanced: true },
   "tts.fishspeech_model": { label: "Fish Speech model", hint: "Under models_root. deploy\\setup-fishspeech.ps1 downloads it.", advanced: true },
   "tts.fishspeech_sample_rate": { label: "Fish Speech sample rate", unit: "Hz", advanced: true },
-  "tts.fallback_engine": { label: "Fallback engine", hint: "Used when the main one can't load.",
-    options: [{ value: "kokoro", label: "Kokoro" }, { value: "pocket", label: "Pocket TTS" }] },
   "tts.threads": { label: "CPU threads", options: [1, 2, 3, 4, 6, 8].map((v) => ({ value: v, label: String(v) })), advanced: true },
   "tts.split_clauses": { label: "Start at the first comma", hint: "A bit faster on long sentences, slightly less natural intonation." },
   "tts.normalize": { label: "Even out voice volume", hint: "Cloned voices are as loud as their clip was recorded; this brings quiet ones up and loud ones down." },
@@ -149,13 +159,26 @@ export const FIELDS: Record<string, Meta> = {
   "bargein.duck": { label: "Lower the agent's volume while you talk", advanced: true },
 
   // games / presence
-  "games.exe_allowlist": { label: "Also count as games", hint: "Program names, comma-separated, e.g. eldenring.exe. Steam, Epic and Xbox games are found by themselves." },
+  "games.exe_allowlist": { hidden: true, label: "Also count as games", hint: "Program names, comma-separated, e.g. eldenring.exe. Steam, Epic and Xbox games are found by themselves." },
   "games.library_paths": { label: "Extra game folders", hint: "Comma-separated folders.", advanced: true },
   "games.vram_trigger_gb": { label: "VRAM trigger", unit: "GB", advanced: true },
   "claude.think_in_background": { label: "Let Claude think in the background", hint: "Your standing yes: the morning plan, evening review and work on your goals may ask Claude (your subscription) without asking you each time. Read-only, no workspace files, at most the daily limit below. Off: every use asks." },
   "claude.background_daily_max": { label: "Background Claude calls per day", min: 0, max: 50 },
   "games.think_while_gaming": { label: "Think before replying while gaming", hint: "Off: Telegram and chat replies skip the model's thinking while a game shares the GPU, so they come about twice as fast. Voice never thinks." },
+  "games.unload_on_game": { hidden: true, label: "Unload the models for heavy games", hint: "Frees the GPU and CPU while you play: the language model and speech recognition stop, and come back when the game ends. Urgent alerts (an event in 15 min, time to leave, a storm) still reach you, worded without the model. The console's Unload button does the same by hand." },
+  "games.unload_games": { hidden: true, label: "Only for these games", hint: "Part of each game's name, comma-separated, e.g. Cyberpunk 2077, Alan Wake. Empty: every game." },
+  "games.keep_tts": { label: "Keep a CPU voice for alerts", hint: "Pocket TTS and Kokoro run on the CPU, so they can keep speaking alerts during the game. A GPU voice is always switched off; alerts then go to your phone." },
   "games.hysteresis_s": { label: "Back to Desk after the game for", options: SECONDS([30, 60, 120, 300, 600]) },
+  "proactive.feeds": { label: "Feeds to watch", hint: "RSS or Atom URLs, comma-separated: news on a topic, job boards, course openings, releases. New items that match your interests and goals come up on their own. You can also just ask it to follow one." },
+  "proactive.repos": { label: "Project folders (git)", hint: "Repositories whose commits count as project activity, comma-separated." },
+  "proactive.notes": { label: "Notes folders", hint: "Folders of Markdown or text notes. Only titles and headings are read, for your interest profile." },
+  "proactive.browsing": { label: "Learn interests from browsing", hint: "Reads this PC's Chrome, Edge or Brave history once a day (page titles only) to know what you're into. It never leaves the PC and is never shown to the model as a list. Off by default." },
+  "proactive.app_categories": { kind: "pairs", label: "Program categories", hint: "Which programs are work, learning, play or social, for time per category: program = category, separated by ;  e.g. Code = work; Anki = learning.", advanced: true },
+  "proactive.mood_checkin_days": { label: "Ask how you feel every", unit: "days", hint: "A one-line check-in (1 to 5). Your answers teach it what a hard week looks like for you. 0: never." },
+  "proactive.min_score": { label: "How important before it interrupts", hint: "0 to 1, the score every finding gets (impact, urgency, fit with your goals, confidence, novelty). Higher: fewer, bigger things.", advanced: true },
+  "phrases.unloaded": { label: "While unloaded, a message gets", hint: "{why} becomes the reason, e.g. you're playing Cyberpunk 2077. Each persona rewrites this once in its own voice (above)." },
+  "phrases.budget": { label: "A heavy game starts", hint: "{game} becomes the game's name. Said just before the models unload." },
+  "phrases.full": { label: "The game ends", hint: "Said once the models are back." },
   "presence.away_after_s": { label: "Away after no input for", hint: "Then messages go to your phone instead of being spoken.",
     options: SECONDS([60, 120, 300, 600, 900, 1800]) },
 
@@ -174,6 +197,13 @@ export const FIELDS: Record<string, Meta> = {
   "phone.live_every_min": { label: "…at most every", hint: "The shortest time between two of those checks.",
     options: MINUTES([5, 10, 15, 30, 60]) },
   "phone.stale_minutes": { label: "Trust a location for", hint: "Older reports count as unknown.", options: MINUTES([30, 60, 180, 360, 720]) },
+  // The companion app's own card (Integrations → Companion app) edits these:
+  "phone.app_url": { label: "Companion app: hub address", hidden: true },
+  "phone.hr_every_s": { label: "Watch: heart rate every", hidden: true },
+  "phone.motion": { label: "Watch: arm movement", hidden: true },
+  "phone.location_every_s": { label: "Phone: location every", hidden: true },
+  "phone.health_every_min": { label: "Phone: Health Connect every", hidden: true },
+  "phone.apps": { label: "Phone: foreground app", hidden: true },
 
   // anilist
   "anilist.client_id": { label: "Client ID", hint: "From your client on anilist.co/settings/developer. Its secret goes in Connections above." },
@@ -230,7 +260,7 @@ export const FIELDS: Record<string, Meta> = {
 
   // avatar
   "avatar.start_window": { label: "Open at start", hint: "The window shown when the app starts. Whether the avatar shows too is the next setting.",
-    options: [{ value: "avatar", label: "Floating avatar" }, { value: "console", label: "Console" }] },
+    options: [{ value: "console", label: "The app (console and settings)" }, { value: "avatar", label: "Only the floating avatar" }] },
   "avatar.kind": { label: "Avatar", options: [{ value: "sphere", label: "Orb" }, { value: "vrm", label: "3D model (VRM)" }] },
   "avatar.active": { label: "3D model", hint: ".vrm files in models\\avatars.", options: "avatars" },
   "avatar.hide_in_game": { label: "Hide while gaming" },

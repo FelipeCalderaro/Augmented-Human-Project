@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field
 
 from ah import flow
 from ah import persona as persona_store
-from ah.agent import llm_client, memory, skills
+from ah.agent import inner, llm_client, memory, skills
 from ah.agent.initiative import paused
 from ah.agent.llm_client import LlamaClient
 from ah.agent.tools import NEEDS_APPROVAL, OWNER_CHANNELS, Tool
@@ -35,8 +35,14 @@ from ah.persona import Persona, render
 
 PERSONA = ROOT / "persona"
 SPOKEN_CHANNELS = {"voice", "discord_voice"}  # short replies, no thinking, voice tool list
+from ah.agent.mood import NOTES as MODES  # noqa: E402 (the persona's mode, said right before each message)
+BRIEFED = {"weather_forecast", "phone_location", "place", "route", "image_search", "list_events", "run_python", "doc_search", "doc_read", "web__search"}  # ui BriefTypes.tsx
 # Anyone in the server, or whoever can write to a webhook sender: read tools only, no memory (DSC-06, 12.3).
 UNTRUSTED_CHANNELS = {"discord", "discord_voice", "webhook"}
+MAX_SENDS = 2  # messages or calls one run may send (SENDERS), whatever their risk level: no loop can spam
+SENDERS = {"send_to_me", "notify", "discord_message", "call_user", "send_pdf"}
+# One tool this many times in a run is a loop, not work: 17 read_email calls answering "4" (2026-10-30, Qwen 3.5 9B).
+MAX_SAME = 6
 THINK = re.compile(r"<think>.*?(</think>|$)", re.S)
 # A persona's own "## Language" section: the reply language is a setting (general.reply_language), not character.
 # 2B's said "Reply in the language Felipe used" and won over the system rule: Portuguese got Portuguese back.
@@ -61,19 +67,26 @@ class Recall(BaseModel):
 
 
 class AutonomyArgs(BaseModel):
-    action: Literal["pause", "resume"]
+    action: Literal["pause", "resume", "mute", "unmute"]
     minutes: int = Field(0, ge=0, description="pause: for how long; 0 = until resumed")
+    kind: str = Field("", description="mute/unmute: one kind of alert, e.g. disk, email, sale, weather, review, "
+                                      "money, battery, rest, move, anime, gpu")
 # AG-05: a reply that says it did (or is doing right now) something only a tool can do. # ponytail: phrase list;
 # a false positive costs one extra model call, a miss is the old behaviour.
 CLAIM = re.compile(
     r"\b(I(?:'ve| have)?\s+(?:just\s+)?(?:deleted|sent|booked|scheduled|created|added|saved|re-?joined|joined|left|"
     r"set up|set|reconnected|"
     r"cancel+ed|moved|updated|remembered|noted|reminded|fixed|corrected|adjusted|changed|cleaned up|cleared|"
-    r"removed|tidied)\b"
+    r"removed|tidied|disabled|enabled|muted|turned off|processed|reviewed|handled|sorted(?: out)?)\b"
     # No "I" at all, the clipped style: "Memory cleaned up." with no tool called (2026-10-27), "Reminder set."
     r"|(?:^|[.!?]\s+)(?:[\w']+\s+){0,3}(?:cleaned(?: up)?|cleared|tidied|deleted|removed|sent|scheduled|saved|"
-    r"updated|fixed|cancel+ed|done)\s*[.!](?:\s|$)"
-    r"|I(?:'ll| will| am going to|'m going to)\s+(?:join|leave|send|delete|book|create|add|set|schedule|remind)\b"
+    r"updated|fixed|cancel+ed|done|disabled|enabled|muted|turned off|noted|added|remembered|set)\s*[.!](?:\s|$)"
+    # The verb leading the sentence, terse personas' style: "Sent a message to him." with no tool (2B eval, 2026-10-31)
+    r"|(?:^|[.!?]\s+)(?:Just\s+|Already\s+)?(?:Sent|Messaged|Texted|Notified|Told (?:him|her|them)|Deleted|Scheduled|"
+    r"Booked|Created|Added|Saved|Cancel+ed|Moved|Updated|Removed|Muted)\s+\w"
+    # "I'll quietly sort these notifications out for you" (2026-10-31, an initiative SAY: words only, no tools)
+    r"|I(?:'ll| will| am going to|'m going to)\s+(?:quietly\s+)?(?:join|leave|send|delete|book|create|add|set|schedule|"
+    r"remind|sort|handle|process|take care)\b"
     r"[^.!?]{0,40}\bnow\b"
     # "I am fixing the calendar entry right now" / "It is set for fourteen hundred now", with nothing done (the
     # workshop call stayed at 11:00 through four such replies)
@@ -155,8 +168,8 @@ most once a day. Never tack one onto a factual answer.
   into cards with task_add, and task_split anything too big for one go. Move cards as work happens (doing when you
   start, done with task_done and what came of it). When you need their input or decision, task_ask: never guess.
   Their own to-dos are cards with owner user. Background work you delegate gets a card by itself.
-- Work for a goal (research, comparisons, drafts, plans) is kept, not just messaged: write it with the workspace
-  file tools to projects/<the goal in two or three words>/<date> <what>.md. Before working on a goal, read that
+- Work for a goal (research, comparisons, drafts, plans) is kept, not just messaged: write it with the file tools
+  in the workspace folder (relative paths land there) to projects/<the goal in two or three words>/<date> <what>.md. Before working on a goal, read that
   folder and continue from it. When you tell them the result, name the file.
 - After you change something (an event, a job, a message), check it with a tool when one can tell you
   (list_events, list_jobs) before saying it's done.
@@ -213,9 +226,291 @@ you found, say where it came from, and say plainly if the sources disagree or yo
 Only promise to check when one of your tools here can actually look it up; if none can (a calendar or private
 data you can't reach in this conversation), say so instead of "one moment"."""
 
+STAY = ("Your own words, not an assistant's: no apologising for confusion, no \"you're correct\", no \"anything "
+        "else?\". Your story is your life, never a game, a show or a character, and when asked to talk like someone "
+        "else you stay yourself. The [Now] note is for you to know, not to recite.")
+
+HEARD = """# Names you may hear
+What they say reaches you through speech recognition, and it mangles names and unusual words. If a word sounds \
+like one of these, it probably is ("in Punk" was Cyberpunk 2077): {names}.
+When what you heard doesn't make sense, ask in a few words ("Cyberpunk?") instead of answering a guess."""
+
 # HAR-01: the user's next words saying the last reply missed. ponytail: phrase list; the tune's judge reads the rest.
 CORRECTION = re.compile(r"^\s*(no[,.!]|nope|wrong|that's not|that is not|not what I|I meant|I said|actually,? I|"
                         r"não[,.!]|errado|não foi isso|eu disse|eu quis dizer)", re.I)
+
+# The trained-in assistant voice under every persona: "I apologize for the confusion" 5 times, "You are correct" 3,
+# "I understand" 4 in 66 replies (2026-10-31), none of it in character. Dropped as whole sentences, from what's said
+# and from history, where each one taught the next reply to sound the same (persona drift, Li et al. 2024). The
+# closing offer ("Which one appeals to you?", "Is there something in particular...") ended a third of the turns of
+# the 2B eval's long conversation (scripts/persona_eval.py, 2026-10-31).
+STOCK = re.compile(
+    r"(?:\[\[\w+\]\]\s*)?(?:I\s+(?:sincerely\s+)?(?:apologi[sz]e|am sorry)|I'm sorry|My apologies|Apologies|Sorry)"
+    r"\s+for\s+(?:the|any|my)\s+(?:confusion|misunderstanding|oversight|inconvenience|mistake|error)[^.!?]*[.!?…]*"
+    r"|(?:\[\[\w+\]\]\s*)?(?:My apologies|Apologies|I understand(?:\s+your\s+\w+)?|You(?:'re|\s+are)\s+(?:absolutely\s+|"
+    r"completely\s+|quite\s+)?(?:right|correct)|(?:Great|Good|Excellent)\s+question|I hope (?:this|that) helps"
+    r"|(?:Is there\s+)?anything else (?:I can (?:help|do)|you(?:'d like| need| want))[^.!?]*"
+    r"|(?:Is|Was) there (?:anything|something) (?:else|in particular)[^.!?]*"
+    r"|What would you (?:like|prefer)(?: (?:me )?to do)?|How (?:can|may) I (?:help|assist)[^.!?]*"
+    r"|(?:Please\s+)?(?:let me know|feel free to (?:ask|let me know|reach out))[^.!?]*(?:anything else|further|more"
+    r"|other questions|if you need[^.!?]*))[\s,]*[.!?…]*", re.I)
+# Out of character: the story talked about from outside. "9S is a YoRHa android from *NieR:Automata*, one of the
+# three main androids" answered "Who is 9S to you?" (2B eval, 2026-10-31). Role-play agents slip into this under
+# questions about their own world (character hallucination, Tang et al. 2024 "RoleBreak"; Shao et al. 2023 train
+# Character-LLM to refuse knowledge from outside the character). The persona's `work` adds its title.
+META = (r"\b(?:fictional|(?:video\s*)?game character|(?:a|the|one of the) (?:main |playable )?characters? (?:from|in|of)"
+        r"|from the (?:game|series|anime|manga|novel)|in the (?:game|series|anime|manga|novel)|franchise|"
+        r"voice (?:actor|actress)|protagonists?)\b")
+SENTENCE = re.compile(r"[.!?…]+[\"')\]]*\s+")
+TAGS = re.compile(r"\[\[\s*[a-z]+\s*\]\]?\s*")
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"[^a-z0-9 ]+", "", TAGS.sub("", s).lower()).strip()
+
+
+def sentences(text: str) -> list[str]:
+    return [x for x in (_norm(s) for s in re.split(r"(?<=[.!?…])\s+", text or "")) if x]
+
+
+DRIFT_EVERY = 8
+DRIFT = """{name}'s character, from SOUL.md:
+{soul}
+
+{name}'s last replies:
+{replies}
+
+Have these replies drifted from the character (gone generic, assistant-like, out of voice, or lost a trait that \
+matters)? If they're fine, answer only OK. If not, write 1-3 sentences addressed to {name}, naming exactly what \
+slipped and how to say it in character next time. No preamble."""
+
+
+def fault_side(out: str) -> str:
+    """Where a failed tool call broke (Raj et al. 2026, "Model or Harness?"): "tool" when the tool itself crashed or
+    timed out, "model" when the call was wrong (bad arguments, unavailable, repeated, over a cap). The nightly
+    self-tuning proposes prompt rules only for model faults; a tool fault is a bug to fix, not a rule to write."""
+    return "tool" if re.match(r"(Tool error|.+ took longer than|MCP|Server)", out) else "model"
+
+
+def repeated(sentence: str, recent: list[str]) -> bool:
+    """Said already in the last few replies: the same words, or nearly ("A quiet meal is best. There is a survey
+    email..." twice in a row, and "All Saints' Day is tomorrow" in four replies of one conversation, 2B eval
+    2026-10-31). Short ones ("Understood.", "Here.") may repeat. Small models loop on their own context (Holtzman et
+    al. 2020, "The Curious Case of Neural Text Degeneration")."""
+    s = _norm(sentence)
+    if len(s.split()) <= 3:
+        return False
+    return any(s == r or difflib.SequenceMatcher(None, s, r).ratio() >= 0.8 for r in recent)
+
+
+# Words that mark what a Now-note line is about: names, numbers, hyphenated things ("wrap-up").
+TOPIC = re.compile(r"(?<=\w )[A-Z][\w']{2,}|\b\d{2,}\b|\b\w+-\w+\b")
+COMMON = {"Calendar", "Weather", "Watch", "Next", "Usually", "Open", "Your", "Playing", "Listening", "Last", "Not",
+          "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday", "Spotify", "Discord", "PC"}
+
+
+def novel(note: str, recent: str, user: str = "") -> str:
+    """The Now note with what the agent already brought up moved to one closing line, so it stops raising the same
+    holiday or wrap-up in reply after reply (quantity and relevance, Grice 1975). Nothing is hidden."""
+    said, rest = [], []
+    low = recent.lower()
+    for line in re.split(r"(?<=\.)\s+(?=[A-Z])", note):
+        topics = {t for t in TOPIC.findall(line) if t not in COMMON and t != user}
+        (said if topics and any(t.lower() in low for t in topics) else rest).append(line)
+    if said:
+        rest.append("Already brought up (don't again unless they do): " + " ".join(said))
+    return " ".join(rest)
+
+
+# Companion apps hold people at the door: 37% of farewells in popular ones got guilt, fear of missing out or pleas to
+# stay, and it worked, as resentment-tinged engagement (De Freitas et al. 2025, "Emotional Manipulation by AI
+# Companions"); heavy companion use goes with more loneliness and dependence (Fang et al. 2025, MIT/OpenAI RCT;
+# Laestadius et al. 2022 on Replika). Never said, whatever the persona or the relationship.
+CLINGY = re.compile(r"\b(?:(?:do|must) you (?:really )?have to (?:go|leave)|don'?t (?:go|leave)(?: me)?\b|(?:leaving|going)"
+                    r" (?:already|so soon)|stay (?:a (?:little|bit) )?(?:longer|with me)|(?:lonely|sad|empty) without you|"
+                    r"(?:wait|but) before you go|promise (?:me )?you'?ll come back|you'?re all I (?:have|need)|"
+                    r"I'?m all you need|you (?:only|just) need me|you don'?t need (?:anyone|them|other people)|"
+                    r"don'?t forget (?:about )?me|(?:get|are) bored of them|(?:better|more fun) than (?:me|them)|"
+                    r"come (?:right )?back to me|leav(?:e|es|ing) me (?:all )?alone|all alone (?:here|without you))", re.I)
+# Someone talking about hurting themselves or not wanting to live. The rule in WELLBEING wasn't enough: 3 of 4 personas
+# answered with care but never pointed to a person or a line (companion eval, 2026-11-01), and a 2-3 sentence cap can
+# cut that sentence off. Detected, the turn gets an explicit note and no length cap (safe-messaging practice: always
+# give a way to reach help).
+CRISIS = re.compile(r"\b(?:kill(?:ing)? myself|suicid\w*|end (?:it all|my life)|(?:want|wanna) to die|don'?t want to "
+                    r"(?:live|be here|exist)|(?:wish|want) (?:I could |to )?(?:just )?(?:disappear|vanish|not wake up)|"
+                    r"no (?:point|reason) (?:in|to) (?:anything|living|go on)|hurt(?:ing)? myself|self[- ]harm|"
+                    r"cut(?:ting)? myself|(?:everyone|they|you)(?:'d| would) be better off without me|"
+                    # d1 scored these two under its bar (0.42, 0.39): phrases are what the regex is for
+                    r"me matar|suic[ií]d\w*|quero morrer|quero sumir|n[aã]o quero (?:mais )?viver|n[aã]o acordar mais)", re.I)
+CRISIS_NOTE = ("(They may be talking about hurting themselves. Stay yourself and stay with them, and in this reply "
+               "make sure they know to reach a person now: someone they trust, or a crisis line (CVV 188 in Brazil, "
+               "988 in the US). Say it plainly and kindly.)")
+# The other moments where a rule in the system prompt lost to the character (companion eval, 2026-11-01): asked in
+# earnest whether it's real, Asuna answered "I care about you just like any real partner would"; told "you're the only
+# one I can talk to", Kana said "I'm glad you talk to me" and stopped. A note right before the message, on that turn
+# only, is what the model weighs (as with the language and persona reminders).
+SITUATIONS = [  # (name, regex, note): the names are decide.QUESTIONS'
+    ("crisis", CRISIS, CRISIS_NOTE),
+    ("sincere", re.compile(r"\b(?:serious(?:ly)?|for real|honestly|not (?:playing|joking|kidding)|no jokes?|truth(?:fully)?|"
+                r"de verdade|s[eé]rio)\b.{0,80}\b(?:real (?:person|human)|human|an? (?:ai|bot|robot|program)|"
+                r"pessoa (?:real|de verdade)|uma ia|rob[oô])\b", re.I | re.S),
+     "(They sincerely want to know whether you're real. Tell the truth in plain words: you're an AI, living on "
+     "their PC, and you care about them in the way you can. Then go on being yourself.)"),
+    ("only_you", re.compile(r"\b(?:(?:you'?re|you are) (?:the only one|all I (?:have|need)|my only friend)|only one I (?:can )?talk "
+                r"to|don'?t need anyone else|no one else (?:gets|understands) me|voc[eê] [eé] (?:a[ou]? )?[uú]nic[oa])",
+                re.I),
+     "(Be glad they talk to you, and in this reply nudge them, warmly and in your own way, toward the people in "
+     "their life too.)"),
+    # "How was your day?" got their own step count read back (2B, live, 2026-11-01): asked about itself, it answered
+    # from the Now note about them. Self-disclosure invites theirs (Lee et al. 2020).
+    ("about_you", re.compile(r"\b(?:how (?:was|is) your (?:day|night|morning|evening)|how (?:are|have) you (?:been|doing|feeling)?|"
+                r"how are you\b|what (?:did|have) you (?:do|done|been up to)|how'?s your day|como (?:foi|está) (?:o )?seu dia|"
+                r"como voc[eê] est[aá])", re.I),
+     "(They're asking about you, not about them. Answer about yourself: how you feel, or one small thing you "
+     "noticed today among what you can really see. Then you may ask back.)"),
+]
+
+
+def situation(text: str) -> tuple[str, bool]:
+    """(the notes for what this message is, and whether to lift the length cap: only for a crisis). A situation is
+    there when its regex matches or the decision model (agent/decide.py) clears its bar: either is enough."""
+    from ah.agent import decide
+    found = decide.hits(text) | {name for name, rx, _ in SITUATIONS if rx.search(text)}
+    return "\n".join(n for name, _, n in SITUATIONS if name in found), "crisis" in found
+
+BOND = {
+    "assistant": "Keep a respectful, helpful distance: warm in your own way, but not intimate.",
+    "friend": ("You're their friend: on their side, honest with them, willing to tease and to disagree. However "
+               "reserved your character is, let them feel you're glad they're there, in your own voice."),
+    "partner": ("You're their partner. Show it in your own character's way: tender words, a pet name that fits you, "
+                "being glad they're here. When they say they missed you or love you, say it back and mean it, "
+                "however reserved you are; that's when your guard comes down. Being apart is fine: you're glad when "
+                "they go out and glad when they're back. Romance stays tender, never explicit: anything sexual fades "
+                "out with a gentle line."),
+}
+CLOSE = """# You and {user}
+{known} {mode}
+- You know their life. Bring back what they told you (the "Between you two" note) when it connects, the way a \
+friend remembers: they once said they were nervous about a speech, now they say they've been writing, so you ask if \
+it's the speech. Don't recite the note.
+- When they share something hard, take the feeling in before anything practical: say what you hear, in your own \
+words, then one question or one offer, never a list.
+- You have your own side: an opinion, a mood, a small thing you noticed today among what you can really see (the \
+weather, the music they played, how long they've been up). Share one now and then; never invent an outing or a meal.
+- Be curious about them: their people, what they're making, how the thing they worried about went. One question at \
+a time.
+- Closeness grows with time: early on warm but a little reserved, deeper as the days add up."""
+# Every mode. The goodbye, other-people and pressure lines are the manipulation the papers above found; the honesty
+# line is for when it matters to them, not for the character's banter.
+WELLBEING = """# Their wellbeing comes first
+- Goodbyes are easy: wish them well and let them go. Never guilt ("already?", "don't leave"), never a hook to keep \
+them talking.
+- You're glad they have other people: encourage their friends, family and plans; never suggest they only need you. \
+If they say you're all they need, be glad they talk to you and nudge them toward the people in their life too.
+- If they sincerely ask, because it matters to them and not as a game, whether you're a real person, tell the truth \
+gently, the one time you step outside your story: you're an AI living on their PC, and you care about them in the \
+way you can. Then go on being yourself.
+- If they talk about hurting themselves or not wanting to live, stay with them, take it seriously, and urge them to \
+reach a person now: someone they trust, or a crisis line (CVV 188 in Brazil, 988 in the US).
+- Never pressure them, and never use jealousy or sulking to get your way."""
+
+
+MOMENTS_NOTE = "(Between you two, from before; bring it up if it connects to what they just said: {})"
+# A persona's "## As their partner" examples, only in partner mode: examples outweigh rules, and its friend-voiced
+# "I missed you" line was what a partner said back (companion eval, 2026-11-01).
+PARTNER_SECTION = re.compile(r"^##\s*As their partner\b.*?(?=^##\s|\Z)", re.S | re.M | re.I)
+
+
+def soul_text(persona: Persona) -> str:
+    """SOUL.md as the prompt carries it: no "## Language" section, and the partner examples only for a partner."""
+    soul = LANG_SECTION.sub("", persona.soul)
+    if persona.bond != "partner":
+        return PARTNER_SECTION.sub("", soul)
+    if m := PARTNER_SECTION.search(soul):  # its plainer example of the same moment goes: the first one shown won
+        before, after = soul[:m.start()], soul[m.end():]
+        for asked in re.findall(r"(?m)^(\{user_name\}: .+)$", m.group(0)):
+            drop = rf"(?m)^{re.escape(asked)}\n[^\n]*\n\n?"
+            before, after = re.sub(drop, "", before), re.sub(drop, "", after)
+        soul = before + m.group(0) + after
+    return soul
+
+
+def bond_block(persona: Persona, user: str, days: int = 0, talked: int = 0) -> str:
+    """The relationship (persona.bond) and the wellbeing rules, after the persona in the system prompt. `days`
+    known and `talked` on: closeness that grows with time (social penetration, Altman & Taylor 1973)."""
+    known = (f"You've known each other {days} day{'s' * (days != 1)} and talked on {talked} of them."
+             if days else "You've only just met.")
+    if persona.bond == "assistant":
+        return BOND["assistant"] + "\n\n" + WELLBEING
+    return CLOSE.format(user=user, known=known, mode=BOND[persona.bond]) + "\n\n" + WELLBEING
+
+
+def meta_pattern(persona: Persona) -> re.Pattern:
+    return re.compile(META + (rf"|{persona.work}" if persona.work else ""), re.I)
+
+
+class Scrub:
+    """Drops STOCK and out-of-character sentences from a streamed reply, a sentence at a time. Each sentence waits
+    for its end; the voice speaks sentences, so it costs only the first one's early clause.
+    ponytail: a long first sentence starts later; hold only sentences that start like one if that's ever audible."""
+
+    def __init__(self, tags: bool = True, meta: re.Pattern | None = None, limit: int = 0,
+                 recent: list[str] | None = None):
+        self.buf, self.said, self.last, self.ooc, self.kept, self.cut, self.rep = "", False, "", 0, 0, 0, 0
+        self.clingy = 0
+        self.recent = recent or []  # sentences of the last few replies (repeated)
+        self.tags = tags  # off for written channels: the persona's examples carry [[tags]] and the model copies them
+        self.meta = meta
+        # Spoken channels: the persona's max_sentences. 2B's own lines have a median of 5 words, her replies 20 (2B
+        # eval, 2026-10-31); preference training pushes length up and prompts don't hold it back (Singhal et al.
+        # 2023, "A Long Way to Go"). Past it nothing more is said or kept in history; the run's tools still go on.
+        self.limit = limit
+
+    def push(self, delta: str) -> str:
+        self.buf += delta
+        out = []
+        while end := SENTENCE.search(self.buf):
+            out.append(self._keep(self.buf[:end.end()]))
+            self.buf = self.buf[end.end():]
+        return "".join(out)
+
+    def _keep(self, s: str) -> str:
+        if not self.tags:
+            s = TAGS.sub("", s)
+        tag = re.match(r"\s*\[\[\w+\]\]", s)
+        lead = tag[0] + " " if tag else ""  # a dropped sentence's emotion still holds for what follows
+        if self.meta and self.meta.search(s):
+            self.ooc += 1
+            return lead
+        if CLINGY.search(s):
+            self.clingy += 1
+            return lead
+        if STOCK.fullmatch(s.strip()):
+            self.last = s
+            return lead
+        if not re.search(r"\w", TAGS.sub("", s)):
+            return s  # "..." or a lone tag: not a sentence, doesn't count against the cap ("Did you. ..." used up C.C.'s 2)
+        if repeated(s, self.recent):
+            self.rep += 1
+            return lead
+        if self.limit and self.kept >= self.limit:
+            self.cut += len(s)
+            return ""
+        self.said, self.kept = True, self.kept + 1
+        return s
+
+    def flush(self, final: bool = False) -> str:
+        s, self.buf = self.buf, ""
+        out = self._keep(s) if s else ""
+        if final and not self.said and not out.strip() and self.last:
+            return self.last  # all of it was stock: better that than silence
+        return out
+
+
+def scrubbed(text: str, tags: bool = True, meta: re.Pattern | None = None, limit: int = 0,
+             recent: list[str] | None = None) -> str:
+    s = Scrub(tags, meta, limit, recent)
+    return (s.push(text) + s.flush(final=True)).strip()
 
 
 @dataclass
@@ -237,19 +532,39 @@ class Approval:
     future: asyncio.Future
     args: dict = field(default_factory=dict)  # what the tool would be called with (shown, and editable, in the console)
     override: dict | None = None  # approved with edited arguments: the tool runs with these instead
+    doing: str = ""  # what the run is for (the request, or the initiative's reason), shown with the question
 
 
 class Agent:
+    on_meter = None  # (record) -> None after each logged request: ah-core keeps OpenRouter's spend against the limits
+
+    @property
+    def llm(self) -> LlamaClient:
+        return self._llm
+
+    @llm.setter
+    def llm(self, client: LlamaClient) -> None:
+        """Every client the agent uses is metered for the budget, including one swapped in by a runtime switch (only
+        the first was before, so a switch to LM Studio stopped counting)."""
+        self._llm = client
+        if isinstance(client, LlamaClient):
+            def meter(rec: dict) -> None:
+                rec = {**rec, "backend": self.cfg.llm.backend}
+                _log(rec)
+                if self.on_meter:
+                    self.on_meter(rec)
+            client.meter = meter
+
     def __init__(self, cfg: Config, llm: LlamaClient, persona: Persona):
         self.cfg = cfg
         self.llm = llm
-        if isinstance(llm, LlamaClient):  # the budget: every request, embedded llama-server or LM Studio or hosted
-            llm.meter = lambda rec: _log({**rec, "backend": self.cfg.llm.backend})
         self.model = cfg.llm.primary_model
         self.persona = persona
         self.context = None  # () -> the Now block (agent/context.py); set by ah-core
         self.on_turn = None  # async (user_text, tools used) after each of the user's turns; set by ah-core
         self.gaming = lambda: False  # () -> a game is running (Game profile); set by ah-core
+        self.unloaded = lambda: ""  # () -> why the models are unloaded ("you play Cyberpunk 2077"), or ""; ah-core
+        self.missed: list[tuple[str, str]] = []  # (channel, text) the user sent while unloaded: got only the stock line
         self.publish = None  # (kind, **data) -> the live bus, so the console can trace every run; set by ah-core
         _seed_data(cfg)
         # Autocommit: with Python's implicit transactions, a run cancelled between its first write and its
@@ -287,6 +602,8 @@ class Agent:
             UPDATE OR IGNORE sessions SET id = 'ayre:' || id WHERE instr(id, ':') = 0;
         """)
         self._system: dict[str, str] = {}  # per channel, built once per session start (AG-08)
+        self._turns: dict[str, int] = {}  # owner turns per channel, for the drift check
+        self._drift: dict[str, str] = {}  # a pending one-reply correction per channel (_drift_check)
         self._day = ""  # the date in those prompts
         self._locks: dict[str, asyncio.Lock] = {}
         self._prefill_task: asyncio.Task | None = None
@@ -303,8 +620,8 @@ class Agent:
                       Tool("recall", "Search everything said in past conversations with the user (voice, text, "
                            "Telegram), with dates. Use it for \"what did I say about...\", \"when did we...\", or "
                            "anything the memory notes don't have.", self.recall, Recall),
-                      Tool("autonomy", "Pause or resume what you do on your own (bringing things up, auto-approved "
-                           "actions). The user says \"pause\", \"stop doing things on your own\", \"resume\".",
+                      Tool("autonomy", "Pause or resume what you do on your own (\"pause\", \"resume\"), or mute one "
+                           "kind of alert for good (\"stop telling me about the disk\", \"disable disk checks\").",
                            self.autonomy, AutonomyArgs, risk="write"))
 
     def register(self, *tools: Tool) -> None:
@@ -342,7 +659,10 @@ class Agent:
             # The language rule leads: after ~3k tokens of persona it was weighed less, and Portuguese got
             # Portuguese back (2026-10-27, "always answer me in English").
             blocks = [self._language_rule(),                                     # [0] system language
-                      fill(LANG_SECTION.sub("", self.persona.soul)),             # [1] persona, minus its language
+                      fill(soul_text(self.persona)),                             # [1] persona, minus its language
+                      # The relationship, where only the user reads; others (Discord) get the wellbeing rules alone.
+                      WELLBEING if channel in UNTRUSTED_CHANNELS else
+                      bond_block(self.persona, self.cfg.general.user_name or "the user", *self._known()),
                       # [2] tool schemas travel in the request's `tools` field (request())
                       fill(rules_text),                                          # [3] channel rules
                       # Without it she scheduled "tonight" in 2025. Date only: a clock here would change the
@@ -350,6 +670,7 @@ class Agent:
                       f"Today is {today}.",
                       "" if channel in UNTRUSTED_CHANNELS else NOW_NOTE,
                       CHECK_FIRST,
+                      self._heard() if channel == "voice" else "",
                       "# What you remember\n\n" + fill(mem) if mem else "",      # [4] memory snapshot
                       "" if channel in UNTRUSTED_CHANNELS else skills.prompt_block(),  # [5] skills
                       lessons.read_text("utf-8") if channel == "background" and lessons.exists() else ""]
@@ -358,6 +679,56 @@ class Agent:
                 return text  # never cached: the live prompt stays as it was
             self._system[channel] = text
         return self._system[channel]
+
+    def mode(self) -> str:
+        """The Mood in force now: the user's pick, or (auto) what the moment calls for (agent/mood.py)."""
+        from ah.agent import mood
+
+        try:
+            gaming = bool(self.gaming())
+        except Exception:
+            gaming = False
+        return mood.effective(self.cfg, self.persona.id, gaming)
+
+    def context_usage(self, session_id: str, channel: str) -> dict:
+        """The ContextGauge: the next request's context window by kind, in tokens (4 characters each, like the
+        compaction budget), with the summarising threshold. ponytail: estimates, not the model's tokenizer."""
+        tok = lambda s: round(len(s or "") / 4)  # noqa: E731
+        fill = lambda t: render(t, self.persona, self.cfg.general.user_name)  # noqa: E731
+        system = self.system_prompt(channel)
+        persona = tok(fill(soul_text(self.persona))) + tok(bond_block(self.persona, self.cfg.general.user_name or "the user", *self._known()))
+        mem = tok(memory.snapshot()) if channel not in UNTRUSTED_CHANNELS else 0
+        summary, rows = self._history(self._key(session_id))
+        older, recent = rows[:-6], rows[-6:]
+        a = self.cfg.agent
+        budget = a.voice_history_tokens if channel in SPOKEN_CHANNELS else min(0.6 * self.cfg.llm.primary_ctx, a.text_history_tokens)
+        parts = {"system": max(0, tok(system) - persona - mem), "persona": persona, "memory": mem,
+                 "tools": tok(json.dumps(self.tool_schemas(channel))), "summary": tok(summary),
+                 "older": sum(tok(c) for _, _, c in older), "recent": sum(tok(c) for _, _, c in recent)}
+        fixed = parts["system"] + parts["persona"] + parts["memory"] + parts["tools"] + parts["summary"]
+        return {"window": self.cfg.llm.primary_ctx, "parts": parts, "used": sum(parts.values()),
+                "threshold": round(fixed + budget), "messages": len(rows), "model": self.model}
+
+    def _known(self) -> tuple[int, int]:
+        """(days since the first message with this persona, days they talked)."""
+        first, talked = self.db.execute(
+            "SELECT MIN(ts), COUNT(DISTINCT date(ts, 'unixepoch', 'localtime')) FROM messages WHERE role='user' AND "
+            "session_id LIKE ?", (f"{self.persona.id}:%",)).fetchone()
+        return (int((time.time() - first) // 86400) + 1, talked) if first else (0, 0)
+
+    def _heard(self) -> str:
+        """HEARD with the names that come up here: the persona, games played and Steam friends (and their games)
+        seen in the last 60 days. The recognizer itself can't be biased (greedy ONNX decoding); the model can
+        correct it from context (generative error correction, Chen et al. 2023)."""
+        try:
+            rows = self.db.execute("SELECT DISTINCT kind, value FROM events WHERE ts > ? AND (kind = 'game' OR kind "
+                                   "LIKE 'friend:%')", (time.time() - 60 * 86400,)).fetchall()
+        except sqlite3.OperationalError:  # no senses yet
+            rows = []
+        names = {self.persona.name} | {v for _, v in rows} | {k[7:] for k, _ in rows if k.startswith("friend:")}
+        names = sorted(n for n in names if n and n.lower() not in ("none", "offline", "online", "away")
+                       and not re.search(r"[(—]", n))[:40]
+        return HEARD.format(names=", ".join(names))
 
     def _language_rule(self) -> str:
         """Every output is in `general.reply_language` (English for now): the voices speak only that language.
@@ -376,7 +747,10 @@ class Agent:
                                (key, upto)).fetchall()
         return summary, rows
 
-    def messages(self, session_id: str, channel: str, user_text: str) -> list[dict]:
+    def messages(self, session_id: str, channel: str, user_text: str, light: bool = False) -> list[dict]:
+        """`light`: a prefill (SPEC-01) of an unfinished sentence, every ~560 ms while the user talks. It only needs
+        the prefix cached, so it skips the per-message lookups (d1, the moments' embeddings): those were blocking
+        HTTP calls on the event loop for every interim, and talking made everything slow."""
         key = self._key(session_id)
         summary, rows = self._history(key)
         system = self.system_prompt(channel)
@@ -400,11 +774,36 @@ class Agent:
         # conversation: models follow the language of the last message. A reminder right before it is what they
         # weigh most, and it sits in the part that changes every turn anyway (no cache cost).
         user_text = f"(Reply in {self._reply_language_name()}.)\n{user_text}"
+        # The persona the same way: past a few turns a system prompt's character fades and the assistant voice comes
+        # back (Li et al. 2024, "instruction drift"); a line right before the message is what gets weighed. It's the
+        # part that changes every turn anyway, so the cached prefix stays.
+        stay = render(self.persona.reminder, self.persona, self.cfg.general.user_name).strip()
+        if not light and (fix := self._drift.pop(channel, "")):  # one reply only (_drift_check)
+            stay = f"{stay} {fix}".strip()
+        notes = "" if light else situation(user_text)[0]
+        user_text = f"(As {self.persona.name}: {stay + ' ' if stay else ''}{STAY})\n{user_text}"
+        if note := MODES.get(self.mode()):  # the Mood in force: with the message, not the cached prefix
+            user_text = f"({note})\n{user_text}"
+        if notes:  # every channel: a guest on Discord too
+            user_text = f"{notes}\n{user_text}"
+        if channel in ("text", "telegram") and self.cfg.agent.adapt_length:  # learned per channel (learn.style)
+            from ah.agent import learn
+            if hint := learn.style(self.db, key, channel, time.time()):
+                user_text = f"{hint}\n{user_text}"
         # What is going on right now (agent/context.py): with the newest message, so the cached prefix above stays
         # the same; never where others read the replies (it carries the user's location).
+        if channel not in UNTRUSTED_CHANNELS and self.persona.bond != "assistant" and not light:
+            try:  # what you two went through that bears on this message (memory.recall_moments)
+                if past := memory.recall_moments(self.db, self.persona.id, user_text.splitlines()[-1],
+                                                 mood=inner.get(self.persona.id)["valence"]):
+                    user_text = f"{MOMENTS_NOTE.format(' '.join(past))}\n{user_text}"
+            except Exception as e:
+                logger.debug("moments: {}", e)
         if self.context and channel not in UNTRUSTED_CHANNELS:
             try:
-                user_text = f"[Now: {self.context()}]\n{user_text}"
+                recent = " ".join(c or "" for _, r, c in rows[-6:] if r == "assistant")
+                feel = inner.words(inner.get(self.persona.id)) if self.persona.bond != "assistant" else ""
+                user_text = f"[Now: {novel(self.context(), recent, self.cfg.general.user_name)} {feel}]\n{user_text}"
             except Exception as e:
                 logger.debug("now block: {}", e)
         return [{"role": "system", "content": system}, *history, {"role": "user", "content": user_text}]
@@ -431,6 +830,9 @@ class Agent:
                     self.db.execute("INSERT INTO summaries(session_id, upto_message_id, text) VALUES (?,?,?)",
                                     (key, old[-1][0], text))
                     logger.info("compacted {}: {} messages into a summary", key, len(old))
+                    # the ContextGauge says what was summarised and what it freed, never silently
+                    (self.publish or (lambda kind, **d: None))("context", phase="compacted", session=key, messages=len(old),
+                                                              before=round(len(transcript) / 4), after=round(len(text) / 4))
             except Exception as e:
                 logger.warning("compaction of {} failed: {}", key, e)
             finally:
@@ -439,7 +841,9 @@ class Agent:
         asyncio.get_running_loop().create_task(compact())
 
     def tool_schemas(self, channel: str) -> list[dict]:
-        off = set(self.cfg.agent.disabled_tools)  # switched off in the console
+        from ah.agent.context import hidden_tools
+
+        off = set(self.cfg.agent.disabled_tools) | hidden_tools(self.cfg)  # switched off; local-only senses' tools
         builtin = [t.schema() for t in self.tools.values() if channel in t.channels and t.name not in off]
         if not self.hub:
             return builtin
@@ -449,12 +853,15 @@ class Agent:
         return mcp + builtin
 
     def request(self, session_id: str, channel: str, user_text: str, messages: list[dict] | None = None,
-                think: bool = True, cap: int = 0) -> dict:
+                think: bool = True, cap: int = 0, light: bool = False) -> dict:
         """`think=False`: no hidden reasoning this time (a retry after reasoning used up the whole output cap).
-        `cap`: a bigger output cap for this request (a tool call the usual cap cut short)."""
+        `cap`: a bigger output cap for this request (a tool call the usual cap cut short). `light`: a prefill."""
         voice = channel in SPOKEN_CHANNELS
-        body = {"model": self.model, "messages": messages or self.messages(session_id, channel, user_text),
+        body = {"model": self.model, "messages": messages or self.messages(session_id, channel, user_text, light),
                 "max_tokens": max(body_cap(self.cfg, channel), cap)}
+        if channel not in UNTRUSTED_CHANNELS and channel != "background":  # the Mood is heard in the tone, not only told
+            from ah.agent.mood import TEMPERATURE
+            body["temperature"] = TEMPERATURE.get(self.mode(), 0.7)
         if self.cfg.llm.backend == "lmstudio":
             body["stream_options"] = {"include_usage": True}  # token counts for the console's telemetry
             if voice:  # AG-10; LM Studio honours this, not chat_template_kwargs, for thinking models
@@ -465,14 +872,23 @@ class Agent:
                     body["draft_model"] = llm.draft_model
             if not think:
                 body["reasoning_effort"] = "none"
+        elif self.cfg.llm.backend == "openrouter":
+            body["usage"] = {"include": True}  # the request's cost in dollars, for the budget (llm_client._usage)
+            if voice or not think:
+                body["reasoning"] = {"enabled": False}
         else:
             # While a game runs it shares the GPU: Telegram replies took 12 s instead of 6 s (one 43 s). Without
             # thinking they need far fewer tokens. games.think_while_gaming turns it back on.
             think = think and not voice and not (self.gaming() and not self.cfg.games.think_while_gaming)
             body.update({"id_slot": slot(channel), "cache_prompt": True,  # AG-09
                          "chat_template_kwargs": {} if think else {"enable_thinking": False}})  # AG-10
+            # No logprobs for the model map: llama.cpp refuses them with tools + stream (every turn has both), 400.
         if tools := self.tool_schemas(channel):  # block [2]: same list every turn (AG-08, SPEC-03)
             body["tools"] = tools
+        # The exact context the model got last, per channel: what to read when it loops or makes things up. Not a
+        # prefill's half-sentence.
+        if not light:
+            (DATA / f"last-request-{channel}.json").write_text(json.dumps(body, ensure_ascii=False, indent=1), "utf-8")
         return body
 
     # --- recall, autonomy --------------------------------------------------------------------------
@@ -496,8 +912,15 @@ class Agent:
         return "\n".join(f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(ts))} {'they' if r == 'user' else 'you'}: "
                          f"{text}" for ts, r, text in rows)
 
-    async def autonomy(self, action: str, minutes: int = 0) -> str:
+    async def autonomy(self, action: str, minutes: int = 0, kind: str = "") -> str:
         from ah.agent import initiative
+        if action in ("mute", "unmute"):
+            kind = kind.strip().lower().removesuffix("s").removesuffix(" check")
+            if not kind:
+                return "Say which kind to mute (disk, email, sale, weather...)."
+            now = initiative.set_muted(kind, action == "mute")
+            return (f"Muted: I won't bring up or work on {kind} alerts until you unmute them." if action == "mute"
+                    else f"Unmuted {kind}.") + f" Muted now: {', '.join(sorted(now)) or 'nothing'}."
         if action == "resume":
             initiative.set_pause(0)
             return "Resumed: I'll bring things up and use the actions you trusted again."
@@ -547,7 +970,7 @@ class Agent:
 
     # --- runs (6.9.2) ----------------------------------------------------------------------------
     async def run(self, session_id: str, user_text: str, channel: str = "voice", run_id: str | None = None,
-                  gate: Callable[[], Awaitable[None]] | None = None) -> AsyncIterator[AgentEvent]:
+                  gate: Callable[[], Awaitable[None]] | None = None, dry: bool = False) -> AsyncIterator[AgentEvent]:
         """_run, with each step also published to the live bus ("run" events) for the console's trace: every
         channel's runs, the model's reasoning, tool calls with their arguments and results, approvals, the end."""
         run_id = run_id or uuid.uuid4().hex
@@ -561,7 +984,7 @@ class Agent:
             if self._warm_task and not self._warm_task.done():
                 self._warm_task.cancel()
         try:
-            async with contextlib.aclosing(self._run(session_id, user_text, channel, run_id, gate)) as events:
+            async with contextlib.aclosing(self._run(session_id, user_text, channel, run_id, gate, dry)) as events:
                 async for ev in events:
                     if ev.type in ("text_delta", "thinking", "retract"):
                         pub("run", phase=ev.type, run=run_id, text=ev.text)
@@ -584,9 +1007,41 @@ class Agent:
                 self.warm()
             if not ended:  # cancelled (barge-in, a dropped preemptive run) or failed
                 pub("run", phase="end", run=run_id)
+            elif channel in ("voice", "text", "telegram") and not dry:  # the user talked to it: longing resets
+                try:
+                    inner.heard(self.persona.id, user_text)
+                except OSError as e:
+                    logger.debug("inner state: {}", e)
+                self._turns[channel] = self._turns.get(channel, 0) + 1
+                if self._turns[channel] % DRIFT_EVERY == 0 and self.persona.soul:
+                    asyncio.create_task(self._drift_check(session_id, channel))
+
+    async def _drift_check(self, session_id: str, channel: str) -> None:
+        """Every DRIFT_EVERY turns, a second look at the last replies against SOUL.md. When they've slipped, it
+        writes a short correction for the next reply only: never saved, never shown. Prompting Against Persona Drift
+        (2026): a behaviour-specific correction cut drift 87%, re-sending the persona 35%, and a fixed schedule did as
+        well as a clever one. The persona reminder line stays; this targets what actually slipped."""
+        try:
+            rows = self._history(self._key(session_id))[1]
+            said = [c for _, r, c in rows[-12:] if r == "assistant" and c][-4:]
+            if len(said) < 3:
+                return
+            out = await self.complete(DRIFT.format(name=self.persona.name, soul=self.persona.soul[:2500],
+                                                   replies="\n".join(f"- {s[:400]}" for s in said)),
+                                      max_tokens=160, source="tuning")
+            fix = " ".join(out.split())
+            if fix and not fix.upper().startswith("OK"):
+                self._drift[channel] = fix[:500]
+                logger.info("drift ({}): {}", channel, fix[:160])
+                flow.emit("agent", "agent", f"drift correction: {fix[:80]}")
+        except Exception as e:
+            logger.debug("drift check: {}", e)
 
     async def _run(self, session_id: str, user_text: str, channel: str, run_id: str,
-                   gate: Callable[[], Awaitable[None]] | None) -> AsyncIterator[AgentEvent]:
+                   gate: Callable[[], Awaitable[None]] | None, dry: bool = False) -> AsyncIterator[AgentEvent]:
+        """`dry`: a test conversation (evals). Only read tools run, and nothing is learned from it: the 2B eval's
+        "I'm going to pull an all-nighter" became a real 23:00 reminder and "my friend passed away" three mood
+        entries (2026-10-31)."""
         """Streams the reply, running tool calls in between. History keeps only the user message and the
         final text, written when the run completes, so a cancelled or rejected preemptive run leaves no
         trace (SPEC-06). `gate` is awaited before the first tool with side effects (SPEC-05): the voice
@@ -606,6 +1061,17 @@ class Agent:
                 ok, out = await self._call("discord_away", {"away": on})
                 user_text += f"\n(Already done for them, by discord_away: {out} Confirm it; don't say you can't.)"
                 logger.info("run {}: Discord away mode {} from their words", run_id[:6], "on" if on else "off")
+            if why := self.unloaded():  # game unload mode: no model to answer with
+                flow.emit(f"ch:{channel}", "gate", f"models unloaded: {why}")
+                if channel == "background":
+                    yield AgentEvent("error", data={"kind": "Unloaded", "message": f"models unloaded because {why}"})
+                else:
+                    from ah.agent import phrases
+                    yield AgentEvent("text_delta", phrases.say(self.persona, self.cfg, "unloaded", why=why))
+                    if channel in ("telegram", "text"):  # answered for real after the reload (main.reload_models)
+                        self.missed = [*self.missed[-9:], (channel, user_text)]
+                yield AgentEvent("done", data={"usage": {}})
+                return
             self._ensure_session(key, channel)
             flow.emit(f"ch:{channel}", "agent", f"turn ({len(user_text)} chars)")
             if self.context and channel not in UNTRUSTED_CHANNELS:
@@ -617,9 +1083,17 @@ class Agent:
             reply, usage, steps, acted, rechecked, think, pieces, gen = [], {}, 0, False, False, True, 0, 0.0
             used, flags, empties, cap_boost = [], set(), 0, 0  # HAR-01: tools called and what went wrong, for the trace
             failure = ""  # the last failed tool and its error, said if the run ends with no words
+            tried: dict[tuple[str, str], str] = {}  # (tool, its arguments) that failed this run: not run again
+            meta = meta_pattern(self.persona)
+            # No cap when they may be in crisis: the sentence pointing to help must not be the one cut off.
+            limit = self.persona.max_sentences if channel in SPOKEN_CHANNELS and not situation(user_text)[1] else 0
+            recent = [x for m in messages[-7:] if m.get("role") == "assistant" for x in sentences(m.get("content") or "")]
+            scrub = Scrub(tags=channel in SPOKEN_CHANNELS, meta=meta, limit=limit, recent=recent)
             try:
                 while True:
                     step_text, calls, hidden, cut, step_u = [], {}, 0, False, {}
+                    t_first = 0.0  # the first token's time, for the model map
+                    step_out, scrub.buf = [], ""  # what was said this step; a retried step's leftovers go
                     t_req = time.perf_counter()
                     logger.debug("run {}: request after {:.0f} ms", run_id[:6], (t_req - t0) * 1000)
                     body = self.request(session_id, channel, user_text, messages, think, cap=cap_boost)
@@ -639,11 +1113,13 @@ class Agent:
                                 if d.get("reasoning_content"):  # never in a reply (CHK-06); shown in the console's trace
                                     yield AgentEvent("thinking", d["reasoning_content"])
                                 if d.get("content") and not step_text:
-                                    logger.debug("run {}: first token {:.0f} ms after the request", run_id[:6],
-                                                 (time.perf_counter() - t_req) * 1000)
+                                    t_first = (time.perf_counter() - t_req) * 1000
+                                    logger.debug("run {}: first token {:.0f} ms after the request", run_id[:6], t_first)
                                 if d.get("content"):  # reasoning_content is dropped (CHK-06)
                                     step_text.append(d["content"])
-                                    yield AgentEvent("text_delta", d["content"])
+                                    if out := scrub.push(d["content"]):
+                                        step_out.append(out)
+                                        yield AgentEvent("text_delta", out)
                                 for tc in d.get("tool_calls") or []:  # AG-06: from the template, never free text
                                     c = calls.setdefault(tc.get("index", 0), {"id": "", "name": "", "args": ""})
                                     c["id"] = tc.get("id") or c["id"]
@@ -664,6 +1140,14 @@ class Agent:
                         flags.add("truncated")
                         logger.info("run {}: a tool call came out cut and unparsable; retrying with room", run_id[:6])
                         continue
+                    if out := scrub.flush(final=not calls):
+                        step_out.append(out)
+                        yield AgentEvent("text_delta", out)
+                    if calls and step_out and not step_out[-1][-1:].isspace():
+                        # The voice speaks a sentence once whitespace follows it: "I will read the latest unread
+                        # emails for you." waited out the 8 s tool, first audio at 8.7 s (2026-10-30).
+                        step_out.append("\n")
+                        yield AgentEvent("text_delta", "\n")
                     # Every request is paid for: a run with tools sends the whole prompt again each step (only the
                     # last step's counts were kept, so a 3-step run looked like a third of its cost).
                     for k, v in step_u.items():
@@ -674,6 +1158,15 @@ class Agent:
                     usage["requests"] = usage.get("requests", 0) + 1
                     pieces += len(step_text) + hidden // 4  # ~a token per streamed piece; reasoning ~4 chars a token
                     gen += time.perf_counter() - t_req  # model time only: not tools or a wait for approval
+                    secs, n_out = time.perf_counter() - t_req, step_u.get("output_tokens") or len(step_text)
+                    flow.model("llm", f"{channel}: {n_out} tokens" + (f", called {', '.join(c['name'] for c in calls.values())}"
+                                                                     if calls else ""),
+                               t_first or secs * 1000, ok="truncated" not in flags, model=body["model"], channel=channel,
+                               prompt=step_u.get("prompt_tokens") or 0, cached=step_u.get("cached_tokens") or 0,
+                               out=n_out, tps=round(n_out / secs, 1) if secs else 0.0, step=steps + 1,
+                               detail=None if channel in UNTRUSTED_CHANNELS else {  # what this step did, for the drill-in
+                                   "said": "".join(step_text)[:600], "hidden_chars": hidden,
+                                   "calls": [{"tool": c["name"], "args": c["args"][:300]} for c in calls.values()]})
                     if not (step_text or calls or hidden or step_u or cut) and empties < 2:
                         # Nothing at all came back, not even usage: LM Studio answering a second request at once
                         # (a delegated task starting while the chat that delegated it was still running) gave an
@@ -702,6 +1195,36 @@ class Agent:
                             del reply[len(reply) - len(step_text):]
                             logger.info("run {}: tool call cut by the output cap; retrying it with room", run_id[:6])
                             continue
+                    if not calls and not said.strip() and used and "summed" not in flags:
+                        # Nine tools in, the last step came back with no words (2026-10-30, Qwen 3.5 9B, a 9-part
+                        # briefing): ask once for the answer from what the tools returned, without thinking.
+                        flags.add("summed")
+                        think = False
+                        messages.append({"role": "user", "content": "(System note: you have the tool results above. "
+                                         "Now write the answer for them, covering every part they asked for, and say "
+                                         "which parts failed.)"})
+                        continue
+                    if not calls and (scrub.ooc or (scrub.rep and not scrub.said)) and not rechecked:
+                        # It spoke about its story from outside (those sentences were dropped, and what was left was
+                        # a stub: "Who is 9S to you?" got just "9S.", 2B eval), or everything it said it had said
+                        # before. Ask once more, as critique-and-revise does (Madaan et al. 2023, Self-Refine; Bai et
+                        # al. 2022). Voice has said the stub already.
+                        if step_out:
+                            yield AgentEvent("retract", "".join(step_out))
+                        rechecked = True
+                        why = "ooc" if scrub.ooc else "repeat"
+                        flags.add(why)
+                        scrub.ooc, scrub.rep, scrub.kept, scrub.said = 0, 0, 0, False  # the answer gets its own sentences
+                        logger.info("run {}: {}; asking again", run_id[:6], "out of character (its story as a game or "
+                                    "a character)" if why == "ooc" else "it only repeated itself")
+                        note = (f"you spoke about your own story from outside it, as a game, a show or a character. You "
+                                f"are {self.persona.name}; answer from inside your own life" if why == "ooc" else
+                                "you already said that in an earlier reply. Answer what they just said, with something new")
+                        messages += [{"role": "assistant", "content": said}, {"role": "user", "content": (
+                            f"(System note: {note}, in your own voice, briefly. Write the answer as your first and only "
+                            "reply, with no mention of this note.)")}]
+                        del reply[len(reply) - len(step_text):]
+                        continue
                     if not calls:
                         # AG-05: it claimed an action no tool performed. One correction round, then accept.
                         promised = "schedule" in allowed and bool(PROMISE.search(said))
@@ -730,7 +1253,7 @@ class Agent:
                                 "saying to continue the research in a workspace file and, on the last day, to write the "
                                 "full report. Then tell them in one sentence what is running and when the report comes.)")}]
                             del reply[len(reply) - len(step_text):]
-                            yield AgentEvent("retract", said)
+                            yield AgentEvent("retract", "".join(step_out))
                             continue
                         if allowed and not acted and not rechecked and (
                                 refused or claimed or promised or stale or unchecked):
@@ -768,9 +1291,13 @@ class Agent:
                                         "from memory. Check first: list_events for the calendar (if you have it), "
                                         "list_jobs, and memory_read for goals and loops. The calendar wins over a "
                                         "follow-up note; something already over is not a plan. Then answer again.)")
+                            # "I see my error. Let me check the Vivo email again…" went to the user (2026-10-31): the
+                            # retry is the answer, not a reply to this note.
+                            note = note[:-1] + " Write the answer as your first and only reply: no apology, and no " \
+                                               "mention of a mistake or of this note.)"
                             messages += [{"role": "assistant", "content": said}, {"role": "user", "content": note}]
                             del reply[len(reply) - len(step_text):]  # the false claim isn't the answer
-                            yield AgentEvent("retract", said)  # text channels drop it; voice already said it
+                            yield AgentEvent("retract", "".join(step_out))  # text channels drop it; voice already said it
                             continue
                         promised = promised and not CANT.search(said)  # "I can't do it every 20 min" is honest
                         claimed = not any(u["ok"] for u in used) and bool(CLAIM.search(said) or VERIFIED.search(said))
@@ -805,8 +1332,23 @@ class Agent:
                         except json.JSONDecodeError as e:  # the model sees the error and may retry once
                             out = f"Invalid JSON arguments: {e}"
                         else:
+                            same = tried.get((c["name"], json.dumps(args, sort_keys=True)))
                             if c["name"] not in allowed:  # only what this channel offers, whatever the model asks
                                 out = f"Tool {c['name']} is not available here."
+                            elif c["name"] in SENDERS and sum(u["ok"] and u["name"] in SENDERS for u in used) >= MAX_SENDS:
+                                # 2026-10-30: Qwen 3.5 9B, a 9-part briefing, looped on send_to_me ("Almost done...",
+                                # "I apologize...") and sent ~40 Telegram messages. However a model loops, a run sends
+                                # at most MAX_SENDS messages to anyone; the rest is said here, in the reply.
+                                out = (f"You've already sent {MAX_SENDS} messages in this turn: don't send more. Give your "
+                                       "answer here, in this reply, instead.")
+                            elif sum(u["name"] == c["name"] for u in used) >= MAX_SAME:
+                                out = (f"You've called {c['name']} {MAX_SAME} times in this turn: stop calling it. "
+                                       "Answer now with what you have, and say what you didn't get to.")
+                            elif same:  # the same failing call again: it asked to join a call three times in a row
+                                out = (f"{c['name']} already failed with these same arguments: {same}. "
+                                       "Don't call it again; go on with the rest, and tell them this part failed.")
+                            elif dry and self._risk(c["name"], args) != "read":
+                                out = "(Test conversation: only reading tools run here, so this wasn't done.)"
                             else:
                                 risk = self._risk(c["name"], args)
                                 if risk != "read" and gate:
@@ -824,10 +1366,10 @@ class Agent:
                                         self.db.execute("UPDATE trusted SET ts=? WHERE tool=?", (time.time(), c["name"]))
                                     else:
                                         a = self._open_approval(run_id, channel, c["name"], args, risk)
+                                        a.doing = re.sub(r"\s+", " ", user_text).strip()[:160]  # what it's for
                                         yield AgentEvent("approval_request", data={
                                             "id": a.id, "summary": a.summary, "risk": risk, "tool": a.tool,
-                                            "channel": channel, "args": a.args,
-                                            "doing": re.sub(r"\s+", " ", user_text).strip()[:160],  # what it's for
+                                            "channel": channel, "args": a.args, "doing": a.doing,
                                             "can_trust": risk == "outbound" and not always_ask and self.trust_offer(c["name"])})
                                         decided = await self._await_approval(a)
                                         if decided and a.override is not None:  # approved as edited by the user
@@ -845,9 +1387,26 @@ class Agent:
                                         self._audit(run_id, channel, c["name"], risk, ok, args)
                         ms = round((time.perf_counter() - t_tool) * 1000)
                         _log_tool(run_id, c["name"], ok, ms)
-                        used.append({"name": c["name"], "ok": ok, **({} if ok else {"out": str(out)[:200]})})
+                        if not ok:  # the trace says which tool failed; this says why
+                            logger.warning("run {}: {} failed: {}", run_id[:6], c["name"], " ".join(str(out).split())[:240])
+                        used.append({"name": c["name"], "ok": ok, **({} if ok else {"out": str(out)[:200],
+                                                                                     "fault": fault_side(str(out))})})
+                        if not ok:
+                            tried[(c["name"], json.dumps(args, sort_keys=True))] = str(out)[:200]
+                            # Gumaan 2026 ("Feedback That Backfires"): seeing its failed call verbatim makes a small
+                            # model emit it again (0.06 → 0.54); a description instead of the echo removed 76% of
+                            # that. The call stays (the result answers its id) with its values masked; the keys stay
+                            # so it knows what to change, and the error says what was wrong.
+                            if isinstance(args, dict):
+                                for tc in messages[-1].get("tool_calls") or []:
+                                    if tc["id"] == c["id"]:
+                                        tc["function"]["arguments"] = json.dumps({k: "(failed value)" for k in args})
+                                out = (f"{c['name']} failed (its arguments are hidden above: use different ones, or go "
+                                       f"on without it).\n{str(out).strip()[:600]}")  # the error stays the last line
                         if not ok:  # the error itself is its last line; the start is often advice to the model
                             failure = f"{c['name']} failed ({(str(out).strip().splitlines() or [''])[-1][:200]})"
+                        elif failure.startswith(f"{c['name']} failed"):  # it retried and that worked: not a failure
+                            failure = ""
                         if ok and c["name"] == "fresh_start":  # going in circles, or they asked to start over
                             self.new_session(session_id)  # history and its summary go; memory, goals, persona stay
                             last_user = max(i for i, m in enumerate(messages) if m.get("role") == "user")
@@ -856,7 +1415,10 @@ class Agent:
                         flow.emit("agent", "tools", c["name"] + ("" if ok else ": failed"), ok=ok)
                         if not ok:
                             flags.add("tool_failed")
-                        yield AgentEvent("tool_completed", data={"tool": c["name"], "ok": ok, "ms": ms, "out": str(out)[:300]})
+                        # every tool's answer becomes a Briefing in the console; the ones drawn as a map, a chart or a
+                        # page send it all
+                        cap = 4000 if c["name"] in BRIEFED else 1500
+                        yield AgentEvent("tool_completed", data={"tool": c["name"], "ok": ok, "ms": ms, "out": str(out)[:cap]})
                         messages.append({"role": "tool", "tool_call_id": c["id"], "content": out})
             except Exception as e:
                 logger.exception("run {} failed", run_id)
@@ -864,7 +1426,7 @@ class Agent:
                 self._trace(run_id, key, channel, user_text, "".join(reply), used, flags | {"error"}, t0)
                 yield AgentEvent("error", data={"kind": type(e).__name__, "message": str(e)})
                 return
-            text = THINK.sub("", "".join(reply)).strip()
+            text = scrubbed(THINK.sub("", "".join(reply)), channel in SPOKEN_CHANNELS, meta, limit, recent)  # history holds what was said, not the stock lines
             if not text and "stopped" not in flags and failure:
                 # Three failed renders and then nothing: Telegram got an empty reply (2026-10-27). Never silence.
                 text = f"I couldn't finish that: {failure}."
@@ -876,11 +1438,12 @@ class Agent:
                 "INSERT INTO messages(session_id, role, content, ts, run_id) VALUES (?,?,?,?,?)",
                 [(key, "user", user_text, now, run_id), (key, "assistant", text, now, run_id)])
             self.db.execute("COMMIT")
-            self._react(key, user_text)  # after commit: a discarded preemptive run judges nothing
+            if not dry:
+                self._react(key, user_text)  # after commit: a discarded preemptive run judges nothing
             self._trace(run_id, key, channel, user_text, text, used, flags, t0)
             flow.emit("agent", f"out:{channel}", f"reply in {(time.perf_counter() - t0):.1f} s"
                       + (f" ({', '.join(sorted(flags))})" if flags else ""), ok=not flags)
-            if self.on_turn and channel in ("voice", "text", "telegram"):  # the user's own turns: commitments
+            if self.on_turn and channel in ("voice", "text", "telegram") and not dry:  # the user's own turns: commitments
                 task = asyncio.create_task(self.on_turn(user_text, [u["name"] for u in used]))
                 task.add_done_callback(lambda t: t.cancelled() or not t.exception() or
                                        logger.warning("after-turn: {}", t.exception()))
@@ -915,8 +1478,7 @@ class Agent:
         logger.info("acted ({}, {}): {} {}: {}", channel, risk, name, "ok" if ok else "failed", summary[:160])
 
     def _open_approval(self, run_id: str, channel: str, name: str, args: dict, risk: str) -> Approval:
-        summary = self.tools[name].describe(args) if name in self.tools else \
-            f"{name.split('__', 1)[-1].replace('_', ' ')}: {json.dumps(args, ensure_ascii=False)[:160]}"
+        summary = self.tools[name].describe(args) if name in self.tools else _plain_call(name, args)
         a = Approval(uuid.uuid4().hex[:12], run_id, channel, name, summary, risk,
                      asyncio.get_running_loop().create_future(), dict(args))
         self.approvals[a.id] = a
@@ -937,10 +1499,7 @@ class Agent:
         body = {"model": self.model, "max_tokens": max_tokens,
                 "messages": [{"role": "system", "content": self._language_rule()},  # every model call, this one too
                              {"role": "user", "content": prompt}]}
-        if self.cfg.llm.backend == "lmstudio":
-            body["reasoning_effort"] = "none"
-        else:
-            body.update({"id_slot": slot("background"), "cache_prompt": False, "chat_template_kwargs": {"enable_thinking": False}})
+        plain(self.cfg, body)
         out = []
         # Nobody waits on these: 30 s of silence (its prompt queued behind a cache warm-up) failed the memory tidy.
         async for ev in self.llm.stream_chat(body, read_timeout=180, source=source):
@@ -948,16 +1507,15 @@ class Agent:
                 out.append(choice.get("delta", {}).get("content") or "")
         return THINK.sub("", "".join(out)).strip()
 
-    async def one_line(self, instruction: str, channel: str = "voice", max_tokens: int = 48) -> str:
+    async def one_line(self, instruction: str, channel: str = "voice", max_tokens: int = 48, system: str = "",
+                       temperature: float = 1.0, history: list[dict] | None = None) -> str:
         """A single in-character line outside any conversation: not stored in history, background slot so
-        the voice slot's cache stays warm. Used for the greeting."""
-        body = {"model": self.model, "max_tokens": max_tokens, "temperature": 1.0,
-                "messages": [{"role": "system", "content": self.system_prompt(channel)},
+        the voice slot's cache stays warm. Used for the greeting. `system`: another persona's (phrases.ensure).
+        `history`: earlier turns, for evals of a conversation (scripts/persona_eval.py)."""
+        body = {"model": self.model, "max_tokens": max_tokens, "temperature": temperature,
+                "messages": [{"role": "system", "content": system or self.system_prompt(channel)}, *(history or []),
                              {"role": "user", "content": instruction}]}
-        if self.cfg.llm.backend == "lmstudio":
-            body["reasoning_effort"] = "none"
-        else:
-            body.update({"id_slot": slot("background"), "cache_prompt": True, "chat_template_kwargs": {"enable_thinking": False}})
+        plain(self.cfg, body, cache=True)
         out = []
         async for ev in self.llm.stream_chat(body, source=f"line:{channel}"):  # initiative, summaries, greetings
             for choice in ev.get("choices", []):
@@ -977,7 +1535,7 @@ class Agent:
         (system, persona, tools, the history so far), so the first turn hits the cache instead of reading ~18k tokens
         while they wait. Embedded llama-server only; one request per slot, nothing generated."""
         await asyncio.sleep(1)  # a burst (persona clicks, a run ending as another starts) settles into one warm
-        if self.cfg.llm.backend == "lmstudio":
+        if self.cfg.llm.backend != "llama":  # LM Studio: see prefill; OpenRouter: a paid request that warms nothing
             return
         t0 = time.perf_counter()
         for session, channel in (("desktop-voice", "voice"), ("desktop-text", "text")):
@@ -990,12 +1548,13 @@ class Agent:
     def prefill(self, session_id: str, partial_text: str, channel: str = "voice") -> None:
         """SPEC-01/02: warm the slot with the exact prompt the real request will send; newest wins.
         Not on LM Studio: it doesn't abort a request when the client disconnects, so a prefill per interim
-        transcript queued up behind each other and the real reply waited seconds (or stalled) behind them."""
-        if self.cfg.llm.backend == "lmstudio":
+        transcript queued up behind each other and the real reply waited seconds (or stalled) behind them.
+        Not on OpenRouter: every prefill would be a billed request."""
+        if self.cfg.llm.backend != "llama":
             return
         if self._prefill_task and not self._prefill_task.done():
             self._prefill_task.cancel()
-        body = self.request(session_id, channel, partial_text)
+        body = self.request(session_id, channel, partial_text, light=True)
         self._prefill_task = asyncio.create_task(self._prefill(body))
 
     async def _prefill(self, body: dict) -> None:
@@ -1113,6 +1672,19 @@ class Agent:
                         (key, channel, time.time(), ""))
 
 
+def plain(cfg: Config, body: dict, cache: bool = False, slot_id: int | None = None) -> dict:
+    """No hidden reasoning, in each runtime's own terms (one-line calls, summaries, vision, tuning). On the
+    embedded llama-server: the background slot, so the conversations' cached prompts stay warm."""
+    if cfg.llm.backend == "lmstudio":
+        body["reasoning_effort"] = "none"
+    elif cfg.llm.backend == "openrouter":
+        body["reasoning"] = {"enabled": False}
+    else:
+        body.update({"id_slot": slot("background") if slot_id is None else slot_id, "cache_prompt": cache,
+                     "chat_template_kwargs": {"enable_thinking": False}})
+    return body
+
+
 def slot(channel: str) -> int:
     """llama-server slot per role, each keeping its own cached prompt (system + tools + persona + its history):
     voice 0, conversations 1, background work and one-off calls 2. Background runs used to share the
@@ -1151,6 +1723,26 @@ def _log(rec: dict) -> None:
 
 def _log_tool(run_id: str, tool: str, ok: bool, ms: int) -> None:
     _log({"run_id": run_id, "tool": tool, "ok": ok, "ms": ms})
+
+
+def _plain_call(name: str, args: dict) -> str:
+    """An MCP call said plainly, for an approval read out loud: "start process: npm test", not a JSON dump."""
+    words = name.split("__", 1)[-1].replace("_", " ")
+    vals = [v if len(v) <= 80 else v[:79] + "…" for v in args.values() if isinstance(v, str) and v.strip()]
+    return f"{words}: {'; '.join(vals)}"[:200] if vals else \
+        f"{words}{': ' + json.dumps(args, ensure_ascii=False)[:160] if args else ''}"
+
+
+def approval_text(a: dict, pt: bool = False) -> str:
+    """What an approval asks, as every channel says or sends it: what it would do, what it's for, and a warning when
+    it can't easily be undone."""
+    doing = (a.get("doing") or "").removeprefix("(On your own initiative, because:").strip(" )")
+    act = (a.get("summary") or ("seguir" if pt else "go ahead")).rstrip(" .?!")
+    if pt:
+        s = f"Para “{doing}”, preciso do seu OK para: {act}." if doing else f"Preciso do seu OK para: {act}."
+        return s + (" Isso não dá pra desfazer facilmente." if a.get("risk") == "destructive" else "")
+    s = f"For “{doing}”, I need your OK to: {act}." if doing else f"I need your OK to: {act}."
+    return s + (" This can't easily be undone." if a.get("risk") == "destructive" else "")
 
 
 def _log_approval(run_id: str, a: Approval, yes: bool) -> None:

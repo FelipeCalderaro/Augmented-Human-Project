@@ -10,7 +10,8 @@ import time
 
 from loguru import logger
 
-from ah.agent import context, memory
+from ah import persona as persona_store
+from ah.agent import context, inner, memory
 from ah.config import DATA
 
 CHANNELS = ("voice", "text", "telegram")  # never untrusted channels or background runs
@@ -22,7 +23,9 @@ remembers. Today is {today}. Return only JSON:
 {{"facts": [{{"file": "user" or "memory", "text": "..."}}],
  "loops": [{{"due": "YYYY-MM-DD", "text": "..."}}],
  "goals": ["..."],
- "mood": "..."}}
+ "moments": [{{"text": "...", "weight": 1, "valence": 0.0}}],
+ "mood": "...",
+ "feeling": {{"valence": 0.0, "arousal": 0.3}}}}
 facts: only new things worth knowing months from now (who {user} is, people, preferences, plans, decisions). \
 Not small talk, not what's already remembered (even in other words), never passwords or secrets. Nothing that's \
 only true today or for a moment: today's schedule, where {user} is right now, what they're doing or about to do \
@@ -33,7 +36,14 @@ already over (a birthday that was yesterday is not a follow-up). Usually zero or
 goals: something {user} is working towards over weeks (a project, a habit, a purchase, a move), only when they \
 said so, written with its next step: "Move the server to Hetzner: next, create the VPS". Not already remembered. \
 Usually none.
+moments: what happened between {name} and {user} that a close friend would remember: something personal they \
+shared, how they were feeling and why, a joke between you, something you did together, a kind word either way. \
+One sentence each, past tense, from {name}'s side ("{user} told me they're nervous about their sister's wedding \
+speech."). \
+weight 3 if they opened up or it clearly mattered to them, 2 if it was warm or personal, 1 otherwise. Not errands \
+or plain facts (those are facts). Usually zero to two. valence: how it felt, -1 (painful) to 1 (joyful).
 mood: one sentence, how {name} feels after this conversation and why, in the first person.
+feeling: the same in numbers: valence -1 (low) to 1 (glad), arousal 0 (calm) to 1 (stirred up).
 
 # Conversation
 {transcript}
@@ -51,8 +61,15 @@ def parse(text: str) -> dict:
     return out if isinstance(out, dict) else {}
 
 
-async def apply(out: dict, mood_ok: bool) -> int:
+async def apply(out: dict, mood_ok: bool, db=None, persona: str = "") -> int:
     n = 0
+    for mo in out.get("moments") or []:
+        if db is not None and persona and isinstance(mo, dict) and str(mo.get("text", "")).strip():
+            try:
+                weight, valence = int(mo.get("weight", 1)), float(mo.get("valence") or 0)
+            except (TypeError, ValueError):
+                weight, valence = 1, 0.0
+            n += memory.add_moment(db, persona, str(mo["text"]), weight, valence=valence)
     for f in out.get("facts") or []:
         if isinstance(f, dict) and f.get("file") in ("user", "memory") and str(f.get("text", "")).strip():
             n += (await memory.memory_add(f["file"], str(f["text"])))[0]
@@ -67,6 +84,12 @@ async def apply(out: dict, mood_ok: bool) -> int:
     mood = " ".join(str(out.get("mood") or "").split())
     if mood_ok and mood and not memory.SECRET.search(mood):
         (DATA / "memory" / "MOOD.md").write_text(mood[:300] + "\n", "utf-8")
+    f = out.get("feeling")
+    if mood_ok and persona and isinstance(f, dict):  # the whole conversation's read outweighs the word list
+        try:
+            inner.feel(persona, float(f.get("valence", 0)), float(f.get("arousal", 0.3)), weight=0.6)
+        except (TypeError, ValueError):
+            pass
     return n
 
 
@@ -88,12 +111,19 @@ async def reflect_once(agent, now: float | None = None) -> None:
         if not any(r == "user" for r, _ in msgs):
             continue  # only her own openers: nothing to learn
         user = agent.cfg.general.user_name or "the user"
-        transcript = "\n".join(f"{user if r == 'user' else agent.persona.name}: {(c or '')[:500]}" for r, c in msgs)
+        # Who that conversation was with, not who is active now: a talk with Kana reflected after switching to 2B
+        # was written as 2B's moments ("Felipe told 2B…") into Kana's memory.
+        pid = key.split(":", 1)[0]
+        try:
+            name = agent.persona.name if pid == agent.persona.id else persona_store.load(pid).name
+        except Exception:  # a persona since deleted
+            name = pid
+        transcript = "\n".join(f"{user if r == 'user' else name}: {(c or '')[:500]}" for r, c in msgs)
         out = parse(await agent.complete(PROMPT.format(
-            name=agent.persona.name, user=user, today=time.strftime("%A %Y-%m-%d"), transcript=transcript,
+            name=name, user=user, today=time.strftime("%A %Y-%m-%d"), transcript=transcript,
             known=(memory.snapshot() or "(nothing yet)") + "\n\n# Already scheduled\n"
-            + ("\n".join(context.running_jobs(agent.db)) or "(nothing)")), max_tokens=400, source="reflect"))
-        n = await apply(out, mood_ok=key.startswith(agent.persona.id + ":"))
+            + ("\n".join(context.running_jobs(agent.db)) or "(nothing)")), max_tokens=600, source="reflect"))
+        n = await apply(out, mood_ok=pid == agent.persona.id, db=db, persona=pid)
         agent._system.clear()  # AG-08: the next session start carries the new snapshot
         logger.info("reflected on {}: {} messages, {} new memories, mood: {}", key, len(msgs), n, out.get("mood", ""))
 
@@ -101,6 +131,8 @@ async def reflect_once(agent, now: float | None = None) -> None:
 async def run(core) -> None:
     while True:
         await asyncio.sleep(300)
+        if getattr(core, "unloaded_for", ""):  # no LLM to reflect with; it waits for the reload
+            continue
         try:
             await reflect_once(core.agent)
         except Exception as e:

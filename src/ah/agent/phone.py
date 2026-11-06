@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import math
 import time
+from typing import Literal
 
 from loguru import logger
 from pydantic import BaseModel, Field
@@ -23,7 +24,8 @@ from ah.config import DATA
 FILE = DATA / "phone.json"
 ACTIVITIES = {"still", "walking", "running", "cycling", "driving", "in_vehicle", "unknown"}
 HEALTH = {"heart_rate", "steps", "steps_yesterday", "active_calories", "active_calories_yesterday", "workout",
-          "sleeping", "slept_h", "woke", "hrv", "hrv_base", "distance", "distance_yesterday"}  # own freshness (health_ts)
+          "sleeping", "slept_h", "woke", "hrv", "hrv_base", "distance", "distance_yesterday",
+          "worn", "watch_battery", "motion", "deep_min", "rem_min"}  # own freshness (health_ts)
 PHONE_EXTRA = {"car", "screen_time_min", "notifications"}  # MacroDroid/Tasker: shown while fresh, never refresh place
 
 
@@ -107,6 +109,11 @@ def _health_connect(raw: dict, s: dict) -> dict:
     return out
 
 
+def moving(mg: int) -> str:
+    """Wrist ENMO bands (Hildebrand et al. 2014, non-dominant wrist: light 45, moderate 100, vigorous 430 mg)."""
+    return "resting" if mg < 45 else "light movement" if mg < 100 else "moderate movement" if mg < 430 else "vigorous movement"
+
+
 def load() -> dict:
     try:
         return json.loads(FILE.read_text("utf-8"))
@@ -128,11 +135,17 @@ def distance_m(a: tuple[float, float], b: tuple[float, float]) -> float:
     return 12_742_000 * math.asin(math.sqrt(h))
 
 
-def place_of(cfg, lat: float, lon: float) -> str:
+def place_of(cfg, lat: float, lon: float, learned: bool = True) -> str:
     for name in ("home", "work"):
         c = coords(getattr(cfg.phone, name))
         if c and distance_m(c, (lat, lon)) <= cfg.phone.radius_m:
             return name
+    if learned:  # spots it found itself (learn.fit_places) or the user named
+        from ah.agent import learn
+
+        near = [(distance_m((s["lat"], s["lon"]), (lat, lon)), s["name"]) for s in learn.spots()]
+        if near and (best := min(near))[0] <= cfg.phone.radius_m:
+            return best[1]
     return "away"
 
 
@@ -146,6 +159,11 @@ def update(cfg, raw: dict, source: str) -> dict:
             lat, lon = float(raw["lat"]), float(raw["lon"])
             if -90 <= lat <= 90 and -180 <= lon <= 180:
                 new.update(lat=round(lat, 5), lon=round(lon, 5), place=place_of(cfg, lat, lon))
+                acc = raw.get("acc")  # OwnTracks: the fix's accuracy radius in metres
+                new["acc"] = round(acc) if isinstance(acc, (int, float)) and 0 < acc < 100_000 else None
+                from ah.agent import learn
+
+                learn.log_location(lat, lon)  # for the places it learns (fit_places)
     except (TypeError, ValueError):
         pass
     if isinstance(raw.get("place"), str) and raw["place"].strip():
@@ -161,12 +179,27 @@ def update(cfg, raw: dict, source: str) -> dict:
     # A watch, through the same connectors (Health Connect / Apple Health automations, Home Assistant):
     if isinstance(raw.get("heart_rate"), (int, float)) and 25 <= raw["heart_rate"] <= 250:
         new["heart_rate"] = int(raw["heart_rate"])
-    if isinstance(raw.get("steps"), (int, float)) and 0 <= raw["steps"] <= 200_000:
-        new["steps"] = int(raw["steps"])
+    for key in ("steps", "steps_yesterday"):  # flat: the companion app's Health Connect totals
+        if isinstance(raw.get(key), (int, float)) and 0 <= raw[key] <= 200_000:
+            new[key] = int(raw[key])
     if isinstance(raw.get("sleeping"), bool):
         new["sleeping"] = raw["sleeping"]
-    if isinstance(raw.get("slept_h"), float) and isinstance(raw.get("woke"), str):
-        new.update(slept_h=raw["slept_h"], woke=raw["woke"][:16])
+    if isinstance(raw.get("worn"), bool):  # the companion app on the watch (off-body sensor)
+        new["worn"] = raw["worn"]
+    if isinstance(raw.get("watch_battery"), (int, float)) and 0 <= raw["watch_battery"] <= 100:
+        new["watch_battery"] = int(raw["watch_battery"])
+    # Arm movement: mean ENMO in milli-g over the send interval (Hildebrand et al. 2014 wrist cut-points in moving()).
+    if isinstance(raw.get("motion"), (int, float)) and 0 <= raw["motion"] <= 8000:
+        new["motion"] = int(raw["motion"])
+    # JSON writes 7.0 as 7: whole hours arrive as ints.
+    if isinstance(raw.get("slept_h"), (int, float)) and 0 < raw["slept_h"] < 24 and isinstance(raw.get("woke"), str):
+        new.update(slept_h=round(float(raw["slept_h"]), 1), woke=raw["woke"][:16])
+        for key in ("deep_min", "rem_min"):  # sleep stages, when the watch recorded them
+            if isinstance(raw.get(key), (int, float)) and 0 <= raw[key] <= 1440:
+                new[key] = int(raw[key])
+    if isinstance(raw.get("hrv"), (int, float)) and "hrv_base" not in raw and 5 <= raw["hrv"] <= 300:
+        base = s.get("hrv_base") or raw["hrv"]  # flat RMSSD: the same slow baseline as _health_connect
+        raw = {**raw, "hrv": round(raw["hrv"]), "hrv_base": round(0.9 * base + 0.1 * raw["hrv"], 1)}
     for key in ("steps", "active_calories", "distance"):  # Health Connect's buckets, today and yesterday (from_apps)
         if isinstance(raw.get(f"{key}_buckets"), dict):
             new.update({k: raw[k] for k in (key, f"{key}_yesterday", f"{key}_buckets")})
@@ -197,9 +230,15 @@ def update(cfg, raw: dict, source: str) -> dict:
     if set(new) <= HEALTH | PHONE_EXTRA | {"steps_buckets", "active_calories_buckets", "distance_buckets"}:  # not location
         s.update(new, health_ts=time.time())
     else:
+        global moved_at
+        if new.get("place") and new["place"] != s.get("place"):  # arrived somewhere / left: watches check now
+            moved_at = time.time()
         s.update(new, ts=time.time(), source=source[:32])
     FILE.write_text(json.dumps(s), "utf-8")
     return s
+
+
+moved_at = 0.0  # when the phone last changed place (home, work, away…): jobs runs every watch at once
 
 
 def state(cfg, now: float | None = None) -> dict:
@@ -268,14 +307,55 @@ def _status(raw: dict) -> dict:
 
 
 class Place(BaseModel):
-    name: str = Field(description="home or work")
+    name: str = Field(description="home, work, or any short name for the place (gym, mum's, office 2)")
+
+
+ADDRESS = ("the street address with its number and city (e.g. 'Al. Lúcio Amaral, 157, Belém'), copied whole from "
+           "the calendar event's location or the user's words; a venue's name alone is often not on the map")
+
+
+SPARE_MIN = 5  # minutes to spare when saying when to leave
+
+
+def leave_by(event: dict, minutes: int, now: float | None = None) -> tuple[str, str] | None:
+    """(starts "HH:MM", leave by "HH:MM") for a calendar event the way takes `minutes` to reach; None for an event
+    without a time or already started."""
+    from datetime import datetime
+
+    s = str(event.get("start") or "")
+    if "T" not in s:  # an all-day event ("2026-11-05" would read as midnight): no time to leave by
+        return None
+    try:
+        start = datetime.fromisoformat(s).astimezone().timestamp()
+    except ValueError:
+        return None
+    if start <= (now or time.time()):
+        return None
+    fmt = lambda t: time.strftime("%H:%M", time.localtime(t))  # noqa: E731
+    return fmt(start), fmt(start - (minutes + SPARE_MIN) * 60)
+
+
+class PlaceArgs(BaseModel):
+    query: str = Field(description=ADDRESS)
+
+
+class RouteArgs(BaseModel):
+    to: str = Field(description=ADDRESS)
+    mode: Literal["drive", "walk", "bike", "transit", "motorbike"] = "drive"
 
 
 def tools(core) -> list[Tool]:
     async def phone_set_place(name: str) -> tuple[bool, str]:
         s = load()
-        if name not in ("home", "work") or "lat" not in s:
-            return False, "Send your location in Telegram first, then say it's home or work."
+        name = " ".join(name.split())[:40].lower()
+        if not name or "lat" not in s:
+            return False, "Send your location in Telegram first, then say what the place is."
+        if name not in ("home", "work"):
+            from ah.agent import learn
+
+            learn.name_spot(name, s["lat"], s["lon"], core.cfg.phone.radius_m)
+            update(core.cfg, {"lat": s["lat"], "lon": s["lon"]}, s.get("source", "telegram"))
+            return True, f"Saved: your last location is {name}."
         p = core.cfg.phone.model_copy(update={name: f"{s['lat']},{s['lon']}"})
         core.cfg = core.cfg.model_copy(update={"phone": p})
         from ah import config
@@ -317,21 +397,80 @@ def tools(core) -> list[Tool]:
         days = [{"day": t, "min_c": d["temperature_2m_min"][i], "max_c": d["temperature_2m_max"][i],
                  "rain_pct": d["precipitation_probability_max"][i], "uv_max": d["uv_index_max"][i]}
                 for i, t in enumerate(d.get("time", []))]
-        return {**weather.analyze(w), "hours": hours, "days": days}
+        cur = w.get("current", {})
+        now = {"temp_c": cur.get("temperature_2m"), "feels_c": cur.get("apparent_temperature"),
+               "sky": weather.CODES.get(cur.get("weather_code"), "?"), "wind_kmh": cur.get("wind_speed_10m")}
+        return {**weather.analyze(w), "now": now, "hours": hours, "days": days}
+
+    def event_at(q: str) -> dict | None:
+        """The upcoming calendar event (next 36 h) a place names: by its title, or a piece of its location."""
+        k = q.casefold()
+        for e in getattr(core, "agenda", None) or []:
+            loc = str(e.get("location") or "")
+            if loc and (k in loc.casefold() or loc.casefold() in k or k in str(e.get("title", "")).casefold()):
+                return e
+        return None
+
+    def address_of(q: str) -> str:
+        """A bare name ("Casa de Praia Arena Clube", "volley") → the full location of the upcoming calendar event it
+        names, so the map gets the street (2026-11-05: the model kept passing the club's name, which OSM doesn't
+        know, even after being told to use the address)."""
+        if any(c.isdigit() for c in q):
+            return q
+        return str((event_at(q) or {}).get("location") or q)
+
+    async def place(query: str) -> tuple[bool, str] | dict:
+        from ah.agent import senses
+
+        query = address_of(query)
+        at = await senses.geocode(query)
+        if not at:
+            return False, f"Couldn't find {query!r} on the map; try the full address."
+        s = load()
+        here = (s["lat"], s["lon"]) if "lat" in s else coords(core.cfg.phone.home)
+        return {"place": query, "address": await senses.address(*at) or query, "lat": at[0], "lon": at[1],
+                "km_from_you": round(distance_m(here, at) / 1000, 1) if here else None, "source": "OpenStreetMap"}
+
+    async def route(to: str, mode: str = "drive") -> tuple[bool, str] | dict:
+        from ah.agent import route as routes
+
+        s = load()
+        here = (s["lat"], s["lon"]) if "lat" in s else coords(core.cfg.phone.home)
+        if not here:
+            return False, "No start point: share a location from the phone, or set home in Settings → Phone."
+        to = address_of(to)
+        try:
+            r = await routes.compute(here, to, mode)
+        except Exception as e:
+            return False, f"No route: {e}"
+        out = {**r, "from": [round(here[0], 5), round(here[1], 5)]}
+        if (e := event_at(to)) and (leave := leave_by(e, r["minutes"])):  # the next step it should offer
+            out.update(event=e.get("title", ""), starts=leave[0], leave_by=leave[1],
+                       next_step="when to leave, and a reminder then (schedule): in your own words and character")
+        return out
 
     return [Tool("phone_health", "The user's health and activity from their phone: sleep last night (slept_h, woke), "
-                 "steps and distance today and yesterday, active calories, heart rate, HRV against their baseline, the "
-                 "last workout, current activity, screen time. Use it for any question about their health, sleep, "
+                 "deep and REM minutes, steps and distance today and yesterday, active calories, heart rate, HRV "
+                 "against their baseline, arm movement (motion, milli-g: under 45 resting, 100+ moderate, 430+ "
+                 "vigorous), whether the watch is worn, the last workout, current activity, screen time. Use it for any question about their health, sleep, "
                  "fitness or how active they've been, and in briefs and wrap-ups.", phone_health),
             Tool("weather_forecast", "The forecast where the user is: now, hour by hour for 12 hours (temperature, "
                  "rain chance, sky, UV) and the next 2 days, plus alerts (rain coming, storms, heat, UV, air quality). "
                  "Use it for weather questions and to plan around it (training outside, leaving, laundry).",
                  weather_forecast),
-            Tool("phone_set_place", "Remember the user's last shared phone location as home or work.",
+            Tool("phone_set_place", "Remember the user's last shared phone location as home, work or a named place "
+                 "(gym, a friend's house); also names the spots it learned (\"spot 2\") once the user says what they are.",
                  phone_set_place, Place, risk="write"),
             Tool("phone_location", "Where the user's phone last reported being (OwnTracks, or a location sent on "
                  "Telegram): the street address, home/work/away, how many minutes ago, and from which app. Use it "
-                 "whenever they ask where they are or where their phone is.", phone_location)]
+                 "whenever they ask where they are or where their phone is.", phone_location),
+            Tool("place", "Show a place on the map: its full address, where it is and how far from the user. Use it "
+                 "when they ask where something is or to see it, passing its street address (not the venue's name); "
+                 "then offer the route there.", place, PlaceArgs),
+            Tool("route", "The way from where the user is to a street address (not a venue's name): minutes with live "
+                 "traffic, the delay traffic adds, distance, arrival time and the turns. mode: drive, walk, bike, "
+                 "transit or motorbike. Use it for how long to get somewhere, when to leave, or directions.",
+                 route, RouteArgs)]
 
 
 async def last_ping(cfg, now: float | None = None) -> dict:
@@ -347,4 +486,4 @@ async def last_ping(cfg, now: float | None = None) -> dict:
         where = ""
     return {"known": True, "place": s.get("place") or place_of(cfg, s["lat"], s["lon"]), "address": where or f"{s['lat']},{s['lon']}",
             "minutes_ago": round(((now or time.time()) - s.get("ts", 0)) / 60), "from": s.get("source", "?"),
-            **{k: s[k] for k in ("battery", "activity") if k in s}}
+            "lat": s["lat"], "lon": s["lon"], **{k: s[k] for k in ("battery", "activity", "acc") if s.get(k) is not None}}

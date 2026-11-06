@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import time
 import uuid
 from collections.abc import Callable
 
@@ -17,6 +18,7 @@ from livekit import rtc
 from livekit.agents import DEFAULT_API_CONNECT_OPTIONS, APIConnectOptions, stt, utils, vad
 from livekit.agents.types import NOT_GIVEN, NotGivenOr
 
+from ah import flow
 from ah.speech.asr import SAMPLE_RATE, NemotronASR, Segment
 
 PREROLL_S = 0.6  # 300 ms of speech before VAD fires (ASR-02) + Silero's own activation delay
@@ -72,6 +74,7 @@ class NemotronStream(stt.RecognizeStream):
             async for ev in vad_stream:
                 if ev.type == vad.VADEventType.START_OF_SPEECH and not speaking:
                     speaking = True
+                    flow.model("vad", "speech started", speaking=True)
                     work.put_nowait(("start",))
                     if ring:
                         work.put_nowait(("audio", np.concatenate(ring)))
@@ -79,6 +82,7 @@ class NemotronStream(stt.RecognizeStream):
                         ring_len = 0
                 elif ev.type == vad.VADEventType.END_OF_SPEECH and speaking:
                     speaking = False
+                    flow.model("vad", "speech ended", speaking=False)
                     if pending:
                         work.put_nowait(("audio", np.concatenate(pending)))
                         pending = []
@@ -111,8 +115,14 @@ class NemotronStream(stt.RecognizeStream):
                         if not head_sent:
                             owner.on_head(audio)  # shorter than 800 ms: the whole segment (SPK-02)
                         owner.on_segment(audio)
+                    t_fin = time.perf_counter()
                     await asyncio.to_thread(seg.finalize)
                     hyp = seg.hypothesis()
+                    # The words are shown only in Settings → Models' drill-in, in memory (the console shows them too)
+                    flow.model("asr", f"{len(hyp.text.split())} words" if hyp.text else "nothing heard",
+                               (time.perf_counter() - t_fin) * 1000, words=len(hyp.text.split()),
+                               language=hyp.language or "", seconds=round(len(audio) / SAMPLE_RATE, 2) if heard else 0.0,
+                               detail=hyp.text[:300])
                     if hyp.text:
                         if owner.on_language:
                             owner.on_language(hyp.language)

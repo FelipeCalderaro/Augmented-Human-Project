@@ -24,7 +24,9 @@ from ah.models_manager import manager
 EXE = ROOT / "runtime" / "llama" / "llama-server.exe"
 
 
-def make_runtime(cfg: Config, log_dir: Path) -> "LlamaRuntime | LMStudioRuntime":
+def make_runtime(cfg: Config, log_dir: Path) -> "LlamaRuntime | LMStudioRuntime | OpenRouterRuntime":
+    if cfg.llm.backend == "openrouter":
+        return OpenRouterRuntime(cfg)
     return LMStudioRuntime(cfg) if cfg.llm.backend == "lmstudio" else LlamaRuntime(cfg, log_dir)
 
 
@@ -179,6 +181,82 @@ class LMStudioRuntime:
                 "fit": "Fits Game" if need <= 10 else "Fits Desk" if need <= 22 else "Too large",
                 "supported": True, "tools_ok": True, "label": None, "resident": bool(m.get("loaded_instances"))})
         return out
+
+
+class OpenRouterRuntime:
+    """Hosted models through openrouter.ai (OPENROUTER_API_KEY in .env), on the same OpenAI-compatible chat API.
+    Nothing to start or load: "loading" a model checks it exists and calls tools. Every request's cost comes back
+    in its usage (usage.include) and goes to the budget; the core falls back to a local runtime when it fails or
+    a spending limit is reached (main.Core.fall_back)."""
+
+    kind = "openrouter"
+
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        key = os.environ.get("OPENROUTER_API_KEY") or env_file().get("OPENROUTER_API_KEY", "")
+        self.client = LlamaClient(cfg.llm.openrouter_url, key, name="OpenRouter", headers={"X-Title": "Augmented Human"})
+        self.has_key = bool(key)
+        self.catalog: dict[str, dict] = {}
+        self.vision = False  # the chosen model reads images (documents.has_vision)
+
+    @property
+    def model(self) -> str:
+        return self.cfg.llm.openrouter_model
+
+    async def _catalog(self) -> dict[str, dict]:
+        if not self.catalog:
+            try:
+                data = (await self.client.get("/v1/models", timeout=20)).get("data", [])
+            except aiohttp.ClientConnectionError as e:
+                raise RuntimeError("OpenRouter isn't reachable from this network") from e
+            self.catalog = {m["id"]: m for m in data}
+        return self.catalog
+
+    async def start(self) -> None:
+        if not self.has_key:
+            raise RuntimeError("No OpenRouter key: add OPENROUTER_API_KEY in Settings → Models → OpenRouter")
+        logger.info("OpenRouter: {} models", len(await self._catalog()))
+
+    async def stop(self) -> None:
+        pass
+
+    async def restart(self) -> None:
+        pass
+
+    async def status(self) -> dict[str, str]:
+        return {self.model: "loaded"}
+
+    async def ensure_loaded(self, model: str, timeout_s: float = 180) -> None:
+        m = (await self._catalog()).get(model)
+        if not m:
+            raise RuntimeError(f"OpenRouter has no model {model!r}")
+        if "tools" not in (m.get("supported_parameters") or []):
+            raise RuntimeError(f"{model} can't call tools, and the agent needs them: pick another")
+        self.vision = "image" in ((m.get("architecture") or {}).get("input_modalities") or [])
+
+    async def account(self) -> dict:
+        """The key's credit and limits (GET /v1/key): usage so far, the limit, free-tier, rate limit."""
+        return (await self.client.get("/v1/key", timeout=10)).get("data", {})
+
+    async def models(self) -> list[dict]:
+        """The tool-calling, text-out models, shaped like manager.scan() for the Models tab; free ones first."""
+        out = []
+        for m in (await self._catalog()).values():
+            arch = m.get("architecture") or {}
+            if "tools" not in (m.get("supported_parameters") or []) or "text" not in (arch.get("output_modalities") or ["text"]):
+                continue
+            p = m.get("pricing") or {}
+            pin, pout = (float(p.get(k) or 0) * 1e6 for k in ("prompt", "completion"))  # $ per million tokens
+            free = m["id"].endswith(":free") or (pin == 0 and pout == 0)
+            varies = pin < 0 or pout < 0  # openrouter/auto: priced per request by the model it picks
+            pin, pout = (max(0.0, pin), max(0.0, pout)) if not varies else (999.0, 999.0)  # sorts last
+            out.append({"id": m["id"], "name": m.get("name") or m["id"], "arch": "hosted", "quant": "",
+                        "size_gb": 0, "vram_gb": 0, "context_length": m.get("context_length") or 0,
+                        "fit": "Hosted", "supported": True, "tools_ok": True, "resident": m["id"] == self.model,
+                        "free": free, "price_in": round(pin, 3), "price_out": round(pout, 3),
+                        "vision": "image" in (arch.get("input_modalities") or []),
+                        "label": "free" if free else "price varies" if varies else f"${pin:g} in · ${pout:g} out per M"})
+        return sorted(out, key=lambda m: (not m["free"], m["price_in"] + m["price_out"], m["id"]))
 
 
 def _kill_with_parent(proc: subprocess.Popen) -> None:

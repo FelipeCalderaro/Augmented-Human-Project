@@ -1,8 +1,27 @@
-# Template for new personas (Settings → Persona → New). The name and description are filled in.
+# Template for new personas (Settings -> Persona -> New, or a copy of this folder). The name and description are
+# filled in by the app. Every field is explained in Docs/HOW_TO_ADD_A_PERSONA.md.
 name = "New persona"
 description = ""
+# Reference clip models\voices\<voice>.wav to clone (10-20 s, clean, one speaker); empty uses the stock voices below.
 voice = ""
 pocket_stock_voice = "alba"
 kokoro_voices = { "en-US" = "af_heart", "pt-BR" = "pf_dora" }
+# How speech recognition mishears the name, lower case; mapped back to the name when it's said to the persona.
 name_aliases = []
 color = "#36c6f4"
+voice_style = {}
+pronunciations = {}
+model = ""
+# The voice's emotion when a reply has no tag, and what [[neutral]] means for this character.
+tone = "neutral"
+# One line on how it sounds, repeated before every message (keeps long chats from drifting to an assistant voice).
+reminder = ""
+# Its own stock lines, one picked at random. Fill all four; they're said in its voice when a reply or a tool is slow.
+lines = { "filler" = ["Hmm.", "Let me see.", "One moment."], "ack" = ["One moment.", "Checking."], "empty" = ["Sorry, I didn't catch that."], "error" = ["Something went wrong on my side."] }
+# Most sentences one spoken reply may have (2 for terse characters, 3 otherwise).
+max_sentences = 3
+# assistant, friend or partner (Settings -> Persona -> Relationship). The wellbeing rules hold in every mode.
+bond = "friend"
+# Regex of words that only appear when it talks about its story from outside: the work's title, studio, author.
+# Leave out anything that is also a word in its own world. Empty if there's nothing safe to list.
+work = ""

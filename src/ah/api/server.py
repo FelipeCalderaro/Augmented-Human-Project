@@ -52,7 +52,7 @@ async def cors_and_auth(request: web.Request, handler):
         resp = web.Response()
     else:
         # Webhooks carry their own token (WEBHOOK_TOKEN): senders never get the API token that controls everything.
-        hook = request.path.startswith("/webhook/") or request.path == "/phone"
+        hook = request.path.startswith("/webhook/") or request.path in ("/phone", "/phone/ws")
         token = config.secret("WEBHOOK_TOKEN") if hook else request.app["token"]
         auth = request.headers.get("Authorization", "")
         got = (request.headers.get("X-Webhook-Token", "") if hook else "") or (
@@ -194,17 +194,38 @@ async def patch_settings(request: web.Request):
     return web.json_response(core.cfg.model_dump())
 
 
+ENGINES = ("llama", "lmstudio", "openrouter")
+
+
 @ROUTES.get("/api/models")
 async def list_models(request: web.Request):
+    """The Models tab: `engine` (default: the one running) lists that engine's models, so one can be picked and
+    switched to in one go, whichever engine runs now."""
+    from ah.models_manager.runtime import make_runtime
+
     core = request.app["core"]
+    engine = request.query.get("engine") or core.runtime.kind
+    if engine not in ENGINES:
+        raise web.HTTPBadRequest(reason=f"engine must be one of {', '.join(ENGINES)}")
+    rt = core.runtime if engine == core.runtime.kind else make_runtime(
+        core.cfg.model_copy(update={"llm": core.cfg.llm.model_copy(update={"backend": engine})}), core.logs)
     error = ""
     try:
-        models = await core.runtime.models()
-    except Exception as e:  # LM Studio down or a missing token: say so in the Models tab
+        models = await rt.models()
+    except Exception as e:  # LM Studio down, no OpenRouter key: say so in the Models tab
         models, error = [], str(e)
+    finally:
+        if rt is not core.runtime:
+            await rt.client.close()
+    llm = core.cfg.llm
     return web.json_response({
-        "backend": core.runtime.kind, "lmstudio_url": core.cfg.llm.lmstudio_url, "error": error,
+        "backend": core.runtime.kind, "engine": engine, "lmstudio_url": llm.lmstudio_url, "error": error,
         "models": models,
+        "chosen": {"llama": llm.primary_model, "lmstudio": llm.lmstudio_model, "openrouter": llm.openrouter_model},
+        "fallback": {"backend": llm.fallback_backend, "budget_day_usd": llm.budget_day_usd,
+                     "budget_month_usd": llm.budget_month_usd, "fell_back": core.fell_back,
+                     "wanted": core.wanted_backend, "spent": core.spent, "over": core.over_budget()},
+        "openrouter_key": bool(config.secret("OPENROUTER_API_KEY")),
         "profiles": {"desk": core.cfg.llm.lmstudio_model if core.runtime.kind == "lmstudio" else core.cfg.llm.primary_model,
                      "game": core.cfg.llm.game_model, "worker": core.cfg.llm.worker_model,
                      "loaded": core.agent.model, "wanted": core.wanted_model(), "profile": core.profile,
@@ -224,15 +245,17 @@ async def hf_search(request: web.Request):
 
     hf, repo = HfApi(), request.query.get("repo", "").strip()
     if repo:
-        info = await asyncio.to_thread(hf.model_info, repo, files_metadata=True)
-        files = [{"file": s.rfilename, "size": s.size or 0} for s in info.siblings or []
-                 if s.rfilename.endswith(".gguf") and "mmproj" not in s.rfilename.lower()
-                 and ("-of-" not in s.rfilename or "-00001-of-" in s.rfilename)]
+        info = await asyncio.to_thread(hf.model_info, repo, files_metadata=True, token=config.secret("HF_TOKEN") or None)
+        # mmproj-*.gguf: the vision add-on, listed after the models; it lands beside the model (manager.vision_file)
+        files = [{"file": s.rfilename, "size": s.size or 0, "vision": "mmproj" in s.rfilename.lower()}
+                 for s in info.siblings or []
+                 if s.rfilename.endswith(".gguf") and ("-of-" not in s.rfilename or "-00001-of-" in s.rfilename)]
         for f in files:  # a split model: its total size, all shards
             if "-00001-of-" in f["file"]:
                 prefix = f["file"].split("-00001-of-")[0]
                 f["size"] = sum(s.size or 0 for s in info.siblings if s.rfilename.startswith(prefix + "-"))
-        return web.json_response({"repo": repo, "files": sorted(files, key=lambda f: f["size"])})
+        return web.json_response({"repo": repo, "files": sorted(files, key=lambda f: (f["vision"], f["size"])),
+                                  "gated": bool(getattr(info, "gated", False)), "hf_login": bool(config.secret("HF_TOKEN"))})
     q = request.query.get("q", "").strip()
     found = await asyncio.to_thread(lambda: list(hf.list_models(search=q or None, filter="gguf", sort="downloads",
                                                                  limit=15)))
@@ -253,29 +276,40 @@ async def hf_download(request: web.Request):
         raise web.HTTPBadRequest(reason="pick a .gguf file of a Hugging Face repo")
     if DOWNLOADS.get(file, {}).get("state") == "downloading":
         raise web.HTTPConflict(reason="already downloading")
-    info = await asyncio.to_thread(HfApi().model_info, repo, files_metadata=True)
+    token = config.secret("HF_TOKEN") or None  # gated repos: the friend's own token (Settings → Setup)
+    info = await asyncio.to_thread(HfApi().model_info, repo, files_metadata=True, token=token)
     prefix = file.split("-00001-of-")[0] + "-" if "-00001-of-" in file else None
     parts = [s for s in info.siblings or [] if s.rfilename == file or (prefix and s.rfilename.startswith(prefix))]
     if not parts:
         raise web.HTTPNotFound(reason="no such file in that repo")
-    dest = core.cfg.llm_dir / repo.split("/")[-1]
+    # The repo's folder, wherever it already is (LM Studio nests it under the publisher): the vision add-on has to
+    # sit beside the model it belongs to.
+    name, root = repo.split("/")[-1], core.cfg.llm_dir
+    dest = next((d for d in [root / name, *root.glob(f"*/{name}")] if d.is_dir()), root / name)
     st = DOWNLOADS[file] = {"repo": repo, "file": file, "total": sum(s.size or 0 for s in parts), "done": 0,
                             "state": "downloading", "error": "", "dir": str(dest)}
 
     def run():
         for s in parts:
-            hf_hub_download(repo, s.rfilename, local_dir=dest)
+            hf_hub_download(repo, s.rfilename, local_dir=dest, token=token)
+
+    def landed() -> int:
+        return sum(p.stat().st_size for p in dest.rglob("*") if p.is_file()) if dest.exists() else 0
+
+    before = await asyncio.to_thread(landed)  # the folder may already hold the model (a vision add-on joining it)
 
     async def watch():
         task = asyncio.create_task(asyncio.to_thread(run))
         while not task.done():  # progress: what has landed so far, finished files and partial ones
-            st["done"] = sum(p.stat().st_size for p in dest.rglob("*") if p.is_file()) if dest.exists() else 0
+            st["done"] = max(0, await asyncio.to_thread(landed) - before)
             core.events.publish("model_download", **st)
             await asyncio.sleep(2)
         try:
             task.result()
             st.update(state="done", done=st["total"])
             logger.info("model download done: {}/{}", repo, file)
+            if "mmproj" in file.lower() and core.runtime.kind == "llama" and core.agent.model:
+                await core.switch_model(core.agent.model)  # presets are read at start: now it can see
         except Exception as e:
             st.update(state="error", error=str(e)[:300])
             logger.warning("model download failed: {}/{}: {}", repo, file, e)
@@ -297,15 +331,22 @@ async def models_open_folder(request: web.Request):
 
 @ROUTES.put("/api/llm/backend")
 async def set_backend(request: web.Request):
+    """Run `model` (optional: that engine's chosen one) on `backend`, switching engine and model in one go."""
     body = await request.json()
-    backend = body.get("backend")
-    if backend not in ("llama", "lmstudio"):
-        raise web.HTTPBadRequest(reason="backend must be llama or lmstudio")
+    backend, model = body.get("backend"), str(body.get("model") or "").strip() or None
+    if backend not in ENGINES:
+        raise web.HTTPBadRequest(reason=f"backend must be one of {', '.join(ENGINES)}")
+    core = request.app["core"]
     try:
-        await request.app["core"].set_backend(backend, body.get("lmstudio_url") or None)
+        if backend == core.runtime.kind and model and backend == "llama":  # same engine: the hot swap
+            core.cfg = core.cfg.model_copy(update={"llm": core.cfg.llm.model_copy(update={"primary_model": model})})
+            config.save(core.cfg)
+            await core.switch_model(model)
+        else:
+            await core.set_backend(backend, body.get("lmstudio_url") or None, model=model)
     except Exception as e:  # nothing changed: the old backend keeps serving
         raise web.HTTPBadGateway(reason=str(e))
-    return web.json_response({"ok": True, "backend": backend})
+    return web.json_response({"ok": True, "backend": backend, "model": core.agent.model})
 
 
 @ROUTES.put("/api/profiles/{profile:desk|game}")
@@ -382,7 +423,7 @@ async def mcp_validate(request: web.Request):
 async def approvals(request: web.Request):
     """Pending approvals (AG-19), so the UI can show Yes/No for any of them."""
     return web.json_response([{"id": a.id, "summary": a.summary, "risk": a.risk, "tool": a.tool, "channel": a.channel,
-                               "args": a.args}
+                               "args": a.args, "doing": a.doing}
                               for a in request.app["core"].agent.approvals.values() if not a.future.done()])
 
 
@@ -567,7 +608,47 @@ async def anilist_connect(request: web.Request):
 SECRET_KEYS = {"TELEGRAM_BOT_TOKEN": "restart", "TELEGRAM_API_ID": "now", "TELEGRAM_API_HASH": "now",
                "DISCORD_BOT_TOKEN": "restart", "GOOGLE_CLIENT_SECRET": "now", "ANILIST_CLIENT_SECRET": "now",
                "PLUGGY_CLIENT_ID": "now", "PLUGGY_CLIENT_SECRET": "now", "STEAM_API_KEY": "now",
-               "CLAUDE_CODE_OAUTH_TOKEN": "now"}
+               "CLAUDE_CODE_OAUTH_TOKEN": "now", "HF_TOKEN": "now", "GOOGLE_MAPS_API_KEY": "now",
+               "OPENROUTER_API_KEY": "now"}
+
+
+# --- Settings → Setup: every download of a fresh install, one button each (ah/downloads.py) ---------------------
+@ROUTES.get("/api/setup")
+async def setup_list(request: web.Request):
+    from ah import downloads
+
+    return web.json_response({"items": await asyncio.to_thread(downloads.listing), "hf_login": bool(downloads.hf_token())})
+
+
+@ROUTES.get("/api/setup/{id}")
+async def setup_item(request: web.Request):
+    """For the dialog before a download: the size from the source, and whether a login stands in the way."""
+    from ah import downloads
+
+    i = downloads.BY_ID.get(request.match_info["id"])
+    if not i:
+        raise web.HTTPNotFound(reason="no such download")
+    try:
+        size = await downloads.size(i["id"])
+    except Exception as e:  # gated repos refuse even the file list without access: the dialog says why
+        size, err = 0, f"{type(e).__name__}"
+    else:
+        err = ""
+    return web.json_response({"size": size, "blocked": await asyncio.to_thread(downloads.gated_ok, i), "error": err,
+                              "steps": downloads.HF_STEPS if i.get("login") else []})
+
+
+@ROUTES.post("/api/setup/{id}")
+async def setup_start(request: web.Request):
+    from ah import downloads
+
+    core = request.app["core"]
+    i = downloads.BY_ID.get(request.match_info["id"])
+    if not i or i["kind"] == "models_tab":
+        raise web.HTTPNotFound(reason="no such download")
+    if why := await asyncio.to_thread(downloads.gated_ok, i):
+        raise web.HTTPForbidden(reason=why)
+    return web.json_response(downloads.start(i["id"], core.events.publish))
 
 
 @ROUTES.put("/api/secret")
@@ -595,6 +676,70 @@ async def flow_recent(request: web.Request):
 
     return web.json_response({"recent": list(flow.RECENT),
                               "senses": getattr(request.app["core"], "sense_status", {})})
+
+
+# What each sense keeps on the core after a refresh (agent/context.py), shown when its row is expanded.
+SENSE_DATA = {"agenda": ["agenda"], "new_events": ["new_events"], "weather": ["weather"], "travel": ["travel"],
+              "mail": ["mail"], "anime": ["watching", "new_episodes"], "pc": ["pc"], "money": ["money"],
+              "friends": ["friends"], "wishlist": ["sales"]}
+
+
+def _trim(v, depth=0):
+    """Long lists cut to 40 items and deep nesting to 4 levels: a drawer, not a dump."""
+    if isinstance(v, dict):
+        return {str(k): _trim(x, depth + 1) for k, x in v.items()} if depth < 4 else "…"
+    if isinstance(v, (list, tuple)):
+        return [_trim(x, depth + 1) for x in v[:40]] + ([f"… {len(v) - 40} more"] if len(v) > 40 else []) if depth < 4 else "…"
+    return v if isinstance(v, (str, int, float, bool)) or v is None else str(v)
+
+
+@ROUTES.get("/api/sense/{name}")
+async def sense_detail(request: web.Request):
+    """Console → Mind → Senses, one sense expanded: its status, clock and everything its last refresh found."""
+    from ah.agent import context
+
+    core, name = request.app["core"], request.match_info["name"]
+    every = {fn.__name__.lstrip("_"): s for fn, s in context.REFRESH}
+    if name == "phone":
+        data = phone.state(core.cfg)
+    elif name == "feeds":
+        rows = core.agent.db.execute("SELECT title, link, feed, ts FROM feed_items ORDER BY ts DESC LIMIT 30").fetchall() \
+            if core.agent.db.execute("SELECT 1 FROM sqlite_master WHERE name='feed_items'").fetchone() else []
+        data = [{"title": t, "link": li, "feed": f, "ts": ts} for t, li, f, ts in rows]
+    elif name in SENSE_DATA:
+        keys = SENSE_DATA[name]
+        data = {k: getattr(core, k, None) for k in keys} if len(keys) > 1 else getattr(core, keys[0], None)
+    else:
+        data = None
+    return web.json_response({"name": name, "status": getattr(core, "sense_status", {}).get(name),
+                              "every_s": every.get(name), "data": _trim(data)})
+
+
+@ROUTES.get("/api/models/floor")
+async def models_floor(request: web.Request):
+    """Settings → Models floor plan on opening: which model fills each place, where it runs, and its last outputs
+    (then live ones come from /api/events, type "model")."""
+    from ah import flow
+    from ah.agent import decide, rank
+
+    core = request.app["core"]
+    cfg = core.cfg
+    tts = getattr(getattr(core, "voice", None), "engines", None)
+    gone = bool(getattr(core, "unloaded_for", ""))
+    lm = rank.LTR.exists()
+    places = {
+        "vad": {"model": "Silero VAD", "device": "CPU", "up": bool(core.voice)},
+        "asr": {"model": "Nemotron 3.5 ASR 0.6B (INT4)", "device": "CPU", "up": bool(core.voice)},
+        "speaker": {"model": "ResNet34 voiceprint (VoxCeleb)", "device": "CPU", "up": bool(core.voice)},
+        "turn": {"model": "Smart Turn v3.2", "device": "CPU", "up": bool(core.voice)},
+        "d1": {"model": (decide.model_file() or Path("not installed")).stem, "device": "GPU", "up": decide.running()},
+        "llm": {"model": core.agent.model or "none", "device": "GPU", "up": not gone},
+        "embed": {"model": (rank.model_file() or Path("hashed n-grams")).stem, "device": "CPU", "up": True},
+        "tts": {"model": getattr(tts, "live", "") or cfg.tts.live_engine, "device": "CPU", "up": bool(core.voice)},
+        "rank": {"model": "logistic ranker" if lm else "impact × urgency × alignment × confidence × novelty",
+                 "device": "CPU", "up": True},
+    }
+    return web.json_response({"places": places, "recent": {k: list(v) for k, v in flow.MODELS.items()}})
 
 
 JOB_FIELDS = ("prompt", "kind", "at", "every_minutes", "time", "days", "day", "until", "enabled")
@@ -724,13 +869,78 @@ async def telemetry(request: web.Request):
         "approvals": sum(1 for a in core.agent.approvals.values() if not a.future.done())})
 
 
+@ROUTES.get("/api/context")
+async def context_usage(request: web.Request):
+    """The ContextGauge: what the next voice or text request holds, by kind."""
+    channel = "voice" if request.query.get("channel") == "voice" else "text"
+    agent = request.app["core"].agent
+    return web.json_response(await asyncio.to_thread(agent.context_usage, f"desktop-{channel}", channel))
+
+
+_DEBRIEF_LINE: dict[tuple, str] = {}  # (day, persona, runs // 5) -> its closing line: not one model call per open
+
+
+@ROUTES.get("/api/debrief")
+async def debrief(request: web.Request):
+    """The Debrief: what the agent did for the user today, from the run traces and the audit log, closed by one
+    line in the persona's voice."""
+    import datetime as dt
+
+    core = request.app["core"]
+    db = core.agent.db
+    start = dt.datetime.combine(dt.date.today(), dt.time()).timestamp()
+    rows = db.execute("SELECT ts, channel, user_text, reply, tools FROM traces WHERE ts >= ? ORDER BY ts", (start,)).fetchall()
+    acted = db.execute("SELECT ts, tool, summary FROM audit WHERE ts >= ? AND ok = 1 ORDER BY ts", (start,)).fetchall()
+    recall = re.compile(r"recall|memory|moments|journal|graph_query|doc_search")
+    events, tools_used = [], 0
+    for ts, channel, asked, reply, tools in rows:
+        names = [t.get("name", "") for t in json.loads(tools or "[]")]
+        tools_used += len(names)
+        kind = ("recall" if any(recall.search(n) for n in names) else "act" if names
+                else "sense" if channel == "background" and "initiative" in (asked or "") else "speak")
+        events.append({"h": round(time.localtime(ts).tm_hour + time.localtime(ts).tm_min / 60, 2), "kind": kind})
+    hl = [{"at": time.strftime("%H:%M", time.localtime(ts)), "text": (summary or tool)[:110],
+           "kind": "recall" if recall.search(tool) else "act"} for ts, tool, summary in acted][-6:]
+    active = len({int(ts // 300) for ts, *_ in rows}) * 5  # minutes with something going on, in 5-min buckets
+    stats = {"tools": tools_used, "memories": sum(1 for _, t, _ in acted if recall.search(t)), "actions": len(acted),
+             "active_min": active, "runs": len(rows)}
+    key = (dt.date.today().isoformat(), core.persona.id, len(rows) // 5)
+    if key not in _DEBRIEF_LINE:
+        user = core.cfg.general.user_name or "the user"
+        brief = "; ".join(h["text"] for h in hl[-5:]) or "a quiet day, nothing done on their behalf"
+        line = ""
+        try:
+            text = await core.agent.one_line(
+                f"Close {user}'s day in ONE short spoken sentence, in your own voice, like the last line of a mission "
+                f"debrief: no lists, no numbers, no tool names. Today you: {brief}.", channel="background", max_tokens=60)
+            # small models echo the "(tool: args)" shape of the summaries; keep the first line that reads as speech
+            line = next((s.strip().strip('"') for s in text.splitlines()
+                         if s.strip() and not re.match(r"\s*[(\[{]|\s*\w+:\s", s)), "")
+        except Exception:
+            pass
+        _DEBRIEF_LINE[key] = line or ("Quiet day." if not rows else "That's the day.")
+    return web.json_response({"line": _DEBRIEF_LINE[key], "stats": stats, "events": events, "highlights": hl,
+                              "first": time.strftime("%H:%M", time.localtime(rows[0][0])) if rows else "",
+                              "last": time.strftime("%H:%M", time.localtime(rows[-1][0])) if rows else "",
+                              "day": time.strftime("%a %d %b").upper(), "persona": core.persona.name})
+
+
 @ROUTES.get("/api/budget")
 async def budget(request: web.Request):
     """Settings → Budget: tokens spent, where, how fast, and what it would cost on paid models."""
     from ah.agent import budget as b
 
     days = max(1, min(int(request.query.get("days", "30") or 30), 365))
-    return web.json_response(await asyncio.to_thread(b.summary, days))
+    out = await asyncio.to_thread(b.summary, days)
+    core, llm = request.app["core"], request.app["core"].cfg.llm
+    # OpenRouter: what it really cost, against the limits, and the key's own credit (when it's the runtime in use)
+    out["openrouter"] = {"spent": await asyncio.to_thread(b.openrouter_spend), "limit_day": llm.budget_day_usd,
+                         "limit_month": llm.budget_month_usd, "fell_back": core.fell_back, "wanted": core.wanted_backend,
+                         "over": core.over_budget(), "account": None}
+    if core.runtime.kind == "openrouter":
+        with contextlib.suppress(Exception):
+            out["openrouter"]["account"] = await core.runtime.account()
+    return web.json_response(out)
 
 
 @ROUTES.get("/api/awareness")
@@ -741,12 +951,49 @@ async def awareness(request: web.Request):
     return web.json_response(context.awareness(request.app["core"]))  # the db connection stays on this thread
 
 
+@ROUTES.get("/api/memory/graph")
+async def memory_graph(request: web.Request):
+    """Console → Memory: everything it remembers as nodes and links (graph.atlas). ?persona= shows another
+    persona's moments and journal; the facts about the user are the same for all."""
+    from ah.agent import graph
+
+    pid = request.query.get("persona", "")
+    if pid and not re.fullmatch(r"[a-z0-9_-]{1,40}", pid):
+        raise web.HTTPBadRequest(reason="persona: an id")
+    return web.json_response(await asyncio.to_thread(graph.atlas, request.app["core"], pid))
+
+
+@ROUTES.get("/api/mood")
+async def mood(request: web.Request):
+    """The Mood panel: the chosen mode, and the persona's felt mood over the last 2 hours (the drift line)."""
+    from ah.agent import inner
+
+    from ah.agent import mood as m
+
+    core = request.app["core"]
+    pid = core.agent.persona.id
+    eff = core.agent.mode()
+    return web.json_response({"mode": core.cfg.general.mode, "effective": eff, "act": core.cfg.general.act,
+                              "pace": m.pacing(core.cfg, eff), "line": inner.history(pid, hours=2, step_h=0.05),
+                              "now": inner.get(pid)})
+
+
 @ROUTES.get("/api/brain")
 async def brain(request: web.Request):
     """Settings → Brain: everything behind the scenes (the gate, held back, decisions, work, habits, memory)."""
-    from ah.agent import context
+    from ah.agent import context, dreams, inner
 
-    return web.json_response(context.brain(request.app["core"]))
+    core = request.app["core"]
+    out = context.brain(core)
+    pid = core.agent.persona.id
+    changes = config.DATA / "memory" / "changes.jsonl"
+    identity = config.DATA / "harness" / "identity.jsonl"
+    out.update(inner=inner.get(pid), mood_line=inner.history(pid), journal=dreams.entries(pid, 5),
+               memory_changes=[json.loads(ln) for ln in changes.read_text("utf-8").splitlines()[-15:]][::-1]
+               if changes.exists() else [],
+               identity=[json.loads(ln) for ln in identity.read_text("utf-8").splitlines()[-7:]][::-1]
+               if identity.exists() else [])
+    return web.json_response(out)
 
 
 @ROUTES.post("/api/userbot/code")
@@ -898,6 +1145,87 @@ async def phone_report(request: web.Request):
     return web.json_response(phone.state(core.cfg))
 
 
+@ROUTES.get("/phone/ws")
+async def phone_ws(request: web.Request):
+    """The companion app (android/): one JSON object per message, same fields and token as POST /phone, held open so
+    the phone and watch report the moment something changes instead of on a webhook's clock. ?source=phone|watch."""
+    from ah import flow
+
+    ws = web.WebSocketResponse(heartbeat=30, max_msg_size=64 * 1024)
+    await ws.prepare(request)
+    core, source = request.app["core"], "ws-" + "".join(c for c in request.query.get("source", "app") if c.isalnum())[:12]
+    logger.info("phone: {} connected", source)
+    flow.emit("sense:phone", "context", f"{source} connected")
+    last = 0.0
+    live = LIVE[source] = {"since": time.time(), "last": time.time(), "connected": True, "fields": [], "count": 0}
+    async for msg in ws:
+        if msg.type != web.WSMsgType.TEXT:
+            continue
+        live["last"], live["count"] = time.time(), live["count"] + 1
+        try:
+            raw = json.loads(msg.data)
+            if not isinstance(raw, dict):
+                raise ValueError("not a JSON object")
+            phone.update(core.cfg, raw, source)
+            live["fields"] = sorted(set(live["fields"]) | set(raw))[:40]
+            FEED.append({"ts": live["last"], "source": source, "raw": raw})
+        except Exception as e:  # one bad message never drops the connection
+            logger.warning("phone: {} bad message: {}", source, e)
+            FEED.append({"ts": live["last"], "source": source, "error": str(e)[:120], "text": msg.data[:200]})
+            continue
+        if time.time() - last > 30:  # a heart rate every few seconds would flood the Flow view
+            last = time.time()
+            flow.emit("sense:phone", "context", f"{source}: {', '.join(k for k in raw if k not in ('lat', 'lon'))[:120]}")
+    logger.info("phone: {} disconnected", source)
+    live["connected"] = False
+    return ws
+
+
+LIVE: dict[str, dict] = {}  # companion app connections by source (ws-phone, ws-watch), for Settings
+FEED: deque = deque(maxlen=300)  # the last messages as received, for Settings → Senses. In memory only
+
+
+@ROUTES.get("/api/senses")
+async def senses_feed(request: web.Request):
+    """Settings → Senses: live connections and the recent websocket messages."""
+    return web.json_response({"live": LIVE, "feed": list(FEED), "now": time.time()})
+
+
+@ROUTES.get("/api/companion")
+async def companion_state(request: web.Request):
+    """Settings → Phone → Companion app: adb, the APK, devices adb sees, live connections and the settings sent."""
+    from ah import companion
+
+    cfg = request.app["core"].cfg
+    return web.json_response({
+        "adb": companion.adb(), "apk": companion.APK.is_file(), "devices": await companion.devices(),
+        "live": LIVE, "url": companion.app_url(cfg), "token_set": bool(config.secret("WEBHOOK_TOKEN"))})
+
+
+@ROUTES.post("/api/companion")
+async def companion_action(request: web.Request):
+    """{action: get_adb | pair | connect | install | configure, address?, code?, serial?}"""
+    from ah import companion
+
+    body, cfg = await request.json(), request.app["core"].cfg
+    action = body.get("action")
+    if action == "get_adb":
+        return web.json_response({"ok": True, "said": f"adb ready: {await companion.get_tools()}"})
+    if action == "pair":
+        ok, said = await companion.pair(str(body.get("address", "")).strip(), str(body.get("code", "")).strip())
+    elif action == "connect":
+        ok, said = await companion.connect(str(body.get("address", "")).strip())
+    elif action == "install":
+        ok, said = await companion.install(str(body.get("serial", "")))
+    elif action == "configure":
+        ok, said = await companion.configure(str(body.get("serial", "")), companion.app_url(cfg),
+                                             config.secret("WEBHOOK_TOKEN"), cfg.phone)
+    else:
+        raise web.HTTPBadRequest(reason="unknown action")
+    said = " · ".join(line.strip() for line in said.splitlines() if line.strip()) or "adb failed"  # adb is chatty
+    return web.json_response({"ok": True, "said": said} if ok else {"error": said}, status=200 if ok else 400)
+
+
 @ROUTES.get("/api/avatars")
 async def avatars(request: web.Request):
     """VRM models in models/avatars (6.21 v2)."""
@@ -939,9 +1267,13 @@ async def control(request: web.Request):
 async def chat(request: web.Request):
     """UI text box channel: streams the reply as SSE `data:` lines."""
     core = request.app["core"]
-    text = str((await request.json()).get("text", "")).strip()
+    body = await request.json()
+    text = str(body.get("text", "")).strip()
     if not text:
         raise web.HTTPBadRequest(reason="empty text")
+    session = str(body.get("session") or "desktop-text")  # a separate conversation (tests, evals): its own history
+    if not re.fullmatch(r"[a-z0-9-]{1,40}", session):
+        raise web.HTTPBadRequest(reason="session: lowercase letters, digits and dashes")
     resp = web.StreamResponse(
         headers={
             "Content-Type": "text/event-stream",
@@ -950,7 +1282,11 @@ async def chat(request: web.Request):
     )
     await resp.prepare(request)
     # aclosing: a closed browser tab cancels this handler; the run must not keep the session lock.
-    async with contextlib.aclosing(core.agent.run("desktop-text", text, "text")) as events:
+    # "voice": the spoken channel's prompt and rules, for evals (scripts/persona_eval.py); nothing is said aloud.
+    channel = "voice" if body.get("channel") == "voice" else "text"
+    # Eval sessions are dry: read tools only, nothing remembered or learned (core._run).
+    dry = bool(body.get("dry")) or session.startswith(("eval", "pe-"))
+    async with contextlib.aclosing(core.agent.run(session, text, channel, dry=dry)) as events:
         async for ev in events:
             await resp.write(
                 f"data: {json.dumps({'type': ev.type, 'text': ev.text, **ev.data})}\n\n".encode()
@@ -958,9 +1294,37 @@ async def chat(request: web.Request):
     return resp
 
 
+@ROUTES.post("/api/eval/line")
+async def eval_line(request: web.Request):
+    """One completion with a given system prompt, no tools and no history: the baselines and judge of
+    scripts/persona_eval.py. Behind the same token as /api/chat, which already drives the model."""
+    body = await request.json()
+    prompt = str(body.get("prompt", "")).strip()[:8000]
+    if not prompt:
+        raise web.HTTPBadRequest(reason="empty prompt")
+    history = [{"role": "assistant" if m.get("role") == "assistant" else "user", "content": str(m.get("content", ""))[:4000]}
+               for m in body.get("history", [])[-30:] if isinstance(m, dict)]
+    text = await request.app["core"].agent.one_line(
+        prompt, channel="eval", max_tokens=max(1, min(int(body.get("max_tokens", 200)), 600)),
+        system=str(body.get("system", ""))[:30000] or "You are a helpful assistant.",
+        temperature=float(body.get("temperature", 1.0)), history=history)
+    return web.json_response({"text": text})
+
+
+@ROUTES.post("/api/eval/decide")
+async def eval_decide(request: web.Request):
+    """The decision model's P(yes) for named questions over a text (agent/decide.py): the evals use ah-core's own
+    instance, one copy on the GPU. {} while it isn't up."""
+    from ah.agent import decide
+    body = await request.json()
+    qs = {str(k)[:40]: str(v)[:500] for k, v in (body.get("questions") or {}).items()} or None
+    out = await asyncio.to_thread(decide.ask, str(body.get("text", ""))[:4000], qs, float(body.get("timeout", 5)))
+    return web.json_response({"answers": out, "running": decide.running()})
+
+
 # --- personas and voices --------------------------------------------------------------------------
 
-PERSONA_EDITABLE = ("name", "description", "voice", "pocket_stock_voice", "kokoro_voices", "name_aliases", "color", "soul",
+PERSONA_EDITABLE = ("name", "description", "voice", "pocket_stock_voice", "kokoro_voices", "name_aliases", "color", "soul", "bond",
                     "voice_style", "model")
 
 
@@ -1005,9 +1369,59 @@ async def persona_save(request: web.Request):
     if not updated.name.strip():
         raise web.HTTPBadRequest(reason="a persona needs a name")
     persona_store.save(updated)
-    if pid == core.persona.id:  # edits to the active persona apply now
+    if pid == core.persona.id:  # edits to the active persona apply now (and write its lines, if it has none)
         await core.activate_persona(pid)
+    elif core.llm_status == "loaded":  # configured for the first time: its own unload-mode lines, once
+        from ah.agent import phrases
+        asyncio.create_task(phrases.ensure(core.agent, updated))
     return web.json_response(updated.model_dump())
+
+
+# --- Settings → Profiles: the game watcher -----------------------------------------------------------------------
+@ROUTES.get("/api/games")
+async def games_get(request: web.Request):
+    """What the watcher sees now, and the games it has seen (from the event log), for the watcher panel."""
+    from pathlib import Path
+
+    from ah.agent import desk
+
+    core = request.app["core"]
+    exe = await asyncio.to_thread(desk.foreground_exe)
+    seen = [{"name": v, "last": ts, "times": n} for v, ts, n in core.agent.db.execute(
+        "SELECT value, MAX(ts), COUNT(*) FROM events WHERE kind='game' AND value != 'none' GROUP BY value ORDER BY MAX(ts) DESC LIMIT 30")]
+    return web.json_response({"profile": core.profile, "game": core.game, "foreground": Path(exe).name if exe else "",
+                              "unloaded": core.unloaded_for, "seen": seen, **core.cfg.games.model_dump()})
+
+
+# --- Settings → Profiles: the persona's own unload-mode lines (agent/phrases.py) ---------------------------------
+@ROUTES.get("/api/phrases")
+async def phrases_get(request: web.Request):
+    from ah.agent import phrases
+
+    core = request.app["core"]
+    return web.json_response({"templates": core.cfg.phrases.model_dump(), "personas": [
+        {"id": p.id, "name": p.name, "color": p.color, "lines": phrases.stored(p)} for p in persona_store.list_all()],
+        "active": core.persona.id, "model": core.llm_status == "loaded"})
+
+
+@ROUTES.put("/api/phrases/{pid}")
+async def phrases_put(request: web.Request):
+    """Hand-edited lines for one persona; `regenerate: true` asks the model to write them again."""
+    from ah.agent import phrases
+
+    core = request.app["core"]
+    p = persona_store.load(request.match_info["pid"])
+    body = await request.json()
+    if body.get("regenerate"):
+        if core.llm_status != "loaded":
+            raise web.HTTPConflict(reason="the model isn't loaded right now")
+        return web.json_response({"lines": await phrases.ensure(core.agent, p, force=True)})
+    lines = {k: str(v).strip()[:240] for k, v in (body.get("lines") or {}).items() if k in phrases.KEYS}
+    for k, v in lines.items():
+        if v and not phrases.valid(getattr(core.cfg.phrases, k), v):
+            raise web.HTTPBadRequest(reason=f"{k}: keep the template's placeholders ({{why}}, {{game}}) and one short line")
+    phrases.save(p, lines)
+    return web.json_response({"lines": phrases.stored(p)})
 
 
 @ROUTES.put("/api/personas/{pid}/avatar")
@@ -1129,5 +1543,6 @@ def make_public_app(core) -> web.Application:
     app = web.Application(middlewares=[cors_and_auth], client_max_size=4 * 2**20)
     app["core"], app["token"], app["events"] = core, "", core.events  # "": the full API's token never works here
     app.router.add_post("/phone", phone_report)
+    app.router.add_get("/phone/ws", phone_ws)
     app.router.add_post("/webhook/{source}", webhook)
     return app

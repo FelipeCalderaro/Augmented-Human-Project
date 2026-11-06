@@ -14,6 +14,7 @@ import re
 import shutil
 import tomllib
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -43,6 +44,17 @@ FIELDS_DOC = {
               "game holds the GPU; empty uses the desk model."),
     "pronunciations": ("How to say words the voice gets wrong, as {\"written\" = \"said\"}: whole words, any case "
                        "(\"C.C.\" = \"See See\"). Added to the shared list in Settings -> Speech."),
+    "tone": "The emotion its voice falls back to when a reply carries no [[emotion]] tag (neutral, warm, serious...).",
+    "reminder": ("One line on how it sounds, repeated right before each message: a long chat drifts back to a "
+                 "generic assistant voice without it."),
+    "lines": ("Its own wording of the stock lines, one picked at random: filler (a reply is slow), ack (a tool is "
+              "slow), empty (it has nothing to say), error (something broke)."),
+    "max_sentences": "Most sentences one spoken reply may have; the rest isn't said (its tools still run).",
+    "bond": ("How close it is with the user: assistant, friend or partner (Settings -> Persona -> Relationship). "
+             "The wellbeing rules hold in every mode."),
+    "work": ("Words that only come up when it talks about its story from outside (a regex, any case: \"NieR\"); a "
+             "sentence with one is dropped and the reply asked again. Empty when the title is a word of its own "
+             "world (Sword Art Online)."),
 }
 
 
@@ -58,6 +70,12 @@ class Persona(BaseModel):
     voice_style: dict[str, float] = Field(default_factory=dict)
     pronunciations: dict[str, str] = Field(default_factory=dict)
     model: str = ""
+    tone: str = "neutral"
+    reminder: str = ""
+    lines: dict[str, list[str]] = Field(default_factory=dict)
+    max_sentences: int = 3
+    bond: Literal["assistant", "friend", "partner"] = "friend"
+    work: str = ""
     soul: str = ""  # SOUL.md, kept beside persona.toml
 
     def toml(self) -> str:
@@ -124,7 +142,10 @@ def create(name: str, description: str = "") -> Persona:
     tpl = BUNDLED / TEMPLATE
     raw = tomllib.loads((tpl / "persona.toml").read_text("utf-8"))
     raw.update(name=name.strip(), description=description.strip())
-    return save(Persona(id=pid, soul=(tpl / "SOUL.md").read_text("utf-8"), **raw))
+    p = save(Persona(id=pid, soul=(tpl / "SOUL.md").read_text("utf-8"), **raw))
+    if (tpl / "eval.json").exists():  # its checks (scripts/persona_eval.py), filled in by whoever writes the character
+        shutil.copy(tpl / "eval.json", _path(pid) / "eval.json")
+    return p
 
 
 def delete(pid: str) -> None:

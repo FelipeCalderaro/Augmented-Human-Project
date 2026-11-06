@@ -1,7 +1,6 @@
 import { Component, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import Avatar from "./Avatar";
-import Settings from "./Settings";
 import Console from "./Console";
 import "./inkwright.css";
 import "./styles.css";
@@ -22,8 +21,9 @@ class Boundary extends Component<{ children: ReactNode }, { error?: Error }> {
   }
 }
 
-// One bundle, three windows: the shell opens index.html#avatar, #settings and #console.
+// One bundle, two windows: the avatar (index.html#avatar) and the app, where the console and settings live together
+// (#console; #settings opens the same app on its settings).
 const view = location.hash.slice(1);
-document.body.className = view === "settings" ? "settings-body" : view === "console" ? "console-body" : "avatar-body";
-createRoot(document.getElementById("root")!).render(
-  <Boundary>{view === "settings" ? <Settings /> : view === "console" ? <Console /> : <Avatar />}</Boundary>);
+const app = view === "console" || view.startsWith("settings");
+document.body.className = app ? "console-body" : "avatar-body";
+createRoot(document.getElementById("root")!).render(<Boundary>{app ? <Console /> : <Avatar />}</Boundary>);

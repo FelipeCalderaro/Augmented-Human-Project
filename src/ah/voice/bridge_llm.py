@@ -48,6 +48,25 @@ STOCK_GAP_S = 120
 CALENDAR_TOOLS ={"list_events", "get_event", "find_free_slots", "create_event", "update_event", "delete_event"}
 
 
+class Must(str):
+    """Spoken whatever the sentence cap: an approval question, the "sent it to your phone" line, an error."""
+
+
+# The rules say one to three short sentences; Qwen 3.5 9B still spoke five, mostly clarifying questions (2026-10-31).
+# Past this many the rest isn't said (the run still finishes: its tools and approvals go on).
+MAX_SENTENCES = 3
+END = re.compile(r"(?<!\d)[.!?…]+(?=\s|$)")  # ponytail: "3." split from ".5" across chunks counts as an end
+
+
+def capped(count: int, piece: str, limit: int = MAX_SENTENCES) -> tuple[str, int]:
+    """(what of `piece` may still be said, sentences ended so far)."""
+    for m in END.finditer(piece):
+        count += 1
+        if count >= limit:
+            return piece[:m.end()], count
+    return piece, count
+
+
 @dataclass
 class Hold:
     """Yielded instead of text when the run waits for a spoken yes/no (BR-05)."""
@@ -81,10 +100,20 @@ class AgentBridgeLLM(llm.LLM):
     def _lang(self) -> str:
         return (getattr(self.voice, "lang", "en") or "en").split("-")[0]
 
+    def _stock(self, kind: str, default: str | list[str]) -> str:
+        """The persona's own wording of a stock line (persona.lines), else the default: "Hmm. Right. Let me see."
+        in every voice sounded like the same machine under each character."""
+        pick = getattr(getattr(self.agent, "persona", None), "lines", {}).get(kind) or default
+        return random.choice(pick) if isinstance(pick, list) else pick
+
     async def pieces(self, text: str, rid: str) -> AsyncIterator[str | Hold]:
         """The run's speakable text: tags stripped (6.11), tool events to the avatar (BR-04), an
         acknowledgement for a slow tool (ACK-01/02), and approvals spoken or sent to the phone (BR-05, APR-06)."""
-        strip = TagStripper(self.on_emotion)
+        tone = getattr(getattr(self.agent, "persona", None), "tone", "neutral")
+        # [[neutral]] is the model's "nothing special": the persona's own usual voice. 2B's eval replies were 90% tagged,
+        # nearly all neutral, so a [[serious]] character spoke flat (2026-10-31).
+        strip = TagStripper(lambda e: self.on_emotion(tone if e == "neutral" else e))
+        self.on_emotion(tone)  # its usual voice until the reply's own tag says otherwise
         self.tools_used = []  # for the turn log
         if self.voice:  # a run cancelled mid-tool never sent tool_completed: "Checking your calendar." with no tool
             self.voice.working = False
@@ -108,19 +137,20 @@ class AgentBridgeLLM(llm.LLM):
                         tool = v.last_tool
                         family = "calendar" if tool in CALENDAR_TOOLS else "web" if tool.startswith("web__") else ""
                         line = ACKS[family].get(self._lang(), ACKS[family]["en"])
+                        line = self._stock("ack", line) if not family else line
                     elif (cfg.filler_ms and v.committed.is_set() and v.t_commit  # this turn, not a stale one
                           and now - v.t_commit >= cfg.filler_ms / 1000):
-                        line = random.choice(FILLERS.get(self._lang(), FILLERS["en"]))
+                        line = self._stock("filler", FILLERS.get(self._lang(), FILLERS["en"]))
                     else:
                         continue
                     acked = said = True
                     self.last_stock = now
-                    yield line + " "
+                    yield Must(line + " ")  # stock words, not one of the reply's sentences
                 try:
                     ev = nxt.result()
                 except StopAsyncIteration:
                     if not said:  # a run that ends with nothing to say sounded like being ignored
-                        yield EMPTY.get(self._lang(), EMPTY["en"])
+                        yield self._stock("empty", EMPTY.get(self._lang(), EMPTY["en"]))
                     return
                 for out in self._handle(ev, strip):
                     if isinstance(out, PhoneAsk):
@@ -155,15 +185,16 @@ class AgentBridgeLLM(llm.LLM):
             pt = self._lang() == "pt"
             if self.voice and self.voice.away() and self.voice.phone_ask:  # APR-06
                 return [PhoneAsk(ev.data), strip.flush(),
-                        "Mandei essa pergunta pro seu celular." if pt else "I've sent that question to your phone."]
+                        Must("Mandei essa pergunta pro seu celular." if pt else "I've sent that question to your phone.")]
             ask = ("Sim, não, ou sempre?" if pt else "Yes, no, or always?") if ev.data.get("can_trust") else \
                 ("Sim ou não?" if pt else "Yes or no?")
-            return [strip.flush(), f" {ev.data['summary']}. {ask}", Hold(ev.data)]
+            from ah.agent.core import approval_text
+            return [strip.flush(), Must(f" {approval_text(ev.data, pt)} {ask}"), Hold(ev.data)]
         if ev.type == "done":
             self.pending_note = ""
             return [strip.flush()]
         if ev.type == "error":
-            return [strip.flush() or "Sorry, something went wrong on my side."]
+            return [strip.flush() or Must(self._stock("error", "Sorry, something went wrong on my side."))]
         # Anything else (retract: already spoken; thinking: for the screen) says nothing. Every unknown type used
         # to be read as an error: since `retract` existed, a corrected voice reply ended in "Sorry, something went
         # wrong on my side."
@@ -225,10 +256,11 @@ class _BridgeStream(llm.LLMStream):
         if bridge.pending_note:
             text = f"({bridge.pending_note})\n{text}"
         rid = uuid.uuid4().hex
-        t0, first_ms, said = time.perf_counter(), None, []
+        t0, first_ms, said, ended, cut = time.perf_counter(), None, [], 0, 0
         kind = "committed" if voice and voice.committed.is_set() else "preemptive"
         logger.debug("reply {}: start ({})", rid[:6], kind)
         inner = bridge.pieces(text, rid)
+        limit = MAX_SENTENCES  # the persona's own, lower cap is applied in the agent (core.Scrub) for every voice
         try:
             async for item in inner:
                 if isinstance(item, Hold):
@@ -237,6 +269,11 @@ class _BridgeStream(llm.LLMStream):
                     logger.info("reply {}: asked for approval: {}", rid[:6], item.approval["summary"])
                     voice.hold_approval(item.approval, bridge.continuation(inner))
                     return
+                if not isinstance(item, Must):
+                    if ended >= limit:
+                        cut += len(item)
+                        continue
+                    item, ended = capped(ended, item, limit)
                 if item.strip():
                     if first_ms is None:
                         first_ms = (time.perf_counter() - t0) * 1000
@@ -246,9 +283,10 @@ class _BridgeStream(llm.LLMStream):
         except asyncio.CancelledError:
             logger.info("reply {}: cancelled after {:.0f} ms ({})", rid[:6], (time.perf_counter() - t0) * 1000, kind)
             raise
-        logger.info("reply {}: first text {} ms, done {:.0f} ms{}: \"{}\"", rid[:6],
+        logger.info("reply {}: first text {} ms, done {:.0f} ms{}{}: \"{}\"", rid[:6],
                     "-" if first_ms is None else f"{first_ms:.0f}", (time.perf_counter() - t0) * 1000,
-                    f", tools {', '.join(bridge.tools_used)}" if bridge.tools_used else "", "".join(said).strip())
+                    f", tools {', '.join(bridge.tools_used)}" if bridge.tools_used else "",
+                    f", {cut} chars past {limit} sentences not said" if cut else "", "".join(said).strip())
 
 
 class TagStripper:

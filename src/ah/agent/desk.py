@@ -130,11 +130,14 @@ def _exe_of(hwnd) -> str:
 def is_game(exe: str, games, state: int) -> bool:
     """SUP-05 / ALV-07. state: SHQueryUserNotificationState (3 = full-screen Direct3D app)."""
     e = exe.lower()
+    if e.rsplit("\\", 1)[-1] in NOT_GAMES:  # the console full-screen is full-screen Direct3D too: it unloaded itself
+        return False
     return (state == 3 or (bool(e) and (e.rsplit("\\", 1)[-1] in {x.lower() for x in games.exe_allowlist}
                                         or any(m in e for m in LIBRARIES)
                                         or any(e.startswith(p.lower().rstrip("\\") + "\\") for p in games.library_paths))))
 
 
+NOT_GAMES = {"ah-ui.exe"}  # its own windows (console, avatar, settings) are never a game
 LIBRARIES = ("\\steamapps\\common\\", "\\epic games\\", "\\xboxgames\\")  # any drive's game library
 ACF = re.compile(r'"(name|installdir)"\s+"([^"]*)"')
 EPIC = Path(os.environ.get("PROGRAMDATA", "C:\\ProgramData")) / "Epic/EpicGamesLauncher/Data/Manifests"
@@ -196,8 +199,8 @@ async def watch_games(core) -> None:
                 if profile == "desk":
                     core.game = ""
                 logger.info("profile: {}{}", profile, f" ({core.game})" if core.game else "")
-                if hasattr(core, "follow_model"):  # the game model while gaming, back to the desk one after
-                    asyncio.create_task(core.follow_model(), name="model")
+                if hasattr(core, "follow_profile"):  # unload for a heavy game, or the game model; back after
+                    asyncio.create_task(core.follow_profile(), name="model")
         except Exception as e:
             logger.debug("game detection: {}", e)
 
@@ -337,6 +340,90 @@ class SendToMe(BaseModel):
     voice_note: bool = Field(False, description="Also as a voice note in your voice (Telegram only)")
 
 
+class Media(BaseModel):
+    action: Literal["play_pause", "next", "previous", "stop", "volume_up", "volume_down", "mute", "search", "open"] = Field(
+        description="play_pause toggles; next/previous skip tracks; volume_up/down change the system volume; search "
+                    "opens Spotify's search for `query` (it can't press play on a result); open starts Spotify")
+    query: str = Field("", description="for search: what to look up (an artist, album, song or playlist)")
+    steps: int = Field(1, ge=1, le=25, description="for volume_up/down: how many steps, each about 2%")
+
+
+MEDIA_KEYS = {"play_pause": 0xB3, "next": 0xB0, "previous": 0xB1, "stop": 0xB2, "mute": 0xAD, "volume_down": 0xAE,
+              "volume_up": 0xAF}
+
+
+async def media_control(action: str, query: str = "", steps: int = 1) -> tuple[bool, str]:
+    """Spotify (and any player listening to the media keys), through the keyboard's media keys: no account, no API key.
+    ponytail: keys can't pick a track; playing a given song needs the Spotify Web API (an OAuth app) if that's wanted."""
+    import asyncio
+    import urllib.parse
+
+    if action in ("search", "open"):
+        if action == "search" and not query.strip():
+            return False, "search needs a query."
+        try:
+            os.startfile("spotify:search:" + urllib.parse.quote(query.strip()) if action == "search" else "spotify:")  # noqa: S606
+        except OSError:
+            return False, "Spotify isn't installed (its spotify: links don't open)."
+        return True, (f"Opened Spotify's search for {query!r}; pick a result there to play it." if action == "search"
+                      else "Opened Spotify.")
+    key = MEDIA_KEYS[action]
+    for _ in range(steps if action.startswith("volume") else 1):
+        ctypes.windll.user32.keybd_event(key, 0, 0, 0)
+        ctypes.windll.user32.keybd_event(key, 0, 2, 0)  # KEYEVENTF_KEYUP
+    await asyncio.sleep(0.8)  # the window title catches up with the new track
+    now = now_playing()
+    return True, f"Done ({action.replace('_', ' ')}). " + (f"Now playing: {now}." if now else "Nothing is playing now (paused or stopped).")
+
+
+class ImageSearch(BaseModel):
+    query: str = Field(description="what the picture should show, e.g. 'Lucy Cyberpunk Edgerunners'")
+
+
+CHARACTERS = ("query($s:String){Page(perPage:6){characters(search:$s){name{full} image{large} siteUrl "
+              "media(perPage:1){nodes{title{romaji english}}}}}}")
+
+
+async def image_search(query: str) -> tuple[bool, str] | dict:
+    """Pictures from two official, keyless APIs: AniList's character art (anime, manga and game characters) and
+    Wikimedia Commons (photos of anything). Links the console shows and Telegram previews."""
+    import aiohttp
+
+    words = query.split()
+    imgs: list[dict] = []
+    async with aiohttp.ClientSession(headers={"User-Agent": "AugmentedHuman/0.1 (personal assistant)"},
+                                     timeout=aiohttp.ClientTimeout(total=15)) as s:
+        # "Lucy Cyberpunk Edgerunners": AniList finds no character by the whole phrase, so the name alone, kept only
+        # where the show matches the rest of the words
+        for q, rest in ((query, set()), (words[0], {w.lower() for w in words[1:]})) if len(words) > 1 else ((query, set()),):
+            try:
+                async with s.post("https://graphql.anilist.co", json={"query": CHARACTERS, "variables": {"s": q}}) as r:
+                    chars = ((await r.json(content_type=None)).get("data") or {}).get("Page", {}).get("characters", [])
+            except Exception as e:
+                logger.warning("image_search: AniList: {}", e)
+                chars = []
+            for c in chars:
+                show = " / ".join(dict.fromkeys(filter(None, ((c.get("media") or {}).get("nodes") or [{}])[0].get("title", {}).values())))
+                if c.get("image", {}).get("large") and (not rest or rest & set(re.findall(r"\w+", show.lower()))):
+                    imgs.append({"title": f"{c['name']['full']} · {show}"[:80], "image": c["image"]["large"], "page": c["siteUrl"]})
+            if imgs:
+                break
+        try:
+            async with s.get("https://commons.wikimedia.org/w/api.php", params={
+                    "action": "query", "format": "json", "generator": "search", "gsrsearch": query, "gsrnamespace": 6,
+                    "gsrlimit": 6, "prop": "imageinfo", "iiprop": "url", "iiurlwidth": 640}) as r:
+                pages = ((await r.json(content_type=None)).get("query") or {}).get("pages", {}).values()
+            imgs += [{"title": p["title"].removeprefix("File:").rsplit(".", 1)[0][:80], "image": p["imageinfo"][0]["thumburl"].split("?")[0],
+                      "page": p["imageinfo"][0]["descriptionurl"]} for p in pages if p.get("imageinfo")]
+        except Exception as e:
+            logger.warning("image_search: Commons: {}", e)
+    imgs = imgs[:6]
+    if not imgs:
+        return False, f"No pictures found for {query!r}."
+    return {"query": query, "images": imgs, "source": "AniList · Wikimedia Commons",
+            "note": "Shown on the console. To send one, put its image link in send_to_me: Telegram shows the picture."}
+
+
 def tools(core) -> list[Tool]:
     async def speak(text: str, urgency: str) -> tuple[bool, str]:
         if not (core.voice and core.voice.session):
@@ -400,6 +487,13 @@ def tools(core) -> list[Tool]:
         Tool("notify", "Tell the user something wherever they are: spoken at the PC, else their phone. "
              "Says where it went.", notify_tool, Notify),
         Tool("avatar_express", "Show an emotion on the avatar for a few seconds.", express, Express),
+        Tool("media_control", "Control music on this PC (Spotify): play or pause, next or previous track, stop, "
+             "system volume up/down or mute, open Spotify, or open its search for an artist/song. Use it when they ask "
+             "to play, pause, skip, or change the volume; it says what's playing after.", media_control, Media, risk="write",
+             summary=lambda a: f"music: {a.get('action', '').replace('_', ' ')}{' ' + a['query'] if a.get('query') else ''}"),
+        Tool("image_search", "Find pictures on the web (a character, a place, a product): they appear on the console "
+             "screen, and their links can go to the user's Telegram with send_to_me. Use it whenever they ask for an "
+             "image or picture of something.", image_search, ImageSearch),
         # Also from a Discord call ("send it to my Telegram"): it only ever reaches the owner, so a guest can't
         # use it to message anyone, and a Discord run has no private memory to leak.
         Tool("send_to_me", "Send something to the user's own Telegram or Discord DMs when they ask (\"send it to "

@@ -22,7 +22,7 @@ API = "https://api.pluggy.ai"
 NOT_SPENDING = ("transfer", "credit card payment", "investment", "salary", "income")  # money moving, not spent
 
 
-async def fetch(item_ids: list[str], days: int = 35) -> dict:
+async def fetch(item_ids: list[str], days: int = 100) -> dict:  # 100: three months shows what repeats
     """Accounts, their recent transactions and closed card bills, straight from Pluggy."""
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as s:
         async with s.post(f"{API}/auth", json={"clientId": config.secret("PLUGGY_CLIENT_ID"),
@@ -148,7 +148,9 @@ def summarize(data: dict, big: float, now: float | None = None) -> dict:
     today = date.fromtimestamp(now)
     month = today.strftime("%Y-%m")
     accounts = [f"{a.get('name', 'account')} {money(a.get('balance', 0))}" for a in data.get("accounts", [])]
-    spent, recent_big = 0.0, []
+    from ah.agent.learn import UNUSUAL_Z, robust_z
+
+    spent, recent_big, buys = 0.0, [], []
     for t in data.get("transactions", []):
         amount, day = float(t.get("amount") or 0), str(t.get("date", ""))[:10]
         out = -amount if t["_kind"] == "BANK" else amount  # bank: negative is money out; card: positive is a purchase
@@ -156,9 +158,13 @@ def summarize(data: dict, big: float, now: float | None = None) -> dict:
             continue
         if day.startswith(month):
             spent += out
-        if out >= big and day >= (today - timedelta(days=3)).isoformat():
+        buys.append((t, out, day))
+    history = [o for _, o, _ in buys]
+    for t, out, day in buys:  # past the fixed line, or far above what they usually spend (and not pocket change)
+        unusual = out >= big / 4 and robust_z(history, out) >= UNUSUAL_Z
+        if (out >= big or unusual) and day >= (today - timedelta(days=3)).isoformat():
             recent_big.append({"id": t.get("id", day), "what": str(t.get("description", ""))[:50], "amount": out,
-                               "date": day})
+                               "date": day, "unusual": unusual and out < big})
     due = []
     for b in data.get("bills", []):
         try:
@@ -169,7 +175,50 @@ def summarize(data: dict, big: float, now: float | None = None) -> dict:
         if today <= d <= today + timedelta(days=10) and paid < float(b.get("totalAmount") or 0):
             due.append({"card": b["_card"], "amount": float(b["totalAmount"]) - paid, "due": d.isoformat(),
                         "days": (d - today).days})
-    return {"accounts": accounts, "spent_month": round(spent, 2), "big": recent_big, "bills_due": due, "ts": now}
+    return {"accounts": accounts, "spent_month": round(spent, 2), "big": recent_big, "bills_due": due, "ts": now,
+            "forecast_month": forecast(buys, today, spent), "recurring": recurring(buys, today)}
+
+
+def forecast(buys: list, today: date, spent: float) -> float | None:
+    """Where this month ends at their pace: spent so far plus the average day of the last 60 (one-off big ones
+    trimmed: the top 5% of days don't set the pace) times the days left. None with under 30 days of history."""
+    import numpy as np
+
+    start = today - timedelta(days=60)
+    per_day: dict[str, float] = {}
+    for _, out, day in buys:
+        if start.isoformat() <= day < today.isoformat():
+            per_day[day] = per_day.get(day, 0) + out
+    if not buys or min(d for _, _, d in buys) > (today - timedelta(days=30)).isoformat():
+        return None
+    days = np.array([per_day.get((start + timedelta(days=i)).isoformat(), 0.0) for i in range(60)])
+    pace = float(np.mean(np.minimum(days, np.percentile(days, 95))))
+    left = (date(today.year + today.month // 12, today.month % 12 + 1, 1) - today).days
+    return round(spent + pace * left, 2)
+
+
+def recurring(buys: list, today: date) -> list[dict]:
+    """Subscriptions and other regular charges: the same merchant 3+ times, about a month apart (median gap 26-35
+    days, steady within 4), similar amounts (within 15%). With the next charge date expected."""
+    import re
+    from statistics import median
+
+    by: dict[str, list] = {}
+    for t, out, day in buys:
+        name = " ".join(re.sub(r"[^a-z ]", " ", str(t.get("description", "")).lower()).split()[:3])
+        if name:
+            by.setdefault(name, []).append((date.fromisoformat(day), out, str(t.get("description", ""))[:40]))
+    found = []
+    for name, xs in by.items():
+        xs.sort()
+        if len(xs) < 3:
+            continue
+        gaps = [(b[0] - a[0]).days for a, b in zip(xs, xs[1:])]
+        g, amounts = median(gaps), [x[1] for x in xs]
+        if 26 <= g <= 35 and median(abs(x - g) for x in gaps) <= 4 and (max(amounts) - min(amounts)) <= 0.15 * median(amounts):
+            found.append({"what": xs[-1][2], "amount": round(median(amounts), 2), "every_days": round(g),
+                          "next": (xs[-1][0] + timedelta(days=round(g))).isoformat()})
+    return sorted(found, key=lambda f: f["next"])
 
 
 def money(v) -> str:

@@ -68,9 +68,11 @@ async def friends(steam_id: str, everyone: bool = False) -> list[dict]:
     return sorted(out, key=lambda f: (not f["game"], f["state"] == "offline", f["name"].lower()))
 
 
-# --- watches: "tell me when Kairan starts a game" ---------------------------------------------------------------
-# data/steam_watch.json: [{"id", "name", "game", "once"}]. Each watched friend is also a signal ("friend:<name>":
-# the game, "online" or "offline") in the activity log, so when they usually play becomes a habit like any other.
+# --- watches: "tell me when Kairan is online" ---------------------------------------------------------------------
+# data/steam_watch.json: [{"id", "name", "game", "once"}]. A watched friend's state ("friend:<name>": the game,
+# "online" or "offline") is kept only to see the change the alert is for: never learned as a habit, and wiped when
+# the watch ends. "Tell me when Kairan is online" (once) was saved as every time, and his play times went into the
+# owner's habits (2026-11-05): watching a friend for an alert is not monitoring them.
 WATCH = config.DATA / "steam_watch.json"
 
 
@@ -82,8 +84,14 @@ def watches() -> list[dict]:
         return []
 
 
-def _save(ws: list[dict]) -> None:
+def _save(ws: list[dict], db=None) -> None:
+    """Saves the watches; with `db`, a friend no longer watched leaves no trace in the activity log."""
     import json
+    if db is not None:
+        kept = {w["name"] for w in ws}
+        for w in watches():
+            if w["name"] not in kept:
+                db.execute("DELETE FROM events WHERE kind=?", (f"friend:{w['name']}",))
     WATCH.write_text(json.dumps(ws, ensure_ascii=False, indent=1), "utf-8")
 
 
@@ -93,8 +101,18 @@ def status(f: dict | None) -> str:
 
 
 def matches(w: dict, value: str) -> bool:
-    """A watch fires when the friend is in a game (any, or the one it names: part of the name, any case)."""
-    return value not in ("online", "offline") and (not w["game"] or w["game"].lower() in value.lower())
+    """A watch with no game fires when the friend comes online (in a game or not); with games, when they're in one
+    of them (part of a name, any case; "Stellaris, War Thunder" is either)."""
+    games = [g.strip().lower() for g in w["game"].split(",") if g.strip()]
+    if not games:
+        return value != "offline"
+    return value not in ("online", "offline") and any(g in value.lower() for g in games)
+
+
+def in_hours(w: dict, hour: int) -> bool:
+    """The watch's own hours ("18-23", local), or always."""
+    from ah.agent.companion import quiet
+    return not w.get("hours") or quiet(w["hours"], hour)
 
 
 def tools(core) -> list:
@@ -107,8 +125,11 @@ def tools(core) -> list:
 
     class Watch(BaseModel):
         friend: str = Field(description="The friend's Steam name (or part of it)")
-        game: str = Field("", description="Only when they start this game (part of its name); empty for any game")
-        once: bool = Field(False, description="True: tell me the first time only, then stop watching")
+        game: str = Field("", description="Only when they start this game (part of its name; several, comma-separated); "
+                                          "empty: when they come online at all")
+        hours: str = Field("", description="Only between these local hours, start-end like '18-23'; empty for any time")
+        once: bool = Field(True, description="True (the usual): tell them the first time, then stop watching. False "
+                                             "only when they ask for every time ('always', 'every time', 'whenever')")
         remove: bool = Field(False, description="True: stop watching this friend instead")
 
     def ready() -> str:
@@ -131,13 +152,13 @@ def tools(core) -> list:
         head = "" if name else f"{len(fs)} friends online, {playing} in a game.\n"
         return True, head + "\n".join(line(f) for f in fs)
 
-    async def steam_watch(friend: str, game: str, once: bool, remove: bool) -> tuple[bool, str]:
+    async def steam_watch(friend: str, game: str, once: bool, remove: bool, hours: str = "") -> tuple[bool, str]:
         if why := ready():
             return False, why
         ws = watches()
         if remove:
             kept = [w for w in ws if friend.lower() not in w["name"].lower()]
-            _save(kept)
+            _save(kept, getattr(getattr(core, "agent", None), "db", None))
             return True, f"Stopped watching {len(ws) - len(kept)} friend(s) matching {friend!r}."
         fs = [f for f in await friends(core.cfg.steam.steam_id, everyone=True) if friend.lower() in f["name"].lower()]
         if len(fs) != 1:
@@ -145,17 +166,21 @@ def tools(core) -> list:
             return False, (f"No friend matches {friend!r}." if not fs else f"Several friends match {friend!r}: {names}. "
                            "Which one?")
         f = fs[0]
-        ws = [w for w in ws if w["id"] != f["id"]] + [{"id": f["id"], "name": f["name"], "game": game.strip(), "once": once}]
+        hours = hours.strip()
+        if hours and not re.fullmatch(r"\d{1,2}-\d{1,2}", hours):
+            return False, "hours must look like 18-23 (start-end, local time)."
+        ws = [w for w in ws if w["id"] != f["id"]] + [{"id": f["id"], "name": f["name"], "game": game.strip(),
+                                                       "hours": hours, "once": once}]
         _save(ws)
-        return True, (f"Watching {f['name']}: I'll tell you when they start {game or 'a game'}"
-                      f"{' (once)' if once else ''}. Right now: {status(f)}. Their play times also go into your "
-                      f"habits, so I'll learn when they usually play.")
+        return True, (f"Watching {f['name']}: I'll tell you when they {f'start {game}' if game.strip() else 'come online'}"
+                      f"{f' between {hours} h' if hours else ''}{', once, then stop' if once else ', every time'}. "
+                      f"Right now: {status(f)}.")
 
     return [Tool("steam_friends", "The user's Steam friends: everyone online and what each is playing, or one friend "
                  "by name (online or not, with when they were last on). Use it for any question about Steam friends.",
                  steam_friends, Find),
-            Tool("steam_watch", "Tell the user when a Steam friend starts playing (any game, or a given one), every "
-                 "time or once; or stop watching them. Watched friends' play times are learned as habits.",
+            Tool("steam_watch", "Tell the user when a Steam friend comes online or starts a given game, once (the "
+                 "usual) or every time; or stop watching them.",
                  steam_watch, Watch, risk="write")]
 
 

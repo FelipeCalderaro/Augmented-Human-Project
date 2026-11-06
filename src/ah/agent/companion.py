@@ -29,8 +29,18 @@ def due(core, now: float) -> bool:
         return False
     if voice.user_speaking or voice.agent_state not in ("idle", "listening") or voice.window_open():
         return False
+    # The Mood and the act level: quiet or act 0 never opens a conversation; playful / a high act level do it sooner.
+    from ah.agent import mood
+
+    agent = getattr(core, "agent", None)
+    mode = agent.mode() if agent is not None and hasattr(agent, "mode") else (
+        core.cfg.general.mode if core.cfg.general.mode in mood.NOTES else "focused")
+    pace = mood.pacing(core.cfg, mode)
+    if mode == "quiet" or pace["daily_max"] == 0:
+        return False
+    gap = c.min_gap_minutes * pace["cooldown_min"] / max(1e-6, core.cfg.autonomy.cooldown_min)
     idle = now - max(voice.last_owner_voice, voice.last_spoke)
-    return (idle > c.idle_minutes * 60 and now - core.last_opener > c.min_gap_minutes * 60
+    return (idle > c.idle_minutes * 60 * (0.6 if mode == "playful" else 1) and now - core.last_opener > gap * 60
             and (random.random() < c.chance or bool(memory.due_loops())))  # ALV-03: a follow-up doesn't wait
 
 

@@ -5,7 +5,7 @@
     "Our own keys: risk (read|write|outbound|destructive, default read) for every tool of the server;",
     "tools.<name>.risk / tools.<name>.enabled to override one tool; voice (default false) also offers its",
     "read tools on the voice channel; timeout_s per call (default 30); disabled to skip the server.",
-    "outbound and destructive tools are refused until approvals exist (spec AG-18).",
+    "outbound and destructive tools wait for your yes, asked by voice or message saying what it is for (AG-18).",
     "Secrets: write ${NAME} and put NAME=... in .env; never put a token in this file."
   ],
   "mcpServers": {
@@ -16,9 +16,44 @@
       "voice": true,
       "timeout_s": 30
     },
-    "workspace": {
+    "files": {
+      "_why": "Files (in the folders allowed in %USERPROFILE%\\.claude-server-commander\\config.json, set by the installer) and commands. Only these tools are offered: the rest cost ~6k prompt tokens. Every command asks you first, by voice or message, saying what it's for.",
       "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem@2026.8.31", "F:\\Augmented_Human_Project\\workspace"],
+      "args": ["-y", "@wonderwhy-er/desktop-commander@0.3.1"],
+      "cwd": "${AH_ROOT}\\workspace",
+      "risk": "write",
+      "tools": {
+        "read_file": { "risk": "read" },
+        "read_multiple_files": { "risk": "read" },
+        "list_directory": { "risk": "read" },
+        "get_file_info": { "risk": "read" },
+        "start_search": { "risk": "read" },
+        "get_more_search_results": { "risk": "read" },
+        "read_process_output": { "risk": "read" },
+        "start_process": { "risk": "destructive" },
+        "get_config": { "enabled": false },
+        "set_config_value": { "enabled": false },
+        "write_pdf": { "enabled": false },
+        "move_file": { "enabled": false },
+        "stop_search": { "enabled": false },
+        "list_searches": { "enabled": false },
+        "interact_with_process": { "enabled": false },
+        "force_terminate": { "enabled": false },
+        "list_sessions": { "enabled": false },
+        "list_processes": { "enabled": false },
+        "kill_process": { "enabled": false },
+        "get_usage_stats": { "enabled": false },
+        "get_recent_tool_calls": { "enabled": false },
+        "give_feedback_to_desktop_commander": { "enabled": false }
+      },
+      "voice": false,
+      "timeout_s": 60
+    },
+    "workspace": {
+      "_why_off": "Replaced by files (desktop-commander): no search inside files, no partial edits, workspace folder only.",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem@2026.8.31", "${AH_ROOT}\\workspace"],
+      "disabled": true,
       "risk": "write",
       "tools": {
         "read_file": { "risk": "read" },
